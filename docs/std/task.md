@@ -55,10 +55,28 @@ public struct LocalExecutor {
 
 ```ink
 public func yieldNow() -> Task[void] { /* ... */ }
+public func sleep(duration: Duration) -> Task[void] { /* ... */ }
 public func sleep(milliseconds: u64) -> Task[void] { /* ... */ }
+public func sleepMillis(milliseconds: u64) -> Task[void] { /* ... */ }
+public func sleepDuration(duration: Duration) -> Task[void] { /* ... */ }
+public func sleepUntil(deadline: Instant) -> Task[void] { /* ... */ }
+
+public struct Interval {
+    public static func every(period: Duration) -> Self { /* ... */ }
+    public func tick(&self) -> Task[void] { /* ... */ }
+}
+
+#[repr("C")]
+public struct IoReadyResult {
+    public var revents: u32;
+    public var osErr: i32;
+}
+
+// 由 OS I/O Reactor（WSAPoll / epoll / kqueue）驱动的非阻塞套接字就绪等待任务（events: 1 = 读，2 = 写）
+public func waitIoReady(sock: i64, events: u32) -> Task[IoReadyResult] { /* ... */ }
 ```
 
-`yieldNow()` 的首次驱动让出当前轮，下一轮才可正常完成。它不保证某个特定任务在此期间运行。`sleep` 从首次驱动开始按单调时间计时，在指定毫秒数经过后才可正常完成。计时到期只使任务就绪，实际恢复取决于[执行器](#本地执行器)的下一次驱动。零时长允许立即完成。
+`yieldNow()` 的首次驱动让出当前轮，下一轮才可正常完成。它不保证某个特定任务在此期间运行。`sleep`、`sleepUntil` 与 `Interval.tick` 按纳秒精度单调时钟计时（支持 `Duration` 与毫秒重载），计时到期只使任务就绪，实际恢复取决于[执行器](#本地执行器)的下一次驱动。零时长允许立即完成。`waitIoReady` 将套接字就绪关注注册到执行器关联的 OS I/O Reactor，在无阻塞轮询的前提下唤醒任务。
 
 ## 并发等待
 
@@ -106,6 +124,7 @@ template[T: type]
 #[noncopyable]
 public struct JoinHandle {
     public func requestCancel(&self) -> void { /* ... */ }
+    public func wait(self) -> Task[T] { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 }
 
@@ -178,7 +197,13 @@ public struct RaceResult {
 
 ```ink
 template[T: type]
+public func timeout(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] { /* ... */ }
+template[T: type]
 public func timeout(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] { /* ... */ }
+template[T: type]
+public func timeoutMillis(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] { /* ... */ }
+template[T: type]
+public func timeoutDuration(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] { /* ... */ }
 
 template[T: type]
 #[noncopyable]
@@ -222,9 +247,11 @@ public struct CompletionSource {
     public func __deinit__(&self) -> void { /* ... */ }
 
     comptime if (T == void) ${
-        public func complete(&const self) -> void { /* ... */ }
+        public func complete(&const self) -> bool { /* ... */ }
     } else ${
-        public func complete(&const self, value: T) -> void { /* ... */ }
+        // 当 T 可移动且非引用时，发布成功返回无值，已被完成或取消时将未消费的 value 归还调用者。
+        public func tryComplete(&const self, value: T) -> optional[T] { /* ... */ }
+        public func complete(&const self, value: T) -> bool { /* ... */ }
     }
 
     public func confirmStopped(&const self) -> void { /* ... */ }
@@ -233,7 +260,7 @@ public struct CompletionSource {
 
 `fromCallback` 接管[注册函数](../semantic/04-calls-and-lifecycle.md#closure-fn-value)，首次驱动时在所属线程调用一次 `start`。它取得可拷贝的完成通知端，注册外部事件并返回一个无参撤销函数。通知端只能由此入口取得，副本共享同一项操作，外部事件须按值留存副本。未启动销毁不注册、不撤销。`start` 可以在返回前同步完成。
 
-- `complete` 发布正常结果，同时确认外部操作不会再访问借入存储。调用后只可继续使用独立留存的通知端。返回值、引用和无值完成遵守[结果交付](../semantic/11-coroutines-and-async.md#async-result-storage)。
+- `complete` 尝试发布正常结果并返回是否由本次调用成功发布（同时确认外部操作不会再访问借入存储）；`tryComplete` 在未能发布时将未消费的值返还调用者以支持取消安全接力。调用后只可继续使用独立留存的通知端。返回值、引用和无值完成遵守[结果交付](../semantic/11-coroutines-and-async.md#async-result-storage)。
 - 若取消先在驱动边界生效，且仍需停止确认，所属线程调用撤销函数一次。停止访问后用 `confirmStopped` 确认，此时到达的正常完成也可作为停止确认，结果被清理。只注销通知或丢弃通知端不算确认。正常完成先被接收时不再调用撤销函数。
 - 只有已请求撤销的操作接受停止确认。晚到、重复的通知不改变终态。`complete` 按 [`call-arg-syntax`](../semantic/04-calls-and-lifecycle.md#call-arg-syntax) 接管按值实参。正常接收的值进入结果槽，撤销后首次作为停止确认接收的值由所属线程收尾。关闭后提交或重复提交而未被接收的值由 `complete` 在通知线程按形参退出规则销毁，调用者只须保证该线程允许清理。引用结果不析构所指对象，`void` 没有值要清理。允许从其他线程发布，调用者须满足[跨线程交付](#后台工作)的约束。发生通知不直接恢复用户代码。既未完成也未确认停止的操作可以一直挂起。
 
@@ -245,7 +272,7 @@ from std.task import CompletionSource, fromCallback, run;
 func immediate() -> i32 {
     return run(fromCallback[i32](
         lambda(done: CompletionSource[i32]) -> func() -> void {
-            done.complete(7);
+            _ = done.complete(7);
             return lambda() -> void {};
         }
     ));
@@ -257,16 +284,19 @@ func immediate() -> i32 {
 ```ink
 #[noncopyable]
 public struct ThreadPool {
-    public func __construct__(&self, workers: usize) -> void { /* ... */ }
+    public func __construct__(&self, workers: usize = 0) -> void { /* ... */ }
 
     template[A: type, R: type] where (isMovable(A))
     public func submit(&self, entry: func_ptr(A) -> R, input: A) -> Task[R] { /* ... */ }
+
+    template[R: type] where (!typeInfo(R).isComptimeOnly)
+    public func submitClosure(&self, job: func() -> R) -> Task[R] { /* ... */ }
 
     public func __deinit__(&self) -> void { /* ... */ }
 }
 ```
 
-`ThreadPool` 使用指定数量的工作线程，零线程触发运行期陷阱。`submit` 校验 `entry != nullptr`（传入空函数指针立即触发运行期陷阱），接管输入并保留池的使用权，首次驱动才排队。池句柄释放不使已交付的任务失效。工作线程取出输入，按值调用同步入口一次，将结果交回[所属执行器](../semantic/11-coroutines-and-async.md#async-execution)。多项输入可用元组。等待期间所属执行器仍可推进其他任务。
+`ThreadPool` 使用指定数量的工作线程（`workers == 0` 时按 `std.platform.cpuCount()` 自动取值，至少 1）。`submit` 校验 `entry != nullptr`（传入空函数指针立即触发运行期陷阱），接管输入并保留池的使用权，首次驱动才排队；`submitClosure` 支持直接提交闭包任务。池句柄释放不使已交付的任务失效。工作线程取出输入，按值调用同步入口一次，将结果交回[所属执行器](../semantic/11-coroutines-and-async.md#async-execution)。多项输入可用元组。等待期间所属执行器仍可推进其他任务。
 
 - **取消**。尚未开始调用时可撤回，已经进入同步入口则等待它返回，按[取消清理](../semantic/11-coroutines-and-async.md#async-cleanup)处理未交付结果。没有强制中断线程的操作。
 - **跨线程交付**。调用者负责保证入口、输入、结果及其间接依赖允许在相应线程访问、转移和清理。跨线程通知端同样适用。移出成功不能证明线程安全。违反[线程归属](../semantic/11-coroutines-and-async.md#async-execution)、[借用寿命](../semantic/03-memory-and-ownership.md#escape-ub-contract)和[并发内存模型](../semantic/01-basic-concepts.md#basic-memory-model)的行为由对应规则判定。不对普通类型递归推导跨线程能力。
@@ -286,14 +316,31 @@ async func calculate(pool: &ThreadPool) -> Task[i32] {
 
 ## 多线程执行器与异步同步原语
 
-`std.task` 另提供 `Duration` 重载（`sleepDuration`、`timeoutDuration`）、闭包后台提交（`ThreadPool.submitClosure`）、多线程执行器与异步协同原语：
+`std.task` 提供协作式 M:N 多线程执行器 `MultiThreadExecutor` 与跨线程任务句柄 `MtJoinHandle[T]`，并按无环子模块组织取消安全的异步同步原语（`std.task.sync`）与异步通道（`std.task.channel`）：
 
 ```ink
-public func sleepDuration(duration: Duration) -> Task[void] { /* ... */ }
+// std.task — 协作式 M:N 多线程执行器（工作线程共享运行队列 + 共享定时堆 + 共享 OS I/O Reactor）
 template[T: type]
-public func timeoutDuration(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] { /* ... */ }
+#[noncopyable]
+public struct MtJoinHandle {
+    public func requestCancel(&const self) -> void { /* ... */ }
+    public func wait(self) -> Task[T] { /* ... */ }
+    public func join(self) -> /* bool (当 T == void) | optional[T] (非引用 T) */ { /* ... */ }
+}
 
-// 协作式取消源与令牌
+#[noncopyable]
+public struct MultiThreadExecutor {
+    public func __construct__(&self, workerCount: usize = 0) -> void { /* ... */ }
+    public func workerCount(&const self) -> usize { /* ... */ }
+    template[T: type] public func spawn(&const self, task: Task[T]) -> MtJoinHandle[T] { /* ... */ }
+    template[T: type] public func blockOn(&const self, task: Task[T]) -> T { /* ... */ }
+    public func shutdown(&self) -> void { /* ... */ }
+}
+
+// std.task.sync — 取消安全等待队列、取消令牌与异步同步原语
+#[noncopyable] public struct DeferAction { /* noop, disarm */ }
+template[T: type] #[noncopyable] public struct WaitQueue { /* push, removeById, popFront, drainAll, isEmpty */ }
+
 public struct CancellationToken {
     public func isCancelled(&const self) -> bool { /* ... */ }
     public func cancelled(&const self) -> Task[void] { /* ... */ }
@@ -305,23 +352,22 @@ public struct CancellationSource {
     public func token(&const self) -> CancellationToken { /* ... */ }
     public func isCancelled(&const self) -> bool { /* ... */ }
     public func cancel(&const self) -> void { /* ... */ }
+    public func clone(&const self) -> Self { /* ... */ }
 }
 
-// 异步通知、信号量、互斥锁与异步通道
-public struct AsyncNotify { /* notifyOne, notifyWaiters, notified() -> Task[void] */ }
-public struct AsyncSemaphore { /* acquire() -> Task[AsyncSemaphorePermit], tryAcquire, available, addPermits */ }
+public struct AsyncNotify { /* notifyOne, notifyAll, notified() -> Task[void], clone */ }
+#[noncopyable] public struct AsyncSemaphorePermit { /* release(self) */ }
+public struct AsyncSemaphore { /* acquire() -> Task[AsyncSemaphorePermit], tryAcquire, available, clone */ }
+template[T: type] where (isMovable(T)) #[noncopyable]
+public struct AsyncMutexGuard { /* get, getMut, __deref__ */ }
 template[T: type] where (isMovable(T))
-public struct AsyncMutex { /* lock() -> Task[AsyncMutexGuard[T]], tryLock */ }
+public struct AsyncMutex { /* lock() -> Task[AsyncMutexGuard[T]], tryLock, clone */ }
 
+// std.task.channel — 取消安全 MPMC 异步通道与一次性单次消费异步通道
 template[T: type] where (isMovable(T))
 public func asyncChannel(capacity: usize = 0) -> tuple[AsyncSender[T], AsyncReceiver[T]] { /* ... */ }
-
-// 多线程异步任务执行器
-#[noncopyable]
-public struct MultiThreadExecutor {
-    public func __construct__(&self, workerCount: usize = 0) -> void { /* ... */ }
-    public func spawn(&self, task: Task[void]) -> void { /* ... */ }
-    template[T: type] public func blockOn(&self, task: Task[T]) -> T { /* ... */ }
-    public func shutdown(&self) -> void { /* ... */ }
-}
+template[T: type] where (isMovable(T))
+public func asyncOneshot() -> tuple[AsyncOneshotSender[T], AsyncOneshotReceiver[T]] { /* ... */ }
 ```
+
+`AsyncNotify`、`AsyncSemaphore`、`AsyncMutex[T]` 与 `asyncChannel` 通过 `DeferAction` 与 `CompletionSource.tryComplete` 保证取消安全：在取消与唤醒并发交错时，未交付的许可或唤醒令牌会自动接力给下一个等待者或归还池中，不丢失唤醒也不泄露许可。`AsyncOneshotSender[T]` 与 `AsyncOneshotReceiver[T]` 不可拷贝，`send(self, value: T) -> bool` 与 `recv(self) -> Task[optional[T]]` 按值消费句柄以保证单次消费契约。

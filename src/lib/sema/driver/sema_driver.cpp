@@ -477,51 +477,7 @@ namespace ink::sema
                 INK_RETURN_IF(!Hydrated || !*Hydrated, false);
             }
         }
-        {
-            const auto& Items = Session.wellKnownItems();
-            if (const auto StrDef = Items.tryGet(WellKnownItemKind::StringType))
-            {
-                Session.typeTable().bindBuiltinStringDef(*StrDef);
-            }
-            const auto SliceDef = Items.tryGet(WellKnownItemKind::SliceType);
-            const auto MutSliceDef = Items.tryGet(WellKnownItemKind::MutSliceType);
-            if (SliceDef && MutSliceDef)
-            {
-                Session.typeTable().bindBuiltinSliceDefs(*SliceDef, *MutSliceDef);
-            }
-            if (const auto TaskDef = Items.tryGet(WellKnownItemKind::TaskType))
-            {
-                Session.typeTable().bindTaskTemplate(*TaskDef);
-            }
-            if (const auto GenDef = Items.tryGet(WellKnownItemKind::GeneratorType))
-            {
-                Session.typeTable().bindGeneratorTemplate(*GenDef, hir::GeneratorKind::Sync);
-            }
-            if (const auto AsyncGenDef = Items.tryGet(WellKnownItemKind::AsyncGeneratorType))
-            {
-                Session.typeTable().bindGeneratorTemplate(*AsyncGenDef, hir::GeneratorKind::Async);
-            }
-            for (std::size_t KindIdx = 0U; KindIdx < static_cast<std::size_t>(WellKnownItemKind::Count); ++KindIdx)
-            {
-                const auto Kind = static_cast<WellKnownItemKind>(KindIdx);
-                const auto Def = Items.tryGet(Kind);
-                if (!Def.has_value())
-                {
-                    continue;
-                }
-                if (WellKnownItems::isComptimeOnlyBuiltinKind(Kind))
-                {
-                    const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
-                    Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsComptimeOnly);
-                }
-                else if (WellKnownItems::isRuntimeReflectHandleKind(Kind))
-                {
-                    Session.typeTable().bindRuntimeReflectHandle(*Def);
-                    const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
-                    Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
-                }
-            }
-        }
+        WellKnownItems::syncTypeTableBindings(Session);
 
         // Verify pre-loaded bootstrap dependency bindings (std.builtin / std.core) in Phase 0 when present as external dependencies.
         const auto DepBuiltinMod = Session.findModuleByPath(BuiltinModulePath);
@@ -648,14 +604,14 @@ namespace ink::sema
         }
         if (const auto TaskMod = Session.findModuleByPath(core::TaskModulePath); TaskMod && std::ranges::contains(Scc.Modules, *TaskMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*TaskMod); SrcMod != nullptr && SrcMod->packageName() == core::TaskModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::TaskType))
+            if (const auto* SrcMod = Session.getSourceModule(*TaskMod); SrcMod != nullptr && SrcMod->packageName() == core::TaskModulePath && Session.options().AuthorizedStdPackage == core::TaskModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::TaskType))
             {
                 Ok &= DeclExpander::bindTaskModuleDeclarations(Session, *TaskMod);
             }
         }
         if (const auto IterMod = Session.findModuleByPath(core::IterModulePath); IterMod && std::ranges::contains(Scc.Modules, *IterMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*IterMod); SrcMod != nullptr && SrcMod->packageName() == core::IterModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::GeneratorType))
+            if (const auto* SrcMod = Session.getSourceModule(*IterMod); SrcMod != nullptr && SrcMod->packageName() == core::IterModulePath && Session.options().AuthorizedStdPackage == core::IterModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::GeneratorType))
             {
                 Ok &= DeclExpander::bindIterModuleDeclarations(Session, *IterMod);
             }
@@ -667,9 +623,16 @@ namespace ink::sema
                 Ok &= DeclExpander::bindCollectionsModuleDeclarations(Session, *CollMod);
             }
         }
+        if (const auto AtomicMod = Session.findModuleByPath(core::AtomicModulePath); AtomicMod && std::ranges::contains(Scc.Modules, *AtomicMod))
+        {
+            if (const auto* SrcMod = Session.getSourceModule(*AtomicMod); SrcMod != nullptr && SrcMod->packageName() == core::AtomicModulePath && Session.options().AuthorizedStdPackage == core::AtomicModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::AtomicType))
+            {
+                Ok &= DeclExpander::bindAtomicModuleDeclarations(Session, *AtomicMod);
+            }
+        }
         if (const auto ConcMod = Session.findModuleByPath(core::ConcurrencyModulePath); ConcMod && std::ranges::contains(Scc.Modules, *ConcMod))
         {
-            if (const auto* SrcMod = Session.getSourceModule(*ConcMod); SrcMod != nullptr && SrcMod->packageName() == core::ConcurrencyModulePath && Session.options().Mode == BootstrapMode::BuildingStdConcurrency && !Session.wellKnownItems().isBound(WellKnownItemKind::MutexType))
+            if (const auto* SrcMod = Session.getSourceModule(*ConcMod); SrcMod != nullptr && SrcMod->packageName() == core::ConcurrencyModulePath && Session.options().AuthorizedStdPackage == core::ConcurrencyModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::MutexType))
             {
                 Ok &= DeclExpander::bindConcurrencyModuleDeclarations(Session, *ConcMod);
             }

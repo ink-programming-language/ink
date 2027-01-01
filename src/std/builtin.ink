@@ -186,6 +186,9 @@ public struct optional {
 
     comptime if (isCopyConstructible(T) && isCopyAssignable(T)) ${
         public func __assign__(&self, other: &const Self) -> void {
+            if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
+                return;
+            }
             if (!other.hasValue()) {
                 self.reset();
             } else {
@@ -201,6 +204,9 @@ public struct optional {
 
     comptime if (isMovable(T) && isMoveAssignable(T)) ${
         public func __move_assign__(&self, other: &Self) -> void {
+            if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
+                return;
+            }
             if (!other.hasValue()) {
                 self.reset();
             } else {

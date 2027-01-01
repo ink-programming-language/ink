@@ -93,7 +93,7 @@ FFI 资格见 [`layout-repr-c`](#layout-repr-c)。[字符串](02-types-and-conve
 
 - `#[repr("C")] struct` 的字段顺序和空结构体布局见 [`layout-struct-default`](#layout-struct-default)。非空结构体使用目标 C ABI 的对齐和填充规则，标有 [`#[packed]`](#layout-packed) 或 [`#[align(N)]`](#layout-align) 时按相应属性调整。`static` 字段独立存储，不参与 FFI 资格检查。属性目标和参数见 [`attr-model`](08-comptime-and-metaprog.md#attr-model)。布局固定不自动取得 FFI 安全资格。
 - `#[repr("C")] union` 首先须满足 [`mem-union-plain`](03-memory-and-ownership.md#mem-union-plain) 的字段限制。整体自然对齐取各字段对齐的最大值，大小为最大字段尺寸向上圆整至整体对齐。字段与整体对齐的调整分别见 [`layout-packed`](#layout-packed) 与 [`layout-align`](#layout-align)。
-- 未列入下方清单的类型不能跨 C ABI 边界，包括 `class`、`string`、引用、接口胖指针、切片、匿名元组、反射句柄、[任务和生成器句柄](#layout-task)、[`optional[T]`](02-types-and-conversions.md#type-optional) 以及 Ink ABI 的 `func` 和 `func_ptr`。文本可用 `*const u8` 和长度传递。接口要求零结尾时，可传 [`CString.asPtr()`](../std/string.md#c-字符串) 借出的地址。回调可用非 Ink ABI 裸函数指针。
+- 未列入下方清单的类型不能跨 C ABI 边界，包括 `class`、`string`、引用、接口胖指针、切片、匿名元组、反射句柄、[任务和生成器句柄](#layout-task)、[`optional[T]`](02-types-and-conversions.md#type-optional) 以及 Ink ABI 的 `func` 和 `func_ptr`。文本可用 `*const u8` 和长度传递。接口要求零结尾时，可传 [`std.ffi.CString.asPtr()`](../std/system.md#外部函数接口支持stdffi) 借出的地址。回调可用非 Ink ABI 裸函数指针。
 - **FFI 安全类型清单**：
   - 定宽整数、`isize`、`usize`、`f32`、`f64`、`bool`（C `_Bool`，1 字节）和 `char`（C `uint32_t`，4 字节）。受限位型见 [`layout-ffi-validity`](#layout-ffi-validity)。
   - `array[T, N]` 要求 `N > 0` 且 `T` 为 FFI 安全类型，连续排布对应 C `T[N]`。

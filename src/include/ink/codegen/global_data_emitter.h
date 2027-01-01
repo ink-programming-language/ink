@@ -198,6 +198,9 @@ namespace ink::codegen
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedTypeDescs;
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedRuntimeTypeMetas;
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedInterfaceIndices;
+            struct CachedRuntimeLayoutTypes;
+            std::unique_ptr<CachedRuntimeLayoutTypes> CachedRuntimeTypes;
+            const CachedRuntimeLayoutTypes& runtimeLayoutTypes();
             std::unordered_map<hir::TypeId, llvm::GlobalVariable*> EmittedClassVTables;
             std::unordered_map<std::uint64_t, llvm::GlobalVariable*> EmittedInterfaceTables;
             std::vector<PendingDropThunk> PendingDrops;

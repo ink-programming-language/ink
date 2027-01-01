@@ -1,17 +1,16 @@
-// std.process — Process lifecycle, child process spawning with piped stdio, exit status, and Ctrl-C hook.
+// std.process — Process lifecycle, child process spawning with dedicated piped stdio handles, deadlock-free output draining, exit status, and Ctrl-C hook.
 
 from std.core import Result, fromUtf8Lossy;
 from std.collections import List;
-from std.io import IoError, IoErrorKind, readAll;
-from std.fs import File;
+from std.io import Closer, IoError, IoErrorKind, Reader, Writer, checkOsSize, checkOsUnit;
 
 #[abi("C"), linkImport("__ink_proc_pid")]
 private func rtProcPid() -> u32;
 
-#[abi("C"), linkImport("__ink_proc_exit")]
+#[abi("C"), linkImport("__ink_proc_exit"), noreturn]
 private func rtProcExit(code: i32) -> void;
 
-#[abi("C"), linkImport("__ink_proc_abort")]
+#[abi("C"), linkImport("__ink_proc_abort"), noreturn]
 private func rtProcAbort() -> void;
 
 #[abi("C"), linkImport("__ink_proc_spawn")]
@@ -42,6 +41,20 @@ private func rtProcChildKill(child: *u8, outErr: *i32) -> i32;
 #[abi("C"), linkImport("__ink_proc_child_destroy")]
 private func rtProcChildDestroy(child: *u8) -> void;
 
+private using DrainPipeCallback = #[abi("C")] func(*u8, u32, *const u8, usize) -> void;
+
+#[abi("C"), linkImport("__ink_proc_drain_pipes")]
+private func rtProcDrainPipes(h1: i64, h2: i64, onData: DrainPipeCallback, ctx: *u8, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_fs_read")]
+private func rtPipeRead(handle: i64, buf: *u8, len: usize, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_fs_write")]
+private func rtPipeWrite(handle: i64, buf: *const u8, len: usize, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_fs_close")]
+private func rtPipeClose(handle: i64, outErr: *i32) -> i32;
+
 public using CtrlCHandler = #[abi("C")] func(*u8) -> void;
 
 #[abi("C"), linkImport("__ink_proc_set_ctrlc_handler")]
@@ -51,20 +64,129 @@ private func rtProcSetCtrlCHandler(handler: CtrlCHandler, userData: *u8) -> bool
 // Current process helpers
 // ============================================================================
 
-public func pid() -> u32 {
-    return rtProcPid();
-}
+public func pid() -> u32 { return rtProcPid(); }
 
-public func exit(code: i32) -> void {
-    rtProcExit(code);
-}
+#[noreturn]
+public func exit(code: i32) -> void { rtProcExit(code); }
 
-public func abort() -> void {
-    rtProcAbort();
-}
+#[noreturn]
+public func abort() -> void { rtProcAbort(); }
 
 public func setCtrlCHandler(handler: CtrlCHandler, userData: *u8 = nullptr) -> bool {
     return rtProcSetCtrlCHandler(handler, userData);
+}
+
+// ============================================================================
+// Dedicated child pipe handles (no Seeker/file-only methods on pipes)
+// ============================================================================
+
+private func closePipeHandle(handle: &i64) -> Result[tuple[], IoError] {
+    if (handle < 0) {
+        return Result[tuple[], IoError].ok(());
+    }
+    const h = handle;
+    handle = -1;
+    var err: i32 = 0;
+    return checkOsUnit(rtPipeClose(h, addrOf(err)), err);
+}
+
+#[noncopyable]
+public struct ChildStdin : Writer, Closer {
+    private var handle: i64;
+
+    func __construct__(&self, handle: i64) -> void { self.handle = handle; }
+
+    public func isOpen(&const self) -> bool { return self.handle >= 0; }
+    public func rawHandle(&const self) -> i64 { return self.handle; }
+
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
+        if (self.handle < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.BrokenPipe, "child stdin pipe is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        return checkOsSize(rtPipeWrite(self.handle, buf.asPtr(), buf.len(), addrOf(err)), err);
+    }
+
+    public func flush(&self) -> Result[tuple[], IoError] { return Result[tuple[], IoError].ok(()); }
+    public func close(&self) -> Result[tuple[], IoError] { return closePipeHandle(self.handle); }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) { return; }
+        _ = self.close();
+        self.handle = other.handle;
+        other.handle = -1;
+    }
+
+    public func __deinit__(&self) -> void { _ = self.close(); }
+}
+
+#[noncopyable]
+public struct ChildStdout : Reader, Closer {
+    private var handle: i64;
+
+    func __construct__(&self, handle: i64) -> void { self.handle = handle; }
+
+    public func isOpen(&const self) -> bool { return self.handle >= 0; }
+    public func rawHandle(&const self) -> i64 { return self.handle; }
+
+    func intoRawHandle(self) -> i64 {
+        var owned = move(self);
+        const h = owned.handle;
+        owned.handle = -1;
+        return h;
+    }
+
+    public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
+        if (self.handle < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.BrokenPipe, "child stdout pipe is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        return checkOsSize(rtPipeRead(self.handle, buf.asMutPtr(), buf.len(), addrOf(err)), err);
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] { return closePipeHandle(self.handle); }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) { return; }
+        _ = self.close();
+        self.handle = other.handle;
+        other.handle = -1;
+    }
+
+    public func __deinit__(&self) -> void { _ = self.close(); }
+}
+
+#[noncopyable]
+public struct ChildStderr : Reader, Closer {
+    private var handle: i64;
+
+    func __construct__(&self, handle: i64) -> void { self.handle = handle; }
+
+    public func isOpen(&const self) -> bool { return self.handle >= 0; }
+    public func rawHandle(&const self) -> i64 { return self.handle; }
+
+    func intoRawHandle(self) -> i64 {
+        var owned = move(self);
+        const h = owned.handle;
+        owned.handle = -1;
+        return h;
+    }
+
+    public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
+        if (self.handle < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.BrokenPipe, "child stderr pipe is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        return checkOsSize(rtPipeRead(self.handle, buf.asMutPtr(), buf.len(), addrOf(err)), err);
+    }
+
+    public func close(&self) -> Result[tuple[], IoError] { return closePipeHandle(self.handle); }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) { return; }
+        _ = self.close();
+        self.handle = other.handle;
+        other.handle = -1;
+    }
+
+    public func __deinit__(&self) -> void { _ = self.close(); }
 }
 
 // ============================================================================
@@ -78,21 +200,10 @@ public enum Stdio {
 public struct ExitStatus {
     public var exitCode: i32;
 
-    public func __construct__(&self, exitCode: i32 = 0) -> void {
-        self.exitCode = exitCode;
-    }
-
-    public func code(&const self) -> i32 {
-        return self.exitCode;
-    }
-
-    public func success(&const self) -> bool {
-        return self.exitCode == 0;
-    }
-
-    public func __eq__(&const self, other: &const Self) -> bool {
-        return self.exitCode == other.exitCode;
-    }
+    public func __construct__(&self, exitCode: i32 = 0) -> void { self.exitCode = exitCode; }
+    public func code(&const self) -> i32 { return self.exitCode; }
+    public func success(&const self) -> bool { return self.exitCode == 0; }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.exitCode == other.exitCode; }
 }
 
 #[noncopyable]
@@ -101,31 +212,51 @@ public struct Output {
     public var stdout: List[u8];
     public var stderr: List[u8];
 
-    public func stdoutString(&const self) -> string {
-        return fromUtf8Lossy(self.stdout.asSlice());
-    }
+    public func stdoutString(&const self) -> string { return fromUtf8Lossy(self.stdout.asSlice()); }
+    public func stderrString(&const self) -> string { return fromUtf8Lossy(self.stderr.asSlice()); }
+}
 
-    public func stderrString(&const self) -> string {
-        return fromUtf8Lossy(self.stderr.asSlice());
+#[noncopyable]
+private struct DrainContext {
+    public var outBuf: List[u8];
+    public var errBuf: List[u8];
+
+    public func __construct__(&self) -> void {
+        self.outBuf = List[u8]();
+        self.errBuf = List[u8]();
+    }
+}
+
+#[abi("C")]
+private func onDrainPipeData(rawCtx: *u8, which: u32, data: *const u8, len: usize) -> void {
+    if (rawCtx == nullptr || data == nullptr || len == 0) {
+        return;
+    }
+    const ctx = ptrCast[*DrainContext](rawCtx);
+    const view = slice[u8].fromRawParts(data, len);
+    if (which == 0) {
+        ctx->outBuf.extendFromSlice(view);
+    } else {
+        ctx->errBuf.extendFromSlice(view);
     }
 }
 
 // ============================================================================
-// Child — RAII child process handle with optional piped stdio Files
+// Child — RAII child process handle with optional piped stdio handles
 // ============================================================================
 
 #[noncopyable]
 public struct Child {
     private var handle: *u8;
-    private var stdinPipe: optional[File];
-    private var stdoutPipe: optional[File];
-    private var stderrPipe: optional[File];
+    private var stdinPipe: optional[ChildStdin];
+    private var stdoutPipe: optional[ChildStdout];
+    private var stderrPipe: optional[ChildStderr];
 
     private func __construct__(&self, handle: *u8, stdinFd: i64, stdoutFd: i64, stderrFd: i64) -> void {
         self.handle = handle;
-        self.stdinPipe = if (stdinFd >= 0) optional[File](File.fromRawHandle(stdinFd)) else optional[File]();
-        self.stdoutPipe = if (stdoutFd >= 0) optional[File](File.fromRawHandle(stdoutFd)) else optional[File]();
-        self.stderrPipe = if (stderrFd >= 0) optional[File](File.fromRawHandle(stderrFd)) else optional[File]();
+        self.stdinPipe = if (stdinFd >= 0) optional[ChildStdin](ChildStdin(stdinFd)) else optional[ChildStdin]();
+        self.stdoutPipe = if (stdoutFd >= 0) optional[ChildStdout](ChildStdout(stdoutFd)) else optional[ChildStdout]();
+        self.stderrPipe = if (stderrFd >= 0) optional[ChildStderr](ChildStderr(stderrFd)) else optional[ChildStderr]();
     }
 
     public func id(&const self) -> u32 {
@@ -133,30 +264,29 @@ public struct Child {
         return rtProcChildId(self.handle);
     }
 
-    public func stdin(&self) -> *File { return self.stdinPipe.asMutPtr(); }
-    public func stdout(&self) -> *File { return self.stdoutPipe.asMutPtr(); }
-    public func stderr(&self) -> *File { return self.stderrPipe.asMutPtr(); }
+    public func stdin(&self) -> *ChildStdin { return self.stdinPipe.asMutPtr(); }
+    public func stdout(&self) -> *ChildStdout { return self.stdoutPipe.asMutPtr(); }
+    public func stderr(&self) -> *ChildStderr { return self.stderrPipe.asMutPtr(); }
 
-    public func takeStdin(&self) -> optional[File] {
-        if (!self.stdinPipe.hasValue()) { return optional[File](); }
-        return optional[File](self.stdinPipe.take());
+    public func takeStdin(&self) -> optional[ChildStdin] {
+        if (!self.stdinPipe.hasValue()) { return optional[ChildStdin](); }
+        return optional[ChildStdin](self.stdinPipe.take());
     }
 
-    public func takeStdout(&self) -> optional[File] {
-        if (!self.stdoutPipe.hasValue()) { return optional[File](); }
-        return optional[File](self.stdoutPipe.take());
+    public func takeStdout(&self) -> optional[ChildStdout] {
+        if (!self.stdoutPipe.hasValue()) { return optional[ChildStdout](); }
+        return optional[ChildStdout](self.stdoutPipe.take());
     }
 
-    public func takeStderr(&self) -> optional[File] {
-        if (!self.stderrPipe.hasValue()) { return optional[File](); }
-        return optional[File](self.stderrPipe.take());
+    public func takeStderr(&self) -> optional[ChildStderr] {
+        if (!self.stderrPipe.hasValue()) { return optional[ChildStderr](); }
+        return optional[ChildStderr](self.stderrPipe.take());
     }
 
     public func wait(&self) -> Result[ExitStatus, IoError] {
         if (self.handle == nullptr) {
             return Result[ExitStatus, IoError].err(IoError(IoErrorKind.InvalidInput, "child process handle is closed"));
         }
-        // Drop stdin pipe so child sees EOF if waiting on stdin.
         self.stdinPipe.reset();
         var code: i32 = 0;
         var err: i32 = 0;
@@ -187,37 +317,40 @@ public struct Child {
             return Result[tuple[], IoError].ok(());
         }
         var err: i32 = 0;
-        if (rtProcChildKill(self.handle, addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
+        return checkOsUnit(rtProcChildKill(self.handle, addrOf(err)), err);
     }
 
+    // Concurrently drains stdout and stderr pipes to prevent pipe-buffer deadlocks before waiting.
     public func waitWithOutput(self) -> Result[Output, IoError] {
         var owned = move(self);
         owned.stdinPipe.reset();
-        var outBytes = List[u8]();
-        var errBytes = List[u8]();
+        var outFd: i64 = -1;
+        var errFd: i64 = -1;
         if (owned.stdoutPipe.hasValue()) {
-            var f = owned.stdoutPipe.take();
-            var r = readAll(f);
-            if (r.isErr()) {
-                return Result[Output, IoError].err(r.takeError());
-            }
-            outBytes = r.take();
+            outFd = owned.stdoutPipe.take().intoRawHandle();
         }
         if (owned.stderrPipe.hasValue()) {
-            var f = owned.stderrPipe.take();
-            var r = readAll(f);
-            if (r.isErr()) {
-                return Result[Output, IoError].err(r.takeError());
+            errFd = owned.stderrPipe.take().intoRawHandle();
+        }
+        var drain = DrainContext();
+        if (outFd >= 0 || errFd >= 0) {
+            var drainErr: i32 = 0;
+            const rc = rtProcDrainPipes(outFd, errFd, onDrainPipeData, ptrCast[*u8](addrOf(drain)), addrOf(drainErr));
+            var closeErr: i32 = 0;
+            if (outFd >= 0) { _ = rtPipeClose(outFd, addrOf(closeErr)); }
+            if (errFd >= 0) { _ = rtPipeClose(errFd, addrOf(closeErr)); }
+            if (rc != 0) {
+                return Result[Output, IoError].err(IoError.fromOsError(drainErr));
             }
-            errBytes = r.take();
         }
         var st = owned.wait();
         if (st.isErr()) {
             return Result[Output, IoError].err(st.takeError());
         }
+        var outBytes = List[u8]();
+        var errBytes = List[u8]();
+        swap(outBytes, drain.outBuf);
+        swap(errBytes, drain.errBuf);
         return Result[Output, IoError].ok(Output(status = st.value(), stdout = move(outBytes), stderr = move(errBytes)));
     }
 
@@ -259,7 +392,7 @@ public struct Command {
     private var argv: List[string];
     private var cwd: string;
     private var envKeys: List[string];
-    private var envVals: List[string];
+    private var envVals: List[optional[string]]; // empty optional marks explicit env removal
     private var clearEnvFlag: bool;
     private var stdinCfg: Stdio;
     private var stdoutCfg: Stdio;
@@ -270,7 +403,7 @@ public struct Command {
         self.argv = List[string]();
         self.cwd = "";
         self.envKeys = List[string]();
-        self.envVals = List[string]();
+        self.envVals = List[optional[string]]();
         self.clearEnvFlag = false;
         self.stdinCfg = Stdio.Inherit;
         self.stdoutCfg = Stdio.Inherit;
@@ -296,7 +429,13 @@ public struct Command {
 
     public func env(&self, key: string, value: string) -> &Self {
         self.envKeys.push(move(key));
-        self.envVals.push(move(value));
+        self.envVals.push(optional[string](move(value)));
+        return self;
+    }
+
+    public func envRemove(&self, key: string) -> &Self {
+        self.envKeys.push(move(key));
+        self.envVals.push(optional[string]());
         return self;
     }
 
@@ -307,22 +446,11 @@ public struct Command {
         return self;
     }
 
-    public func stdin(&self, cfg: Stdio) -> &Self {
-        self.stdinCfg = cfg;
-        return self;
-    }
+    public func stdin(&self, cfg: Stdio) -> &Self { self.stdinCfg = cfg; return self; }
+    public func stdout(&self, cfg: Stdio) -> &Self { self.stdoutCfg = cfg; return self; }
+    public func stderr(&self, cfg: Stdio) -> &Self { self.stderrCfg = cfg; return self; }
 
-    public func stdout(&self, cfg: Stdio) -> &Self {
-        self.stdoutCfg = cfg;
-        return self;
-    }
-
-    public func stderr(&self, cfg: Stdio) -> &Self {
-        self.stderrCfg = cfg;
-        return self;
-    }
-
-    public func spawn(&const self) -> Result[Child, IoError] {
+    private func spawnWithStdio(&const self, stdinMode: Stdio, stdoutMode: Stdio, stderrMode: Stdio) -> Result[Child, IoError] {
         const argCount = self.argv.len();
         var argPtrs = List[*const u8].withCapacity(argCount);
         var argLens = List[usize].withCapacity(argCount);
@@ -338,11 +466,17 @@ public struct Command {
         var evLens = List[usize].withCapacity(envCount);
         for (var i: usize = 0; i < envCount; i += 1) {
             const kb = self.envKeys[i].bytes();
-            const vb = self.envVals[i].bytes();
             ekPtrs.push(kb.asPtr());
             ekLens.push(kb.len());
-            evPtrs.push(vb.asPtr());
-            evLens.push(vb.len());
+            const valOpt: &const optional[string] = self.envVals[i];
+            if (valOpt.hasValue()) {
+                const vb = valOpt.value().bytes();
+                evPtrs.push(vb.asPtr());
+                evLens.push(vb.len());
+            } else {
+                evPtrs.push(nullptr);
+                evLens.push(usize.MAX);
+            }
         }
         const pb = self.program.bytes();
         const cb = self.cwd.bytes();
@@ -357,7 +491,7 @@ public struct Command {
             ekPtrs.asSlice().asPtr(), ekLens.asSlice().asPtr(),
             evPtrs.asSlice().asPtr(), evLens.asSlice().asPtr(), envCount,
             if (self.clearEnvFlag) cast[u8](1) else cast[u8](0),
-            cast[u32](self.stdinCfg), cast[u32](self.stdoutCfg), cast[u32](self.stderrCfg),
+            cast[u32](stdinMode), cast[u32](stdoutMode), cast[u32](stderrMode),
             addrOf(inFd), addrOf(outFd), addrOf(errFd),
             addrOf(err)
         );
@@ -365,6 +499,10 @@ public struct Command {
             return Result[Child, IoError].err(IoError.fromOsError(err));
         }
         return Result[Child, IoError].ok(Child(h, inFd, outFd, errFd));
+    }
+
+    public func spawn(&const self) -> Result[Child, IoError] {
+        return self.spawnWithStdio(self.stdinCfg, self.stdoutCfg, self.stderrCfg);
     }
 
     public func status(&const self) -> Result[ExitStatus, IoError] {
@@ -376,14 +514,8 @@ public struct Command {
         return child.wait();
     }
 
-    public func output(&self) -> Result[Output, IoError] {
-        const prevOut = self.stdoutCfg;
-        const prevErr = self.stderrCfg;
-        self.stdoutCfg = Stdio.Piped;
-        self.stderrCfg = Stdio.Piped;
-        var cRes = self.spawn();
-        self.stdoutCfg = prevOut;
-        self.stderrCfg = prevErr;
+    public func output(&const self) -> Result[Output, IoError] {
+        var cRes = self.spawnWithStdio(self.stdinCfg, Stdio.Piped, Stdio.Piped);
         if (cRes.isErr()) {
             return Result[Output, IoError].err(cRes.takeError());
         }

@@ -1,16 +1,29 @@
 #include "ink/runtime/runtime.h"
 #include "os_sync.h"
+#include "pal_internal.h"
+#include "pal_utf.h"
 
+#include <limits.h>
+#include <stdalign.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+enum
+{
+    INK_BACKTRACE_MAX_FRAMES = 128U,
+    INK_MAX_SYMBOL_NAME_CHARS = 512U,
+};
 
-typedef struct InkDbgHelpSymbolInfo
+#if defined(_WIN32)
+enum
+{
+    INK_SYMOPT_UNDNAME = 0x00000002U,
+    INK_SYMOPT_DEFERRED_LOADS = 0x00000004U,
+    INK_SYMOPT_LOAD_LINES = 0x00000010U,
+};
+
+// Matches Win32 SYMBOL_INFOW and IMAGEHLP_LINEW64 without requiring static dbghelp.lib linkage.
+typedef struct InkDbgHelpSymbolInfoW
 {
         ULONG SizeOfStruct;
         ULONG TypeIndex;
@@ -26,28 +39,33 @@ typedef struct InkDbgHelpSymbolInfo
         ULONG Tag;
         ULONG NameLen;
         ULONG MaxNameLen;
-        CHAR Name[1];
-} InkDbgHelpSymbolInfo;
+        WCHAR Name[1];
+} InkDbgHelpSymbolInfoW;
 
-typedef struct InkDbgHelpLine64
+typedef struct InkDbgHelpLineW64
 {
         DWORD SizeOfStruct;
         PVOID Key;
         DWORD LineNumber;
-        PCHAR FileName;
+        PWSTR FileName;
         DWORD64 Address;
-} InkDbgHelpLine64;
+} InkDbgHelpLineW64;
 
-typedef BOOL(WINAPI* InkSymInitializeFn)(HANDLE, PCSTR, BOOL);
+_Static_assert(sizeof(InkDbgHelpSymbolInfoW) == 88U, "InkDbgHelpSymbolInfoW size mismatch");
+_Static_assert(offsetof(InkDbgHelpSymbolInfoW, Name) == 84U, "InkDbgHelpSymbolInfoW.Name offset mismatch");
+_Static_assert(sizeof(InkDbgHelpLineW64) == (sizeof(void*) == 8U ? 40U : 24U), "InkDbgHelpLineW64 size mismatch");
+
+typedef BOOL(WINAPI* InkSymInitializeWFn)(HANDLE, PCWSTR, BOOL);
+typedef DWORD(WINAPI* InkSymGetOptionsFn)(void);
 typedef DWORD(WINAPI* InkSymSetOptionsFn)(DWORD);
-typedef BOOL(WINAPI* InkSymFromAddrFn)(HANDLE, DWORD64, PDWORD64, InkDbgHelpSymbolInfo*);
-typedef BOOL(WINAPI* InkSymGetLineFromAddr64Fn)(HANDLE, DWORD64, PDWORD, InkDbgHelpLine64*);
+typedef BOOL(WINAPI* InkSymFromAddrWFn)(HANDLE, DWORD64, PDWORD64, InkDbgHelpSymbolInfoW*);
+typedef BOOL(WINAPI* InkSymGetLineFromAddrW64Fn)(HANDLE, DWORD64, PDWORD, InkDbgHelpLineW64*);
 
 static InkOsLock DbgHelpLock = INK_OS_LOCK_INIT;
 static bool DbgHelpInitAttempted = false;
 static bool DbgHelpReady = false;
-static InkSymFromAddrFn DbgSymFromAddr = NULL;
-static InkSymGetLineFromAddr64Fn DbgSymGetLineFromAddr64 = NULL;
+static InkSymFromAddrWFn DbgSymFromAddrW = NULL;
+static InkSymGetLineFromAddrW64Fn DbgSymGetLineFromAddrW64 = NULL;
 
 static void ensureDbgHelpLocked(void)
 {
@@ -56,27 +74,42 @@ static void ensureDbgHelpLocked(void)
         return;
     }
     DbgHelpInitAttempted = true;
-    HMODULE Mod = LoadLibraryW(L"dbghelp.dll");
+    HMODULE Mod = palLoadSystemLibrary(L"dbghelp.dll");
     if (Mod == NULL)
     {
         return;
     }
-    InkSymInitializeFn InitFn = (InkSymInitializeFn)(void*)GetProcAddress(Mod, "SymInitialize");
+    InkSymInitializeWFn InitFn = (InkSymInitializeWFn)(void*)GetProcAddress(Mod, "SymInitializeW");
+    InkSymGetOptionsFn GetOptFn = (InkSymGetOptionsFn)(void*)GetProcAddress(Mod, "SymGetOptions");
     InkSymSetOptionsFn SetOptFn = (InkSymSetOptionsFn)(void*)GetProcAddress(Mod, "SymSetOptions");
-    DbgSymFromAddr = (InkSymFromAddrFn)(void*)GetProcAddress(Mod, "SymFromAddr");
-    DbgSymGetLineFromAddr64 = (InkSymGetLineFromAddr64Fn)(void*)GetProcAddress(Mod, "SymGetLineFromAddr64");
-    if (InitFn == NULL || DbgSymFromAddr == NULL)
+    DbgSymFromAddrW = (InkSymFromAddrWFn)(void*)GetProcAddress(Mod, "SymFromAddrW");
+    DbgSymGetLineFromAddrW64 = (InkSymGetLineFromAddrW64Fn)(void*)GetProcAddress(Mod, "SymGetLineFromAddrW64");
+    if (InitFn == NULL || DbgSymFromAddrW == NULL)
     {
+        DbgSymFromAddrW = NULL;
+        DbgSymGetLineFromAddrW64 = NULL;
+        FreeLibrary(Mod);
         return;
     }
     if (SetOptFn != NULL)
     {
-        // SYMOPT_UNDNAME (0x02) | SYMOPT_DEFERRED_LOADS (0x04) | SYMOPT_LOAD_LINES (0x10)
-        SetOptFn(0x16U);
+        const DWORD Existing = GetOptFn != NULL ? GetOptFn() : 0U;
+        SetOptFn(Existing | INK_SYMOPT_UNDNAME | INK_SYMOPT_DEFERRED_LOADS | INK_SYMOPT_LOAD_LINES);
     }
     if (InitFn(GetCurrentProcess(), NULL, TRUE))
     {
         DbgHelpReady = true;
+    }
+    else if (GetLastError() == ERROR_INVALID_PARAMETER)
+    {
+        // SymInitialize returns ERROR_INVALID_PARAMETER if another component (e.g. ASan/host) already initialized it.
+        DbgHelpReady = true;
+    }
+    else
+    {
+        DbgSymFromAddrW = NULL;
+        DbgSymGetLineFromAddrW64 = NULL;
+        FreeLibrary(Mod);
     }
 }
 #else
@@ -94,6 +127,7 @@ typedef void (*InkPanicHookFn)(const uint8_t*, size_t, const uint8_t*, size_t, u
 static InkOsLock PanicHookLock = INK_OS_LOCK_INIT;
 static InkPanicHookFn CurrentPanicHook = NULL;
 static void* CurrentPanicHookData = NULL;
+static INK_THREAD_LOCAL bool InPanic = false;
 
 void __ink_set_panic_hook(void (*Hook)(const uint8_t*, size_t, const uint8_t*, size_t, uint32_t, void*), void* UserData)
 {
@@ -123,16 +157,112 @@ static void writeStderrLiteral(const char* Text)
     writeStderrBytes((const uint8_t*)Text, strlen(Text));
 }
 
-void __ink_panic(const uint8_t* MsgPtr, size_t MsgLen, const uint8_t* FilePtr, size_t FileLen, uint32_t Line)
+static void copyTruncatedUtf8(const uint8_t* Src, size_t SrcLen, uint8_t* OutBuf, size_t OutCap, size_t* OutLen)
 {
-    osLockAcquire(&PanicHookLock);
-    InkPanicHookFn Hook = CurrentPanicHook;
-    void* UserData = CurrentPanicHookData;
-    osLockRelease(&PanicHookLock);
-
-    if (Hook != NULL)
+    if (OutBuf == NULL || OutCap == 0U || SrcLen == 0U)
     {
-        Hook(MsgPtr, MsgLen, FilePtr, FileLen, Line, UserData);
+        if (OutLen != NULL)
+        {
+            *OutLen = 0U;
+        }
+        return;
+    }
+    size_t CopyLen = SrcLen;
+    if (CopyLen > OutCap)
+    {
+        CopyLen = OutCap;
+        while (CopyLen > 0U && (Src[CopyLen] & 0xC0U) == 0x80U)
+        {
+            --CopyLen;
+        }
+    }
+    if (CopyLen > 0U)
+    {
+        memcpy(OutBuf, Src, CopyLen);
+    }
+    if (OutLen != NULL)
+    {
+        *OutLen = CopyLen;
+    }
+}
+
+#if defined(_WIN32)
+static void copyWideToTruncatedUtf8(const wchar_t* Wide, size_t WideLen, uint8_t* OutBuf, size_t OutCap, size_t* OutLen)
+{
+    if (Wide == NULL || WideLen == 0U || OutBuf == NULL || OutCap == 0U)
+    {
+        if (OutLen != NULL)
+        {
+            *OutLen = 0U;
+        }
+        return;
+    }
+    if (WideLen > (size_t)INT32_MAX)
+    {
+        WideLen = (size_t)INT32_MAX;
+    }
+    const int Needed = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, NULL, 0, NULL, NULL);
+    if (Needed <= 0)
+    {
+        if (OutLen != NULL)
+        {
+            *OutLen = 0U;
+        }
+        return;
+    }
+    if ((size_t)Needed <= OutCap)
+    {
+        const int Written = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, (char*)OutBuf, Needed, NULL, NULL);
+        if (OutLen != NULL)
+        {
+            *OutLen = Written > 0 ? (size_t)Written : 0U;
+        }
+        return;
+    }
+    uint8_t* Tmp = (uint8_t*)malloc((size_t)Needed);
+    if (Tmp == NULL)
+    {
+        if (OutLen != NULL)
+        {
+            *OutLen = 0U;
+        }
+        return;
+    }
+    const int Written = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)WideLen, (char*)Tmp, Needed, NULL, NULL);
+    if (Written > 0)
+    {
+        copyTruncatedUtf8(Tmp, (size_t)Written, OutBuf, OutCap, OutLen);
+    }
+    else if (OutLen != NULL)
+    {
+        *OutLen = 0U;
+    }
+    free(Tmp);
+}
+#endif
+
+INK_RUNTIME_NORETURN void __ink_panic(const uint8_t* MsgPtr, size_t MsgLen, const uint8_t* FilePtr, size_t FileLen, uint32_t Line)
+{
+    // Guard against recursive panics inside a custom panic hook.
+    if (!InPanic)
+    {
+        InPanic = true;
+        osLockAcquire(&PanicHookLock);
+        InkPanicHookFn Hook = CurrentPanicHook;
+        void* UserData = CurrentPanicHookData;
+        osLockRelease(&PanicHookLock);
+
+        if (Hook != NULL)
+        {
+            Hook(MsgPtr, MsgLen, FilePtr, FileLen, Line, UserData);
+        }
+    }
+    else
+    {
+        writeStderrLiteral("ink panic: recursive panic while processing panic hook\n");
+        int32_t FlushErr = 0;
+        (void)__ink_io_stderr_flush(&FlushErr);
+        __ink_trap(INK_TRAP_PANIC);
     }
 
     writeStderrLiteral("ink panic");
@@ -159,7 +289,7 @@ void __ink_panic(const uint8_t* MsgPtr, size_t MsgLen, const uint8_t* FilePtr, s
     writeStderrLiteral("\n");
     int32_t FlushErr = 0;
     (void)__ink_io_stderr_flush(&FlushErr);
-    __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    __ink_trap(INK_TRAP_PANIC);
 }
 
 size_t __ink_backtrace_capture(uintptr_t* OutFrames, size_t MaxFrames, size_t SkipFrames)
@@ -169,9 +299,13 @@ size_t __ink_backtrace_capture(uintptr_t* OutFrames, size_t MaxFrames, size_t Sk
         return 0U;
     }
 #if defined(_WIN32)
+    if (SkipFrames >= (size_t)UINT32_MAX)
+    {
+        return 0U;
+    }
     const DWORD Skip = (DWORD)(SkipFrames + 1U);
-    const DWORD Cap = MaxFrames > 62U ? 62U : (DWORD)MaxFrames;
-    void* Raw[64];
+    const DWORD Cap = MaxFrames > (size_t)INK_BACKTRACE_MAX_FRAMES ? (DWORD)INK_BACKTRACE_MAX_FRAMES : (DWORD)MaxFrames;
+    void* Raw[INK_BACKTRACE_MAX_FRAMES];
     const USHORT Captured = RtlCaptureStackBackTrace(Skip, Cap, Raw, NULL);
     for (USHORT I = 0U; I < Captured; ++I)
     {
@@ -179,9 +313,14 @@ size_t __ink_backtrace_capture(uintptr_t* OutFrames, size_t MaxFrames, size_t Sk
     }
     return (size_t)Captured;
 #elif INK_HAS_EXECINFO
-    void* Raw[128];
+    if (SkipFrames >= (size_t)INK_BACKTRACE_MAX_FRAMES - 1U)
+    {
+        return 0U;
+    }
+    void* Raw[INK_BACKTRACE_MAX_FRAMES];
     const size_t TotalSkip = SkipFrames + 1U;
-    const size_t Request = MaxFrames + TotalSkip > 128U ? 128U : (MaxFrames + TotalSkip);
+    const size_t Available = (size_t)INK_BACKTRACE_MAX_FRAMES - TotalSkip;
+    const size_t Request = (MaxFrames > Available ? Available : MaxFrames) + TotalSkip;
     const int Count = backtrace(Raw, (int)Request);
     if (Count <= 0 || (size_t)Count <= TotalSkip)
     {
@@ -229,51 +368,38 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
         osLockRelease(&DbgHelpLock);
         return false;
     }
-    uint8_t Storage[sizeof(InkDbgHelpSymbolInfo) + 512U];
-    memset(Storage, 0, sizeof(Storage));
-    InkDbgHelpSymbolInfo* Sym = (InkDbgHelpSymbolInfo*)Storage;
-    Sym->SizeOfStruct = (ULONG)sizeof(InkDbgHelpSymbolInfo);
-    Sym->MaxNameLen = 511U;
+    union
+    {
+            InkDbgHelpSymbolInfoW Sym;
+            uint8_t Raw[sizeof(InkDbgHelpSymbolInfoW) + INK_MAX_SYMBOL_NAME_CHARS * sizeof(WCHAR)];
+    } SymStorage;
+    memset(&SymStorage, 0, sizeof(SymStorage));
+    SymStorage.Sym.SizeOfStruct = (ULONG)sizeof(InkDbgHelpSymbolInfoW);
+    SymStorage.Sym.MaxNameLen = INK_MAX_SYMBOL_NAME_CHARS;
     DWORD64 Disp = 0U;
     bool Resolved = false;
-    if (DbgSymFromAddr(GetCurrentProcess(), (DWORD64)Addr, &Disp, Sym))
+    if (DbgSymFromAddrW(GetCurrentProcess(), (DWORD64)Addr, &Disp, &SymStorage.Sym))
     {
         Resolved = true;
-        const size_t NameLen = strlen(Sym->Name);
-        if (OutSymLen != NULL)
-        {
-            *OutSymLen = NameLen;
-        }
-        if (SymBuf != NULL && SymCap > 0U)
-        {
-            const size_t CopyLen = NameLen < SymCap ? NameLen : SymCap;
-            memcpy(SymBuf, Sym->Name, CopyLen);
-        }
+        const size_t NameLen = SymStorage.Sym.NameLen > 0U ? (size_t)SymStorage.Sym.NameLen : wcslen(SymStorage.Sym.Name);
+        copyWideToTruncatedUtf8(SymStorage.Sym.Name, NameLen, SymBuf, SymCap, OutSymLen);
     }
-    if (DbgSymGetLineFromAddr64 != NULL)
+    if (DbgSymGetLineFromAddrW64 != NULL)
     {
-        InkDbgHelpLine64 LineInfo;
+        InkDbgHelpLineW64 LineInfo;
         memset(&LineInfo, 0, sizeof(LineInfo));
-        LineInfo.SizeOfStruct = (DWORD)sizeof(InkDbgHelpLine64);
+        LineInfo.SizeOfStruct = (DWORD)sizeof(InkDbgHelpLineW64);
         DWORD LineDisp = 0U;
-        if (DbgSymGetLineFromAddr64(GetCurrentProcess(), (DWORD64)Addr, &LineDisp, &LineInfo))
+        if (DbgSymGetLineFromAddrW64(GetCurrentProcess(), (DWORD64)Addr, &LineDisp, &LineInfo))
         {
+            Resolved = true;
             if (OutLine != NULL)
             {
                 *OutLine = (uint32_t)LineInfo.LineNumber;
             }
             if (LineInfo.FileName != NULL)
             {
-                const size_t FileLen = strlen(LineInfo.FileName);
-                if (OutFileLen != NULL)
-                {
-                    *OutFileLen = FileLen;
-                }
-                if (FileBuf != NULL && FileCap > 0U)
-                {
-                    const size_t CopyLen = FileLen < FileCap ? FileLen : FileCap;
-                    memcpy(FileBuf, LineInfo.FileName, CopyLen);
-                }
+                copyWideToTruncatedUtf8(LineInfo.FileName, wcslen(LineInfo.FileName), FileBuf, FileCap, OutFileLen);
             }
         }
     }
@@ -281,30 +407,15 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
     return Resolved;
 #else
     Dl_info Info;
-    if (dladdr((const void*)Addr, &Info) != 0 && Info.dli_sname != NULL)
+    if (dladdr((const void*)Addr, &Info) != 0 && (Info.dli_sname != NULL || Info.dli_fname != NULL))
     {
-        const size_t NameLen = strlen(Info.dli_sname);
-        if (OutSymLen != NULL)
+        if (Info.dli_sname != NULL)
         {
-            *OutSymLen = NameLen;
-        }
-        if (SymBuf != NULL && SymCap > 0U)
-        {
-            const size_t CopyLen = NameLen < SymCap ? NameLen : SymCap;
-            memcpy(SymBuf, Info.dli_sname, CopyLen);
+            copyTruncatedUtf8((const uint8_t*)Info.dli_sname, strlen(Info.dli_sname), SymBuf, SymCap, OutSymLen);
         }
         if (Info.dli_fname != NULL)
         {
-            const size_t FileLen = strlen(Info.dli_fname);
-            if (OutFileLen != NULL)
-            {
-                *OutFileLen = FileLen;
-            }
-            if (FileBuf != NULL && FileCap > 0U)
-            {
-                const size_t CopyLen = FileLen < FileCap ? FileLen : FileCap;
-                memcpy(FileBuf, Info.dli_fname, CopyLen);
-            }
+            copyTruncatedUtf8((const uint8_t*)Info.dli_fname, strlen(Info.dli_fname), FileBuf, FileCap, OutFileLen);
         }
         return true;
     }

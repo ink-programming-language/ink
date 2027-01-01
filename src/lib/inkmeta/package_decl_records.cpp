@@ -677,21 +677,43 @@ namespace ink::inkmeta
                             VisitOrder.push_back(*IfaceTy);
                             VisitOrder.insert(VisitOrder.end(), Updated.AllInterfaces.begin(), Updated.AllInterfaces.end());
                             std::vector<sema::InterfaceSlotBinding> SelfBindings;
+                            bool SelfBindingsComplete = true;
                             for (const hir::TypeId CurIface : VisitOrder)
                             {
                                 const auto& CurVal = Session.typeTable().get(CurIface);
-                                const auto* CurCont = Session.findExpandedContainer(CurVal.NominalDef, CurVal.InstanceKey);
+                                const auto CurContRes = Session.getExpandedContainer(CurVal.NominalDef, CurVal.InstanceKey);
+                                if (!CurContRes)
+                                {
+                                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "failed to load interface container: " + CurContRes.error().Message, DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
+                                }
+                                const auto* CurCont = *CurContRes;
                                 if (CurCont == nullptr)
                                 {
-                                    continue;
+                                    SelfBindingsComplete = false;
+                                    break;
                                 }
                                 for (const hir::DefId MDef : CurCont->OrderedDecls)
                                 {
                                     const auto* MHdr = Session.findLoadedDeclHeader(MDef);
-                                    const auto* MFn = Session.findFunctionDetail(MDef, CurVal.InstanceKey);
-                                    if (MHdr == nullptr || MFn == nullptr || MHdr->Kind != sema::SemDeclKind::Method)
+                                    if (MHdr == nullptr)
+                                    {
+                                        SelfBindingsComplete = false;
+                                        break;
+                                    }
+                                    if (MHdr->Kind != sema::SemDeclKind::Method)
                                     {
                                         continue;
+                                    }
+                                    const auto MFnRes = Session.getFunctionDetail(MDef, CurVal.InstanceKey);
+                                    if (!MFnRes)
+                                    {
+                                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "failed to load interface method detail: " + MFnRes.error().Message, DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
+                                    }
+                                    const auto* MFn = *MFnRes;
+                                    if (MFn == nullptr)
+                                    {
+                                        SelfBindingsComplete = false;
+                                        break;
                                     }
                                     sema::InterfaceSlotBinding Binding;
                                     Binding.Requirement = {CurIface, MDef};
@@ -703,15 +725,33 @@ namespace ink::inkmeta
                                     }
                                     SelfBindings.push_back(Binding);
                                 }
+                                if (!SelfBindingsComplete)
+                                {
+                                    break;
+                                }
                             }
-                            Updated.InterfaceBindings[*IfaceTy] = std::move(SelfBindings);
-                            sema::SemaSession::MetadataHydrationGuard Guard(Session);
-                            Session.storeNominalHierarchy(*IfaceTy, std::move(Updated));
+                            if (SelfBindingsComplete || DrainingDeferredHydrations)
+                            {
+                                Updated.InterfaceBindings[*IfaceTy] = std::move(SelfBindings);
+                                sema::SemaSession::MetadataHydrationGuard Guard(Session);
+                                Session.storeNominalHierarchy(*IfaceTy, std::move(Updated));
+                            }
+                            else
+                            {
+                                DeferredDeclHydrations.emplace_back(DeclHeaderRef, Def);
+                                ActiveDeclResolving.erase(DeclHeaderRef.RecordIndex);
+                                return Session.findLoadedDeclHeader(Def);
+                            }
                         }
                     }
                 }
             }
             HydratedDeclDetails.insert(DeclHeaderRef.RecordIndex);
+        }
+        ActiveDeclResolving.erase(DeclHeaderRef.RecordIndex);
+        if (auto DrainRes = drainDeferredHydrations(Session); !DrainRes)
+        {
+            return std::unexpected(std::move(DrainRes.error()));
         }
         return Session.findLoadedDeclHeader(Def);
     }

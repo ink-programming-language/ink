@@ -814,6 +814,11 @@ namespace ink::inkmeta
             sema::SemaSession::MetadataHydrationGuard Guard(Session);
             Session.storeExpandedContainer(TargetDef, nullptr, std::move(Cont));
         }
+        ActiveShapeHydration.erase(Local->RecordIndex);
+        if (auto DrainRes = drainDeferredHydrations(Session); !DrainRes)
+        {
+            return std::unexpected(std::move(DrainRes.error()));
+        }
         return Session.findExpandedContainer(TargetDef, nullptr);
     }
 
@@ -2471,33 +2476,12 @@ namespace ink::inkmeta
                     Session.nameResolver().scope(StrCont->ContainerScope).BoundSelfType = StrType;
                 }
             }
-            else if (*ItemKind == sema::WellKnownItemKind::TaskType)
-            {
-                Session.typeTable().bindTaskTemplate(*Def);
-            }
-            else if (*ItemKind == sema::WellKnownItemKind::GeneratorType)
-            {
-                Session.typeTable().bindGeneratorTemplate(*Def, hir::GeneratorKind::Sync);
-            }
-            else if (*ItemKind == sema::WellKnownItemKind::AsyncGeneratorType)
-            {
-                Session.typeTable().bindGeneratorTemplate(*Def, hir::GeneratorKind::Async);
-            }
-            else if (sema::WellKnownItems::isRuntimeReflectHandleKind(*ItemKind))
-            {
-                Session.typeTable().bindRuntimeReflectHandle(*Def);
-            }
         }
         if (!Rec->atEnd())
         {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "trailing bytes in WellKnownItemsRecord", Manifest.WellKnownItemsRef->SectionKind, Manifest.WellKnownItemsRef->RecordIndex));
         }
-        const auto SliceDef = OutItems.tryGet(sema::WellKnownItemKind::SliceType);
-        const auto MutSliceDef = OutItems.tryGet(sema::WellKnownItemKind::MutSliceType);
-        if (SliceDef && MutSliceDef)
-        {
-            Session.typeTable().bindBuiltinSliceDefs(*SliceDef, *MutSliceDef);
-        }
+        sema::WellKnownItems::syncTypeTableBindings(Session);
         return true;
     }
 } // namespace ink::inkmeta

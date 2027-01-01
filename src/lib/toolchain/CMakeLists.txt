@@ -67,4 +67,4 @@ ink_add_library(toolchain_mgr manager/toolchain_registry.cpp manager/sysroot_ins
 target_link_libraries(ink_toolchain_mgr PUBLIC ink::core ink::target PRIVATE ink::toolchain_formats)
 
 ink_add_library(loader loader/process_loader.cpp)
-target_link_libraries(ink_loader PUBLIC ink::core ink::target ink::inkmeta PRIVATE ink::hir ink::sema ink::runtime ink::llvm LLVMJITLink LLVMObject)
+target_link_libraries(ink_loader PUBLIC ink::core ink::target ink::inkmeta PRIVATE ink::hir ink::sema ink::runtime_host ink::llvm LLVMJITLink LLVMObject)

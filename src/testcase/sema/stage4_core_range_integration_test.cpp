@@ -320,7 +320,7 @@ namespace ink::sema::test
             const std::string CoreUtilSrc = readRepoSourceFile("src/std/core/util.ink");
             const std::string CoreModSrc = readRepoSourceFile("src/std/core/mod.ink");
 
-            // 1. Complete std.core API verification without importing std.core explicitly (except tryCString).
+            // 1. Complete std.core API verification without importing std.core explicitly (except non-prelude Cell/replace).
             {
                 SemaSessionOptions Opts;
                 Opts.CurrentPackageName = "app";
@@ -330,7 +330,7 @@ namespace ink::sema::test
                 ASSERT_TRUE(Harness.addSourceModule("std.core.util", CoreUtilSrc, "std.core").has_value());
                 ASSERT_TRUE(Harness.addSourceModule("std.core", CoreModSrc, "std.core", "src/std/core/mod.ink").has_value());
                 const auto App = Harness.addSourceModule("app", R"ink(
-                    from std.core import tryCString;
+                    from std.core import Result, replace;
 
                     comptime func verifyCoreApis() -> bool {
                         // Numerics & char
@@ -366,10 +366,10 @@ namespace ink::sema::test
                         }
                         if (chCount != 5) { compileError("chars count"); }
 
-                        const csOk = tryCString("abc");
-                        const csEmpty = tryCString("");
-                        const csBad = tryCString("a\0b");
-                        if (!csOk.hasValue() || !csEmpty.hasValue() || csBad.hasValue()) { compileError("tryCString"); }
+                        const okRes = Result[i32, i32].ok(10);
+                        if (!okRes.isOk() || okRes.value() != 10) { compileError("Result"); }
+                        var rv: i32 = 3;
+                        if (replace(rv, 9) != 3 || rv != 9) { compileError("replace"); }
 
                         // Heap allocArray (default & copy), freeArray, swap
                         var a: i32 = 11;
@@ -400,7 +400,7 @@ namespace ink::sema::test
                 ASSERT_TRUE(Out.Succeeded) << Harness.dumpDiagnostics();
             }
 
-            // 2. Non-prelude name `tryCString` must NOT be visible unqualified without import!
+            // 2. Non-prelude name `Cell` must NOT be visible unqualified without import!
             {
                 SemaSessionOptions Opts;
                 Opts.CurrentPackageName = "app";
@@ -409,7 +409,7 @@ namespace ink::sema::test
                 ASSERT_TRUE(Harness.addSourceModule("std.builtin", BuiltinSrc, "std.builtin").has_value());
                 ASSERT_TRUE(Harness.addSourceModule("std.core.util", CoreUtilSrc, "std.core").has_value());
                 ASSERT_TRUE(Harness.addSourceModule("std.core", CoreModSrc, "std.core", "src/std/core/mod.ink").has_value());
-                ASSERT_TRUE(Harness.addSourceModule("app", "public func f() -> bool { return tryCString(\"a\").hasValue(); }", "app").has_value());
+                ASSERT_TRUE(Harness.addSourceModule("app", "public func f() -> i32 { const c = Cell[i32](1); return c.get(); }", "app").has_value());
                 const auto Out = Harness.compile();
                 EXPECT_FALSE(Out.Succeeded);
                 EXPECT_TRUE(Harness.hasDiagnostic(core::DiagnosticKind::SemaUndefinedSymbol)) << Harness.dumpDiagnostics();

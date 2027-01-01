@@ -51,11 +51,10 @@ Ink 允许同作用域后向引用、同包模块循环导入、编译期分支�
 
 | 模式 | Phase 0 核验已加载依赖 | 本包待完成的绑定 |
 | --- | --- | --- |
-| `Normal` | `std.builtin`、`std.core` | 发行构建器指定的[上层标准库语言项](session.md#arch-sema-task-items)及[集合模块私有操作](session.md#arch-sema-core-items) |
+| `Normal` | `std.builtin`、`std.core` | 发行构建器经授权包身份指定的[上层标准库语言项](session.md#arch-sema-task-items)及私有原语（`std.atomic`、`std.concurrency`、`std.collections`、`std.task`、`std.iter`） |
 | `NoCore` | `std.builtin` | 无，不等待核心包 |
 | `BuildingBuiltin` | 无 | 先预登记并为源码声明留槽，再构建 `std.builtin` |
 | `BuildingCore` | `std.builtin` | 构建 `std.core` |
-| `BuildingStdConcurrency` | `std.builtin`、`std.core` | [并发模块私有原语](session.md#arch-sema-core-items)及[内存序与锁守卫](session.md#arch-sema-task-items) |
 
 构建本包时，Phase 1 复用预留作用域，将源码声明头绑定到对应槽。解析声明间依赖可使用预登记身份。Phase 2 在所需签名、字段与布局就绪后完成对应形状校验，并在方法体检查前完成内建操作绑定。若展开期查询提前需要某项的具体形状或实现，先按需推进它的前置查询和校验，禁止用预留槽代替已验证结果。发布前核对本包必需项完整性。
 

@@ -193,44 +193,53 @@ namespace ink::toolchain::workspace::test
             return Out.Snapshot;
         };
 
+        const auto AtomicSnap = CheckStdPkg("std.atomic", repoStdPath("atomic"), {PackageSourceFile{.PhysicalPath = repoStdPath("atomic/mod.ink"), .CanonicalModulePath = "std.atomic", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
+        const auto PlatformSnap = CheckStdPkg("std.platform", repoStdPath("platform"), {PackageSourceFile{.PhysicalPath = repoStdPath("platform/mod.ink"), .CanonicalModulePath = "std.platform", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
         const auto DebugSnap = CheckStdPkg("std.debug", repoStdPath("debug"), {PackageSourceFile{.PhysicalPath = repoStdPath("debug/mod.ink"), .CanonicalModulePath = "std.debug", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
         const auto HashSnap = CheckStdPkg("std.hash", repoStdPath("hash"), {PackageSourceFile{.PhysicalPath = repoStdPath("hash/mod.ink"), .CanonicalModulePath = "std.hash", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
-        if (!DebugSnap || !HashSnap)
+        const auto AlgoSnap = CheckStdPkg("std.algo", repoStdPath("algo"), {PackageSourceFile{.PhysicalPath = repoStdPath("algo/mod.ink"), .CanonicalModulePath = "std.algo", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core}, {"std.builtin", "std.core"});
+        if (!AtomicSnap || !PlatformSnap || !DebugSnap || !HashSnap || !AlgoSnap)
         {
             return Snaps;
         }
-        const auto CollectionsSnap = CheckStdPkg("std.collections", repoStdPath("collections"), {PackageSourceFile{.PhysicalPath = repoStdPath("collections/mod.ink"), .CanonicalModulePath = "std.collections", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap}, {"std.builtin", "std.core", "std.hash"});
-        const auto MemorySnap = CheckStdPkg("std.memory", repoStdPath("memory"), {PackageSourceFile{.PhysicalPath = repoStdPath("memory/mod.ink"), .CanonicalModulePath = "std.memory", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap}, {"std.builtin", "std.core", "std.debug"});
+        const auto CollectionsSnap = CheckStdPkg("std.collections", repoStdPath("collections"), {PackageSourceFile{.PhysicalPath = repoStdPath("collections/mod.ink"), .CanonicalModulePath = "std.collections", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap, AlgoSnap}, {"std.builtin", "std.core", "std.hash", "std.algo"});
+        const auto MemorySnap = CheckStdPkg("std.memory", repoStdPath("memory"), {PackageSourceFile{.PhysicalPath = repoStdPath("memory/mod.ink"), .CanonicalModulePath = "std.memory", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, DebugSnap}, {"std.builtin", "std.core", "std.atomic", "std.debug"});
         if (!CollectionsSnap || !MemorySnap)
         {
             return Snaps;
         }
-        const auto FmtSnap = CheckStdPkg("std.fmt", repoStdPath("fmt"), {PackageSourceFile{.PhysicalPath = repoStdPath("fmt/mod.ink"), .CanonicalModulePath = "std.fmt", .IsDirectoryMod = true}, PackageSourceFile{.PhysicalPath = repoStdPath("fmt/strconv.ink"), .CanonicalModulePath = "std.fmt.strconv", .IsDirectoryMod = false}}, {Snaps.Builtin, Snaps.Core, HashSnap, CollectionsSnap}, {"std.builtin", "std.core", "std.collections"});
+        const auto UnicodeSnap = CheckStdPkg("std.unicode", repoStdPath("unicode"), {PackageSourceFile{.PhysicalPath = repoStdPath("unicode/mod.ink"), .CanonicalModulePath = "std.unicode", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap, AlgoSnap, CollectionsSnap}, {"std.builtin", "std.core", "std.collections"});
+        if (!UnicodeSnap)
+        {
+            return Snaps;
+        }
+        const auto FmtSnap = CheckStdPkg("std.fmt", repoStdPath("fmt"), {PackageSourceFile{.PhysicalPath = repoStdPath("fmt/mod.ink"), .CanonicalModulePath = "std.fmt", .IsDirectoryMod = true}, PackageSourceFile{.PhysicalPath = repoStdPath("fmt/strconv.ink"), .CanonicalModulePath = "std.fmt.strconv", .IsDirectoryMod = false}}, {Snaps.Builtin, Snaps.Core, HashSnap, AlgoSnap, CollectionsSnap, UnicodeSnap}, {"std.builtin", "std.core", "std.collections", "std.unicode"});
         if (!FmtSnap)
         {
             return Snaps;
         }
-        const auto TimeSnap = CheckStdPkg("std.time", repoStdPath("time"), {PackageSourceFile{.PhysicalPath = repoStdPath("time/mod.ink"), .CanonicalModulePath = "std.time", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap, CollectionsSnap, FmtSnap}, {"std.builtin", "std.core", "std.fmt"});
-        if (!TimeSnap)
+        const auto IoSnap = CheckStdPkg("std.io", repoStdPath("io"), {PackageSourceFile{.PhysicalPath = repoStdPath("io/mod.ink"), .CanonicalModulePath = "std.io", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap, AlgoSnap, CollectionsSnap, UnicodeSnap, FmtSnap}, {"std.builtin", "std.core", "std.collections", "std.fmt"});
+        const auto TimeSnap = CheckStdPkg("std.time", repoStdPath("time"), {PackageSourceFile{.PhysicalPath = repoStdPath("time/mod.ink"), .CanonicalModulePath = "std.time", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, HashSnap, AlgoSnap, CollectionsSnap, UnicodeSnap, FmtSnap}, {"std.builtin", "std.core", "std.fmt"});
+        if (!IoSnap || !TimeSnap)
         {
             return Snaps;
         }
-        const auto ConcurrencySnap = CheckStdPkg("std.concurrency", repoStdPath("concurrency"), {PackageSourceFile{.PhysicalPath = repoStdPath("concurrency/mod.ink"), .CanonicalModulePath = "std.concurrency", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.time"}, driver::DriverBootstrapMode::BuildingStdConcurrency);
+        const auto ConcurrencySnap = CheckStdPkg("std.concurrency", repoStdPath("concurrency"), {PackageSourceFile{.PhysicalPath = repoStdPath("concurrency/mod.ink"), .CanonicalModulePath = "std.concurrency", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap}, {"std.builtin", "std.core", "std.atomic", "std.platform", "std.debug", "std.collections", "std.memory", "std.time", "std.io"});
         if (!ConcurrencySnap)
         {
             return Snaps;
         }
-        Snaps.Task = CheckStdPkg("std.task", repoStdPath("task"), {PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap, ConcurrencySnap}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.time", "std.concurrency"});
+        Snaps.Task = CheckStdPkg("std.task", repoStdPath("task"), {PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true}, PackageSourceFile{.PhysicalPath = repoStdPath("task/sync.ink"), .CanonicalModulePath = "std.task.sync", .IsDirectoryMod = false}, PackageSourceFile{.PhysicalPath = repoStdPath("task/channel.ink"), .CanonicalModulePath = "std.task.channel", .IsDirectoryMod = false}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap}, {"std.builtin", "std.core", "std.atomic", "std.platform", "std.collections", "std.memory", "std.time", "std.concurrency"});
         if (!Snaps.Task)
         {
             return Snaps;
         }
-        Snaps.Iter = CheckStdPkg("std.iter", repoStdPath("iter"), {PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap, ConcurrencySnap, Snaps.Task}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.task"});
+        Snaps.Iter = CheckStdPkg("std.iter", repoStdPath("iter"), {PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap, Snaps.Task}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.task"});
         if (!Snaps.Iter)
         {
             return Snaps;
         }
-        Snaps.TaskAndIterDeps = {Snaps.Builtin, Snaps.Core, DebugSnap, HashSnap, CollectionsSnap, MemorySnap, FmtSnap, TimeSnap, ConcurrencySnap, Snaps.Task, Snaps.Iter};
+        Snaps.TaskAndIterDeps = {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap, Snaps.Task, Snaps.Iter};
         return Snaps;
     }
 } // namespace ink::toolchain::workspace::test

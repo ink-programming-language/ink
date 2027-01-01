@@ -254,6 +254,23 @@ namespace ink::codegen
 #include "ink/hir/runtime_entries.def"
 #undef INK_RUNTIME_ENTRY
 
+#define INK_RESERVE_C_RUNTIME_SYMBOL(Name)                                                                            \
+    do                                                                                                                \
+    {                                                                                                                 \
+        const auto Decorated = Target.decorateExternalSymbol(#Name, hir::toCallingConvention(hir::AbiKind::C), true); \
+        reserveMachineSymbol(Decorated);                                                                              \
+    } while (false);
+#define INK_RUNTIME_API(ReturnType, Name, Params) INK_RESERVE_C_RUNTIME_SYMBOL(Name)
+#include "ink/runtime/runtime_api.def"
+#undef INK_RUNTIME_API
+#define INK_TASK_API(ReturnType, Name, Params) INK_RESERVE_C_RUNTIME_SYMBOL(Name)
+#include "ink/runtime/task_api.def"
+#undef INK_TASK_API
+#define INK_PAL_API(ReturnType, Name, Params) INK_RESERVE_C_RUNTIME_SYMBOL(Name)
+#include "ink/runtime/pal_api.def"
+#undef INK_PAL_API
+#undef INK_RESERVE_C_RUNTIME_SYMBOL
+
                 for (const hir::TargetHelperEntry& Helper : hir::TargetHelperTable::entriesForTarget(Target))
                 {
                     const std::string Decorated = hir::TargetHelperTable::decoratedSymbolName(Target, Helper);

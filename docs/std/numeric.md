@@ -64,8 +64,8 @@ extend usize {
 
 `std.core` 同时为各整数类型提供位宽常量 `BITS`、溢出检查/饱和/回绕运算与位操作方法：
 
-- 有符号整数（`i8`、`i16`、`i32`、`i64`、`isize`）：`BITS`、`abs`、`swapBytes`（多字节类型）、`checkedAdd`、`checkedSub`、`checkedMul`、`checkedDiv`、`saturatingAdd`、`saturatingSub`、`wrappingAdd`、`wrappingSub`、`wrappingMul`。
-- 无符号整数（`u8`、`u16`、`u32`、`u64`、`usize`）：`BITS`、`countOnes`、`leadingZeros`、`trailingZeros`、`swapBytes`（多字节类型）、`rotateLeft`、`rotateRight`、`checkedAdd`、`checkedSub`、`saturatingAdd`、`saturatingSub`、`wrappingAdd`、`wrappingSub`、`wrappingMul`、`isPowerOfTwo`。
+- 有符号整数（`i8`、`i16`、`i32`、`i64`、`isize`）：`BITS`、`abs`、`countOnes`、`leadingZeros`、`trailingZeros`、`swapBytes`、`rotateLeft`、`rotateRight`、`checkedAdd`、`checkedSub`、`checkedMul`、`checkedDiv`、`saturatingAdd`、`saturatingSub`、`wrappingAdd`、`wrappingSub`、`wrappingMul`。
+- 无符号整数（`u8`、`u16`、`u32`、`u64`、`usize`）：`BITS`、`countOnes`、`leadingZeros`、`trailingZeros`、`swapBytes`、`rotateLeft`、`rotateRight`、`checkedAdd`、`checkedSub`、`checkedMul`、`checkedDiv`、`saturatingAdd`、`saturatingSub`、`wrappingAdd`、`wrappingSub`、`wrappingMul`、`isPowerOfTwo`、`checkedNextPowerOfTwo`、`nextPowerOfTwo`（溢出时触发容量溢出陷阱）。
 
 ### 浮点常量与位模式
 
@@ -143,17 +143,24 @@ public comptime const PI_F32: f32;
 public comptime const TAU_F32: f32;
 public comptime const E_F32: f32;
 
-// f32 与 f64 扩展方法（除 fmod 外）
-// sqrt, cbrt, hypot, pow, exp, exp2, expm1, ln, log2, log10, log1p, log(base),
+// f32 与 f64 扩展方法（除 fmod 外）及对应 f64 顶层函数
+// sqrt, cbrt, hypot, pow, exp, exp2, expm1, ln, log(base), log2, log10, log1p,
 // sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh,
-// floor, ceil, round, trunc, fract, mulAdd, copysign, toRadians, toDegrees
+// floor, ceil, round, trunc, fract, mulAdd (顶层 fma), copysign, toRadians, toDegrees
+public func log(x: f64, base: f64) -> f64 { /* ... */ }
+public func lerp(a: f64, b: f64, t: f64) -> f64 { /* ... */ }
+public func approxEq(a: f64, b: f64, epsilon: f64 = 1e-9) -> bool { /* ... */ }
 
 // 整数数学函数
 public func gcd(a: u64, b: u64) -> u64 { /* ... */ }
+public func gcdI64(a: i64, b: i64) -> u64 { /* ... */ }
 public func lcm(a: u64, b: u64) -> u64 { /* ... */ }
 public func isqrt(n: u64) -> u64 { /* ... */ }
 public func ilog2(n: u64) -> u32 { /* ... */ }
+public func ilog10(n: u64) -> u32 { /* ... */ }
 public func ipow(base: i64, exp: u32) -> i64 { /* ... */ }
+public func upow(base: u64, exp: u32) -> u64 { /* ... */ }
 public func divCeil(a: u64, b: u64) -> u64 { /* ... */ }
-public func nextPowerOfTwo(n: u64) -> u64 { /* ... */ }
 ```
+
+`approxEq` 在任一参数为 `NaN` 或 `epsilon < 0.0` 时返回 `false`，相等值（含同号无穷，如 `+inf == +inf`）返回 `true`，其余按 `|a - b| <= epsilon` 判定。`gcdI64` 返回 `u64`，避免 `gcdI64(i64.MIN, 0)` 发生有符号溢出。

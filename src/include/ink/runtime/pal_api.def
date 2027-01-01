@@ -1,5 +1,12 @@
 // Target-side Platform Abstraction Layer (PAL) C ABI for the Ink standard library.
-// Consumed by ink/runtime/runtime.h and the native ProcessLoader symbol table.
+// Consumed by ink/runtime/runtime.h, codegen symbol reservation, and ProcessLoader.
+// Define INK_PAL_API(ReturnType, Name, Params) before including.
+// Optionally define INK_PAL_API_NORETURN(ReturnType, Name, Params) for diverging entries.
+
+#ifndef INK_PAL_API_NORETURN
+#define INK_PAL_API_NORETURN(ReturnType, Name, Params) INK_PAL_API(ReturnType, Name, Params)
+#define INK_PAL_API_NORETURN_DEFAULT 1
+#endif
 
 // Low-level memory and C string primitives.
 INK_PAL_API(void, __ink_mem_copy, (void* dst, const void* src, size_t len))
@@ -8,8 +15,11 @@ INK_PAL_API(void, __ink_mem_set, (void* dst, uint8_t value, size_t len))
 INK_PAL_API(int32_t, __ink_mem_cmp, (const void* a, const void* b, size_t len))
 INK_PAL_API(size_t, __ink_cstr_len, (const uint8_t* ptr))
 
+// Exact fixed-point floating-point decimal formatting.
+INK_PAL_API(size_t, __ink_f64_to_fixed_buf, (double value, size_t precision, uint8_t* out_buf, size_t out_cap))
+
 // Panic, panic hook, and stack backtrace diagnostics.
-INK_PAL_API(void, __ink_panic, (const uint8_t* msg_ptr, size_t msg_len, const uint8_t* file_ptr, size_t file_len, uint32_t line))
+INK_PAL_API_NORETURN(void, __ink_panic, (const uint8_t* msg_ptr, size_t msg_len, const uint8_t* file_ptr, size_t file_len, uint32_t line))
 INK_PAL_API(void, __ink_set_panic_hook, (void (*hook)(const uint8_t*, size_t, const uint8_t*, size_t, uint32_t, void*), void* user_data))
 INK_PAL_API(size_t, __ink_backtrace_capture, (uintptr_t* out_frames, size_t max_frames, size_t skip_frames))
 INK_PAL_API(bool, __ink_backtrace_resolve, (uintptr_t addr, uint8_t* sym_buf, size_t sym_cap, size_t* out_sym_len, uint8_t* file_buf, size_t file_cap, size_t* out_file_len, uint32_t* out_line))
@@ -35,7 +45,6 @@ INK_PAL_API(int32_t, __ink_fs_close, (int64_t handle, int32_t* out_err))
 INK_PAL_API(ptrdiff_t, __ink_fs_read, (int64_t handle, uint8_t* buf, size_t len, int32_t* out_err))
 INK_PAL_API(ptrdiff_t, __ink_fs_write, (int64_t handle, const uint8_t* buf, size_t len, int32_t* out_err))
 INK_PAL_API(int64_t, __ink_fs_seek, (int64_t handle, int64_t offset, uint32_t whence, int32_t* out_err))
-INK_PAL_API(int32_t, __ink_fs_flush, (int64_t handle, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_fs_sync, (int64_t handle, uint8_t data_only, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_fs_set_len, (int64_t handle, uint64_t size, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_fs_stat, (const uint8_t* path_ptr, size_t path_len, uint8_t follow_links, void* out_meta, int32_t* out_err))
@@ -72,21 +81,18 @@ INK_PAL_API(uint32_t, __ink_os_platform_id, (void))
 INK_PAL_API(uint32_t, __ink_os_arch_id, (void))
 INK_PAL_API(size_t, __ink_os_cpu_count, (void))
 INK_PAL_API(uint32_t, __ink_proc_pid, (void))
-INK_PAL_API(void, __ink_proc_exit, (int32_t code))
-INK_PAL_API(void, __ink_proc_abort, (void))
+INK_PAL_API_NORETURN(void, __ink_proc_exit, (int32_t code))
+INK_PAL_API_NORETURN(void, __ink_proc_abort, (void))
 INK_PAL_API(void*, __ink_proc_spawn, (const uint8_t* prog_ptr, size_t prog_len, const uint8_t* const* arg_ptrs, const size_t* arg_lens, size_t arg_count, const uint8_t* cwd_ptr, size_t cwd_len, const uint8_t* const* env_key_ptrs, const size_t* env_key_lens, const uint8_t* const* env_val_ptrs, const size_t* env_val_lens, size_t env_count, uint8_t clear_env, uint32_t stdin_mode, uint32_t stdout_mode, uint32_t stderr_mode, int64_t* out_stdin, int64_t* out_stdout, int64_t* out_stderr, int32_t* out_err))
 INK_PAL_API(uint32_t, __ink_proc_child_id, (void* child))
 INK_PAL_API(int32_t, __ink_proc_child_wait, (void* child, int32_t* out_code, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_proc_child_try_wait, (void* child, uint8_t* out_done, int32_t* out_code, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_proc_child_kill, (void* child, int32_t* out_err))
 INK_PAL_API(void, __ink_proc_child_destroy, (void* child))
+INK_PAL_API(int32_t, __ink_proc_drain_pipes, (int64_t h1, int64_t h2, void (*on_data)(void* ctx, uint32_t which, const uint8_t* data, size_t len), void* ctx, int32_t* out_err))
 INK_PAL_API(bool, __ink_proc_set_ctrlc_handler, (void (*handler)(void*), void* user_data))
 
-// Atomic reference counts, OS threads, RwLock, Condvar, and TLS.
-INK_PAL_API(size_t, __ink_arc_inc, (size_t* counter))
-INK_PAL_API(size_t, __ink_arc_dec, (size_t* counter))
-INK_PAL_API(size_t, __ink_arc_load, (const size_t* counter))
-INK_PAL_API(bool, __ink_arc_try_inc_nonzero, (size_t* counter))
+// OS threads, RwLock, Condvar, and TLS.
 INK_PAL_API(void*, __ink_thread_spawn, (void (*entry)(void*), void* arg, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_thread_join, (void* handle))
 INK_PAL_API(void, __ink_thread_detach, (void* handle))
@@ -115,6 +121,8 @@ INK_PAL_API(void, __ink_tls_set, (uint64_t key, void* value))
 INK_PAL_API(int64_t, __ink_net_tcp_listen, (const uint8_t* ip_bytes, uint8_t is_v6, uint16_t port, int32_t backlog, uint16_t* out_bound_port, int32_t* out_err))
 INK_PAL_API(int64_t, __ink_net_tcp_accept, (int64_t listener, uint8_t* out_peer_ip, uint8_t* out_peer_is_v6, uint16_t* out_peer_port, int32_t* out_err))
 INK_PAL_API(int64_t, __ink_net_tcp_connect, (const uint8_t* ip_bytes, uint8_t is_v6, uint16_t port, uint64_t timeout_ms, int32_t* out_err))
+INK_PAL_API(int64_t, __ink_net_tcp_connect_start, (const uint8_t* ip_bytes, uint8_t is_v6, uint16_t port, uint8_t* out_connected, int32_t* out_err))
+INK_PAL_API(int32_t, __ink_net_tcp_connect_finish, (int64_t sock, int32_t* out_err))
 INK_PAL_API(ptrdiff_t, __ink_net_sock_read, (int64_t sock, uint8_t* buf, size_t len, int32_t* out_err))
 INK_PAL_API(ptrdiff_t, __ink_net_sock_write, (int64_t sock, const uint8_t* buf, size_t len, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_net_sock_shutdown, (int64_t sock, uint32_t how, int32_t* out_err))
@@ -130,67 +138,23 @@ INK_PAL_API(ptrdiff_t, __ink_net_udp_recv_from, (int64_t sock, uint8_t* buf, siz
 INK_PAL_API(int32_t, __ink_net_resolve_host, (const uint8_t* host_ptr, size_t host_len, uint16_t port, uint8_t* out_ips, uint8_t* out_is_v6s, uint16_t* out_ports, size_t max_addrs, size_t* out_count, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_net_poll_once, (int64_t sock, uint32_t events, int32_t timeout_ms, uint32_t* out_revents, int32_t* out_err))
 
-// Libm floating-point math and exact decimal float parsing.
-INK_PAL_API(float, __ink_f32_sqrt, (float x))
-INK_PAL_API(float, __ink_f32_cbrt, (float x))
-INK_PAL_API(float, __ink_f32_hypot, (float x, float y))
-INK_PAL_API(float, __ink_f32_pow, (float x, float y))
-INK_PAL_API(float, __ink_f32_exp, (float x))
-INK_PAL_API(float, __ink_f32_exp2, (float x))
-INK_PAL_API(float, __ink_f32_expm1, (float x))
-INK_PAL_API(float, __ink_f32_ln, (float x))
-INK_PAL_API(float, __ink_f32_log2, (float x))
-INK_PAL_API(float, __ink_f32_log10, (float x))
-INK_PAL_API(float, __ink_f32_log1p, (float x))
-INK_PAL_API(float, __ink_f32_sin, (float x))
-INK_PAL_API(float, __ink_f32_cos, (float x))
-INK_PAL_API(float, __ink_f32_tan, (float x))
-INK_PAL_API(float, __ink_f32_asin, (float x))
-INK_PAL_API(float, __ink_f32_acos, (float x))
-INK_PAL_API(float, __ink_f32_atan, (float x))
-INK_PAL_API(float, __ink_f32_atan2, (float y, float x))
-INK_PAL_API(float, __ink_f32_sinh, (float x))
-INK_PAL_API(float, __ink_f32_cosh, (float x))
-INK_PAL_API(float, __ink_f32_tanh, (float x))
-INK_PAL_API(float, __ink_f32_asinh, (float x))
-INK_PAL_API(float, __ink_f32_acosh, (float x))
-INK_PAL_API(float, __ink_f32_atanh, (float x))
-INK_PAL_API(float, __ink_f32_floor, (float x))
-INK_PAL_API(float, __ink_f32_ceil, (float x))
-INK_PAL_API(float, __ink_f32_round, (float x))
-INK_PAL_API(float, __ink_f32_trunc, (float x))
-INK_PAL_API(float, __ink_f32_fma, (float a, float b, float c))
-INK_PAL_API(float, __ink_f32_copysign, (float mag, float sgn))
-INK_PAL_API(double, __ink_f64_sqrt, (double x))
-INK_PAL_API(double, __ink_f64_cbrt, (double x))
-INK_PAL_API(double, __ink_f64_hypot, (double x, double y))
-INK_PAL_API(double, __ink_f64_pow, (double x, double y))
-INK_PAL_API(double, __ink_f64_exp, (double x))
-INK_PAL_API(double, __ink_f64_exp2, (double x))
-INK_PAL_API(double, __ink_f64_expm1, (double x))
-INK_PAL_API(double, __ink_f64_ln, (double x))
-INK_PAL_API(double, __ink_f64_log2, (double x))
-INK_PAL_API(double, __ink_f64_log10, (double x))
-INK_PAL_API(double, __ink_f64_log1p, (double x))
-INK_PAL_API(double, __ink_f64_sin, (double x))
-INK_PAL_API(double, __ink_f64_cos, (double x))
-INK_PAL_API(double, __ink_f64_tan, (double x))
-INK_PAL_API(double, __ink_f64_asin, (double x))
-INK_PAL_API(double, __ink_f64_acos, (double x))
-INK_PAL_API(double, __ink_f64_atan, (double x))
-INK_PAL_API(double, __ink_f64_atan2, (double y, double x))
-INK_PAL_API(double, __ink_f64_sinh, (double x))
-INK_PAL_API(double, __ink_f64_cosh, (double x))
-INK_PAL_API(double, __ink_f64_tanh, (double x))
-INK_PAL_API(double, __ink_f64_asinh, (double x))
-INK_PAL_API(double, __ink_f64_acosh, (double x))
-INK_PAL_API(double, __ink_f64_atanh, (double x))
-INK_PAL_API(double, __ink_f64_floor, (double x))
-INK_PAL_API(double, __ink_f64_ceil, (double x))
-INK_PAL_API(double, __ink_f64_round, (double x))
-INK_PAL_API(double, __ink_f64_trunc, (double x))
-INK_PAL_API(double, __ink_f64_fma, (double a, double b, double c))
-INK_PAL_API(double, __ink_f64_copysign, (double mag, double sgn))
+// Libm floating-point math (table-driven from math_ops.def) and locale-independent float parsing.
+#define INK_MATH_UNARY(Name, F32Fn, F64Fn) INK_PAL_API(float, __ink_f32_##Name, (float x))
+#define INK_MATH_BINARY(Name, F32Fn, F64Fn) INK_PAL_API(float, __ink_f32_##Name, (float a, float b))
+#define INK_MATH_TERNARY(Name, F32Fn, F64Fn) INK_PAL_API(float, __ink_f32_##Name, (float a, float b, float c))
+#include "math_ops.def"
+#undef INK_MATH_UNARY
+#undef INK_MATH_BINARY
+#undef INK_MATH_TERNARY
+
+#define INK_MATH_UNARY(Name, F32Fn, F64Fn) INK_PAL_API(double, __ink_f64_##Name, (double x))
+#define INK_MATH_BINARY(Name, F32Fn, F64Fn) INK_PAL_API(double, __ink_f64_##Name, (double a, double b))
+#define INK_MATH_TERNARY(Name, F32Fn, F64Fn) INK_PAL_API(double, __ink_f64_##Name, (double a, double b, double c))
+#include "math_ops.def"
+#undef INK_MATH_UNARY
+#undef INK_MATH_BINARY
+#undef INK_MATH_TERNARY
+
 INK_PAL_API(bool, __ink_parse_f32, (const uint8_t* ptr, size_t len, float* out_val))
 INK_PAL_API(bool, __ink_parse_f64, (const uint8_t* ptr, size_t len, double* out_val))
 
@@ -198,9 +162,12 @@ INK_PAL_API(bool, __ink_parse_f64, (const uint8_t* ptr, size_t len, double* out_
 INK_PAL_API(bool, __ink_rand_os_bytes, (uint8_t* buf, size_t len))
 INK_PAL_API(uint64_t, __ink_rand_seed_u64, (void))
 
-// Dynamic libraries and UTF-16 FFI helpers.
+// Dynamic libraries.
 INK_PAL_API(void*, __ink_dylib_open, (const uint8_t* path_ptr, size_t path_len, int32_t* out_err))
 INK_PAL_API(void*, __ink_dylib_symbol, (void* lib, const uint8_t* name_ptr, size_t name_len))
 INK_PAL_API(void, __ink_dylib_close, (void* lib))
-INK_PAL_API(int32_t, __ink_utf8_to_utf16, (const uint8_t* src_ptr, size_t src_len, uint16_t* out_buf, size_t out_cap, size_t* out_len))
-INK_PAL_API(int32_t, __ink_utf16_to_utf8, (const uint16_t* src_ptr, size_t src_len, uint8_t* out_buf, size_t out_cap, size_t* out_len))
+
+#ifdef INK_PAL_API_NORETURN_DEFAULT
+#undef INK_PAL_API_NORETURN
+#undef INK_PAL_API_NORETURN_DEFAULT
+#endif

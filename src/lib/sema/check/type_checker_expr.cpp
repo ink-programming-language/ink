@@ -1064,7 +1064,20 @@ namespace ink::sema
             {
                 return std::nullopt;
             }
-            const auto Name = Expr.Member.identifier();
+            core::Name Name = Expr.Member.isIdentifier() ? Expr.Member.identifier() : core::NAME_None;
+            if (Expr.Member.isDynamicIdent() && Expr.Member.dynamicIdent() != nullptr)
+            {
+                const auto Resolved = resolveDynamicIdent(*Expr.Member.dynamicIdent(), false, CurrentScope);
+                if (!Resolved)
+                {
+                    return Err;
+                }
+                Name = Resolved->Name;
+            }
+            if (Name == core::NAME_None)
+            {
+                return std::nullopt;
+            }
             const auto NameText = core::NamePool::instance().text(Name);
             if (Session.typeTable().get(Owner).Kind == hir::SemTypeKind::Pointer && Use == ExprUse::Callee && NameText == "fromAddr")
             {
@@ -1304,7 +1317,8 @@ namespace ink::sema
 
         // An enum or static member may be needed during its owner's own
         // NominalInfoBuild. Resolve through the shell, never through the layout.
-        if (const auto* Id = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(Expr.Base); Id && Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && Expr.Member.isIdentifier())
+        const bool IsNamedOrDynamicMember = Expr.Member.isIdentifier() || Expr.Member.isDynamicIdent();
+        if (const auto* Id = frontend::ast::dynCast<frontend::ast::IdentifierExpr>(Expr.Base); Id && Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && IsNamedOrDynamicMember)
         {
             if (const auto BoundArg = lookupBoundTemplateArgExpr(Session, CurrentScope, Id->Name); BoundArg && BoundArg->isType())
             {
@@ -1398,7 +1412,7 @@ namespace ink::sema
                     // Evaluate Expr.Base to resolve the declaration first, then resolve the trailing member.
                     auto Base = checkExpr(Expr.Base, CurrentScope, std::nullopt, Use == ExprUse::AddressOf ? Use : ExprUse::TypeOperand);
                     INK_RETURN_IF(Base.isError(), Err);
-                    if (Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && Expr.Member.isIdentifier() && Base.Type == Session.typeTable().builtinMetaType() && Base.ConstValue)
+                    if (Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && IsNamedOrDynamicMember && Base.Type == Session.typeTable().builtinMetaType() && Base.ConstValue)
                     {
                         const hir::TypeId Owner = Session.constValPool().get(*Base.ConstValue).metaTypeValue();
                         if (auto Handled = CheckNominalTypeMember(Owner, Expr.Base->getSourceRange()))
@@ -1418,7 +1432,7 @@ namespace ink::sema
 
         auto Base = checkExpr(Expr.Base, CurrentScope, std::nullopt, Use == ExprUse::AddressOf ? Use : ExprUse::Value);
         INK_RETURN_IF(Base.isError(), Err);
-        if (Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && Expr.Member.isIdentifier() && Base.Type == Session.typeTable().builtinMetaType() && Base.ConstValue)
+        if (Expr.AccessKind == frontend::ast::MemberAccessKind::Dot && IsNamedOrDynamicMember && Base.Type == Session.typeTable().builtinMetaType() && Base.ConstValue)
         {
             const hir::TypeId Owner = Session.constValPool().get(*Base.ConstValue).metaTypeValue();
             if (auto Handled = CheckNominalTypeMember(Owner, Expr.Base->getSourceRange()))

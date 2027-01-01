@@ -65,7 +65,7 @@ namespace ink::sema
         {
             const auto Op = Session.wellKnownItems().identify(Direct->Callee);
             const auto Receiver = resolveFixedAddress(Direct->Receiver);
-            if (Op == WellKnownItemKind::MutexLock || Op == WellKnownItemKind::MutexTryLock)
+            if (Op == WellKnownItemKind::RawMutexLock || Op == WellKnownItemKind::RawMutexTryLock || Op == WellKnownItemKind::MutexLock || Op == WellKnownItemKind::MutexTryLock)
             {
                 State.GuardOwners.erase(Destination);
                 if (Receiver && Receiver->Slot.valid() && !Receiver->UnknownSuffix)

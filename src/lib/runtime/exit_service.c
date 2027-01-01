@@ -5,6 +5,7 @@
 
 static InkOsLock ExitLock = INK_OS_LOCK_INIT;
 static InkOsCond ExitCond = INK_OS_COND_INIT;
+static InkOsOnce AtexitOnce = INK_OS_ONCE_INIT;
 
 typedef struct InkExitEntry
 {
@@ -22,7 +23,6 @@ enum InkExitState
 
 static InkExitEntry* ExitHead = NULL;
 static enum InkExitState ExitState = INK_EXIT_OPEN;
-static bool AtexitRegistered = false;
 static bool HasDrainerThread = false;
 static InkOsThreadId DrainerThread;
 
@@ -35,21 +35,36 @@ static void atexitDrainCallback(void)
     __ink_exit_service_drain();
 }
 
+static void registerAtexitOnce(void)
+{
+    if (atexit(atexitDrainCallback) != 0)
+    {
+        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+    }
+}
+
 void __ink_exit_service_set_host_hooks(void (*PreDrainFn)(void*), void (*PostDrainFn)(void*), void* UserData)
 {
+    if (PreDrainFn != NULL || PostDrainFn != NULL)
+    {
+        // Register outside ExitLock to avoid AB-BA lock inversion with CRT atexit lock.
+        osCallOnce(&AtexitOnce, registerAtexitOnce);
+    }
     osLockAcquire(&ExitLock);
+    if (ExitState != INK_EXIT_OPEN)
+    {
+        // Clearing hooks after drain is a benign no-op; installing new hooks during/after drain is invalid.
+        if (PreDrainFn != NULL || PostDrainFn != NULL)
+        {
+            osLockRelease(&ExitLock);
+            __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+        }
+        osLockRelease(&ExitLock);
+        return;
+    }
     HostPreDrainFn = PreDrainFn;
     HostPostDrainFn = PostDrainFn;
     HostUserData = UserData;
-    if (!AtexitRegistered && (PreDrainFn != NULL || PostDrainFn != NULL))
-    {
-        if (atexit(atexitDrainCallback) != 0)
-        {
-            osLockRelease(&ExitLock);
-            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-        }
-        AtexitRegistered = true;
-    }
     osLockRelease(&ExitLock);
 }
 
@@ -137,6 +152,8 @@ void __ink_register_global_dtor(void* Object, void (*Drop)(void*))
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
+    // Register outside ExitLock to avoid AB-BA lock inversion with CRT atexit lock.
+    osCallOnce(&AtexitOnce, registerAtexitOnce);
     InkExitEntry* Entry = (InkExitEntry*)malloc(sizeof(*Entry));
     if (Entry == NULL)
     {
@@ -148,16 +165,6 @@ void __ink_register_global_dtor(void* Object, void (*Drop)(void*))
         osLockRelease(&ExitLock);
         free(Entry);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-    }
-    if (!AtexitRegistered)
-    {
-        if (atexit(atexitDrainCallback) != 0)
-        {
-            osLockRelease(&ExitLock);
-            free(Entry);
-            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
-        }
-        AtexitRegistered = true;
     }
     Entry->Previous = ExitHead;
     Entry->Object = Object;

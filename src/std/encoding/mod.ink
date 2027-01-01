@@ -1,16 +1,17 @@
 // std.encoding — Package root for binary endian, hex, base64, URL percent-encoding, and RFC 8259 JSON codecs.
 
-from .endian import ByteReader, ByteWriter;
-from .hex import HexError;
-from .base64 import Base64Error;
-from .url import UrlError;
-from .json import JsonError, JsonKind, JsonValue;
+from .endian import ByteReader as _ByteReader, ByteWriter as _ByteWriter, EndianError as _EndianError;
+from .hex import HexError as _HexError;
+from .base64 import Base64Error as _Base64Error;
+from .url import UrlError as _UrlError;
+from .json import JsonError as _JsonError, JsonKind as _JsonKind, JsonValue as _JsonValue;
 
-public using EndianReader = ByteReader;
-public using EndianWriter = ByteWriter;
-public using HexDecodeError = HexError;
-public using Base64DecodeError = Base64Error;
-public using UrlDecodeError = UrlError;
-public using JsonParseError = JsonError;
-public using Json = JsonValue;
-public using JsonType = JsonKind;
+public using ByteReader = _ByteReader;
+public using ByteWriter = _ByteWriter;
+public using EndianError = _EndianError;
+public using HexError = _HexError;
+public using Base64Error = _Base64Error;
+public using UrlError = _UrlError;
+public using JsonError = _JsonError;
+public using JsonKind = _JsonKind;
+public using JsonValue = _JsonValue;

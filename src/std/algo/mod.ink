@@ -1,7 +1,43 @@
 // std.algo — Generic sorting, searching, partitioning, and sequence algorithms on slices.
+// Zero dependency on std.collections; supports move-only types for both sort and stableSort.
 
-from std.core import Ordering;
-from std.collections import List;
+from std.core import Ordering, Result;
+
+// ============================================================================
+// Internal comparator adapters (zero overhead for default < ordering)
+// ============================================================================
+
+template[T: type] where (hasLt(T))
+private struct LessComparator {
+    public func __construct__(&self) -> void {}
+
+    public func isLess(&const self, a: &const T, b: &const T) -> bool {
+        return a < b;
+    }
+
+    public func compare(&const self, a: &const T, b: &const T) -> Ordering {
+        if (a < b) { return Ordering.Less; }
+        if (b < a) { return Ordering.Greater; }
+        return Ordering.Equal;
+    }
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+private struct FnComparator {
+    public var cmp: func(&const T, &const T) -> Ordering;
+
+    public func __construct__(&self, cmp: func(&const T, &const T) -> Ordering) -> void {
+        self.cmp = move(cmp);
+    }
+
+    public func isLess(&const self, a: &const T, b: &const T) -> bool {
+        return (self.cmp)(a, b) == Ordering.Less;
+    }
+
+    public func compare(&const self, a: &const T, b: &const T) -> Ordering {
+        return (self.cmp)(a, b);
+    }
+}
 
 // ============================================================================
 // Comparison & predicate helpers
@@ -81,7 +117,7 @@ public func maxElement(s: slice[T]) -> optional[usize] {
 }
 
 // ============================================================================
-// Binary search bounds
+// Binary search bounds (aligned with slice.binarySearch -> Result[usize, usize])
 // ============================================================================
 
 template[T: type] where (hasLt(T))
@@ -89,7 +125,7 @@ public func lowerBound(s: slice[T], value: &const T) -> usize {
     var lo: usize = 0;
     var hi = s.len();
     while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
+        const mid = lo + ((hi - lo) >> 1);
         if (s.getUnchecked(mid) < value) {
             lo = mid + 1;
         } else {
@@ -104,7 +140,7 @@ public func upperBound(s: slice[T], value: &const T) -> usize {
     var lo: usize = 0;
     var hi = s.len();
     while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
+        const mid = lo + ((hi - lo) >> 1);
         if (value < s.getUnchecked(mid)) {
             hi = mid;
         } else {
@@ -115,16 +151,34 @@ public func upperBound(s: slice[T], value: &const T) -> usize {
 }
 
 template[T: type] where (hasLt(T))
-public func binarySearch(s: slice[T], value: &const T) -> optional[usize] {
+public func binarySearch(s: slice[T], value: &const T) -> Result[usize, usize] {
     const idx = lowerBound[T](s, value);
     if (idx < s.len() && !(value < s.getUnchecked(idx))) {
-        return optional[usize](idx);
+        return Result[usize, usize].ok(idx);
     }
-    return optional[usize]();
+    return Result[usize, usize].err(idx);
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func binarySearchBy(s: slice[T], probe: func(&const T) -> Ordering) -> Result[usize, usize] {
+    var lo: usize = 0;
+    var hi = s.len();
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        const ord = probe(s.getUnchecked(mid));
+        if (ord == Ordering.Less) {
+            lo = mid + 1;
+        } elif (ord == Ordering.Greater) {
+            hi = mid;
+        } else {
+            return Result[usize, usize].ok(mid);
+        }
+    }
+    return Result[usize, usize].err(lo);
 }
 
 // ============================================================================
-// Mutation algorithms: reverse, rotate, partition, nthElement
+// Mutation algorithms: reverse, rotate, partition, 3-way nthElement
 // ============================================================================
 
 template[T: type] where (isMovable(T))
@@ -185,8 +239,41 @@ public func partition(s: mut_slice[T], pred: func(&const T) -> bool) -> usize {
     return w;
 }
 
-template[T: type] where (isMovable(T) && hasLt(T))
-public func nthElement(s: mut_slice[T], nth: usize) -> void {
+// 3-way Dutch national flag partition on s[lo..hi) using median-of-3 pivot.
+// Returns (ltEnd, gtStart) such that:
+//   s[lo..ltEnd)    < pivot
+//   s[ltEnd..gtStart) == pivot
+//   s[gtStart..hi)  > pivot
+template[T: type, C: type] where (isMovable(T))
+private func partition3Way(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C) -> tuple[usize, usize] {
+    const mid = lo + ((hi - lo) >> 1);
+    const last = hi - 1;
+    if (cmp.isLess(s.getUnchecked(mid), s.getUnchecked(lo))) { swap(s.getUnchecked(mid), s.getUnchecked(lo)); }
+    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(lo))) { swap(s.getUnchecked(last), s.getUnchecked(lo)); }
+    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(mid))) { swap(s.getUnchecked(last), s.getUnchecked(mid)); }
+    // Pivot now sits at `mid`; move it to `lo` as the reference equal element.
+    swap(s.getUnchecked(lo), s.getUnchecked(mid));
+    var lt = lo;
+    var i = lo + 1;
+    var gt = hi;
+    while (i < gt) {
+        const ord = cmp.compare(s.getUnchecked(i), s.getUnchecked(lt));
+        if (ord == Ordering.Less) {
+            swap(s.getUnchecked(lt), s.getUnchecked(i));
+            lt += 1;
+            i += 1;
+        } elif (ord == Ordering.Greater) {
+            gt -= 1;
+            swap(s.getUnchecked(i), s.getUnchecked(gt));
+        } else {
+            i += 1;
+        }
+    }
+    return (lt, gt);
+}
+
+template[T: type, C: type] where (isMovable(T))
+private func nthElementImpl(s: mut_slice[T], nth: usize, cmp: &const C) -> void {
     const n = s.len();
     if (nth >= n || n <= 1) {
         return;
@@ -194,49 +281,59 @@ public func nthElement(s: mut_slice[T], nth: usize) -> void {
     var lo: usize = 0;
     var hi: usize = n;
     while (hi - lo > 1) {
-        const mid = lo + (hi - lo) / 2;
-        const last = hi - 1;
-        if (s.getUnchecked(mid) < s.getUnchecked(lo)) { swap(s.getUnchecked(mid), s.getUnchecked(lo)); }
-        if (s.getUnchecked(last) < s.getUnchecked(lo)) { swap(s.getUnchecked(last), s.getUnchecked(lo)); }
-        if (s.getUnchecked(last) < s.getUnchecked(mid)) { swap(s.getUnchecked(last), s.getUnchecked(mid)); }
-        swap(s.getUnchecked(mid), s.getUnchecked(last));
-        var store = lo;
-        for (var i = lo; i < last; i += 1) {
-            if (s.getUnchecked(i) < s.getUnchecked(last)) {
-                swap(s.getUnchecked(i), s.getUnchecked(store));
-                store += 1;
-            }
-        }
-        swap(s.getUnchecked(store), s.getUnchecked(last));
-        if (nth == store) {
-            return;
-        }
-        if (nth < store) {
-            hi = store;
+        const (lt, gt) = partition3Way[T, C](s, lo, hi, cmp);
+        if (nth < lt) {
+            hi = lt;
+        } elif (nth >= gt) {
+            lo = gt;
         } else {
-            lo = store + 1;
+            return;
         }
     }
 }
 
+template[T: type] where (isMovable(T) && hasLt(T))
+public func nthElement(s: mut_slice[T], nth: usize) -> void {
+    const cmp = LessComparator[T]();
+    nthElementImpl[T, LessComparator[T]](s, nth, cmp);
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public func nthElementBy(s: mut_slice[T], nth: usize, cmp: func(&const T, &const T) -> Ordering) -> void {
+    const adapter = FnComparator[T](move(cmp));
+    nthElementImpl[T, FnComparator[T]](s, nth, adapter);
+}
+
 // ============================================================================
-// Introsort (Quicksort + Heapsort fallback + Insertion sort) — guaranteed O(n log n)
+// Unified 3-way Introsort (Quicksort + Heapsort fallback + Insertion sort)
 // ============================================================================
 
-template[T: type] where (isMovable(T) && hasLt(T))
-private func siftDownRange(s: mut_slice[T], lo: usize, start: usize, end: usize) -> void {
-    var root = start;
-    while (true) {
-        const left = lo + (root - lo) * 2 + 1;
-        if (left >= end) {
-            break;
+template[T: type, C: type] where (isMovable(T))
+private func insertionSortRange(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C) -> void {
+    var i = lo + 1;
+    while (i < hi) {
+        var j = i;
+        while (j > lo && cmp.isLess(s.getUnchecked(j), s.getUnchecked(j - 1))) {
+            swap(s.getUnchecked(j), s.getUnchecked(j - 1));
+            j -= 1;
         }
+        i += 1;
+    }
+}
+
+template[T: type, C: type] where (isMovable(T))
+private func siftDownRange(s: mut_slice[T], lo: usize, start: usize, end: usize, cmp: &const C) -> void {
+    const count = end - lo;
+    const half = count >> 1;
+    var root = start;
+    while (root - lo < half) {
+        const left = lo + ((root - lo) << 1) + 1;
         var largest = root;
-        if (s.getUnchecked(largest) < s.getUnchecked(left)) {
+        if (cmp.isLess(s.getUnchecked(largest), s.getUnchecked(left))) {
             largest = left;
         }
         const right = left + 1;
-        if (right < end && s.getUnchecked(largest) < s.getUnchecked(right)) {
+        if (right < end && cmp.isLess(s.getUnchecked(largest), s.getUnchecked(right))) {
             largest = right;
         }
         if (largest == root) {
@@ -247,78 +344,60 @@ private func siftDownRange(s: mut_slice[T], lo: usize, start: usize, end: usize)
     }
 }
 
-template[T: type] where (isMovable(T) && hasLt(T))
-private func heapSortRange(s: mut_slice[T], lo: usize, hi: usize) -> void {
+template[T: type, C: type] where (isMovable(T))
+private func heapSortRange(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C) -> void {
     const count = hi - lo;
     if (count <= 1) {
         return;
     }
-    var i = count / 2;
+    var i = count >> 1;
     while (i > 0) {
         i -= 1;
-        siftDownRange[T](s, lo, lo + i, hi);
+        siftDownRange[T, C](s, lo, lo + i, hi, cmp);
     }
     var end = hi;
     while (end > lo + 1) {
         end -= 1;
         swap(s.getUnchecked(lo), s.getUnchecked(end));
-        siftDownRange[T](s, lo, lo, end);
+        siftDownRange[T, C](s, lo, lo, end, cmp);
     }
 }
 
-template[T: type] where (isMovable(T) && hasLt(T))
-private func introSortLoop(s: mut_slice[T], lo: usize, hi: usize, depthLimit: u32) -> void {
+template[T: type, C: type] where (isMovable(T))
+private func introSortLoop(s: mut_slice[T], lo: usize, hi: usize, depthLimit: u32, cmp: &const C) -> void {
     var left = lo;
     var right = hi;
     var depth = depthLimit;
     while (right - left > 16) {
         if (depth == 0) {
-            heapSortRange[T](s, left, right);
+            heapSortRange[T, C](s, left, right, cmp);
             return;
         }
         depth -= 1;
-        const mid = left + (right - left) / 2;
-        const last = right - 1;
-        if (s.getUnchecked(mid) < s.getUnchecked(left)) { swap(s.getUnchecked(mid), s.getUnchecked(left)); }
-        if (s.getUnchecked(last) < s.getUnchecked(left)) { swap(s.getUnchecked(last), s.getUnchecked(left)); }
-        if (s.getUnchecked(last) < s.getUnchecked(mid)) { swap(s.getUnchecked(last), s.getUnchecked(mid)); }
-        swap(s.getUnchecked(mid), s.getUnchecked(last));
-        var store = left;
-        for (var i = left; i < last; i += 1) {
-            if (s.getUnchecked(i) < s.getUnchecked(last)) {
-                swap(s.getUnchecked(i), s.getUnchecked(store));
-                store += 1;
+        const (lt, gt) = partition3Way[T, C](s, left, right, cmp);
+        // Recurse on smaller non-equal partition to bound stack depth to O(log n).
+        if (lt - left < right - gt) {
+            if (lt - left > 1) {
+                introSortLoop[T, C](s, left, lt, depth, cmp);
             }
-        }
-        swap(s.getUnchecked(store), s.getUnchecked(last));
-        // Recurse on smaller partition to bound stack depth.
-        if (store - left < right - (store + 1)) {
-            introSortLoop[T](s, left, store, depth);
-            left = store + 1;
+            left = gt;
         } else {
-            introSortLoop[T](s, store + 1, right, depth);
-            right = store;
+            if (right - gt > 1) {
+                introSortLoop[T, C](s, gt, right, depth, cmp);
+            }
+            right = lt;
         }
     }
-    var i = left + 1;
-    while (i < right) {
-        var j = i;
-        while (j > left && s.getUnchecked(j) < s.getUnchecked(j - 1)) {
-            swap(s.getUnchecked(j), s.getUnchecked(j - 1));
-            j -= 1;
-        }
-        i += 1;
+    if (right - left > 1) {
+        insertionSortRange[T, C](s, left, right, cmp);
     }
 }
 
 private func maxDepthForLen(n: usize) -> u32 {
-    var d: u32 = 0;
-    var x = n;
-    while (x > 1) {
-        x = x >> 1;
-        d += 1;
+    if (n <= 1) {
+        return 0;
     }
-    return d * 2;
+    return (usize.BITS - 1 - n.leadingZeros()) * 2;
 }
 
 template[T: type] where (isMovable(T) && hasLt(T))
@@ -327,91 +406,8 @@ public func sort(s: mut_slice[T]) -> void {
     if (n <= 1) {
         return;
     }
-    introSortLoop[T](s, 0, n, maxDepthForLen(n));
-}
-
-template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-private func siftDownByRange(s: mut_slice[T], lo: usize, start: usize, end: usize, cmp: func(&const T, &const T) -> Ordering) -> void {
-    var root = start;
-    while (true) {
-        const left = lo + (root - lo) * 2 + 1;
-        if (left >= end) {
-            break;
-        }
-        var largest = root;
-        if (cmp(s.getUnchecked(largest), s.getUnchecked(left)) == Ordering.Less) {
-            largest = left;
-        }
-        const right = left + 1;
-        if (right < end && cmp(s.getUnchecked(largest), s.getUnchecked(right)) == Ordering.Less) {
-            largest = right;
-        }
-        if (largest == root) {
-            break;
-        }
-        swap(s.getUnchecked(root), s.getUnchecked(largest));
-        root = largest;
-    }
-}
-
-template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-private func heapSortByRange(s: mut_slice[T], lo: usize, hi: usize, cmp: func(&const T, &const T) -> Ordering) -> void {
-    const count = hi - lo;
-    if (count <= 1) {
-        return;
-    }
-    var i = count / 2;
-    while (i > 0) {
-        i -= 1;
-        siftDownByRange[T](s, lo, lo + i, hi, cmp);
-    }
-    var end = hi;
-    while (end > lo + 1) {
-        end -= 1;
-        swap(s.getUnchecked(lo), s.getUnchecked(end));
-        siftDownByRange[T](s, lo, lo, end, cmp);
-    }
-}
-
-template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-private func introSortByLoop(s: mut_slice[T], lo: usize, hi: usize, depthLimit: u32, cmp: func(&const T, &const T) -> Ordering) -> void {
-    var left = lo;
-    var right = hi;
-    var depth = depthLimit;
-    while (right - left > 16) {
-        if (depth == 0) {
-            heapSortByRange[T](s, left, right, cmp);
-            return;
-        }
-        depth -= 1;
-        const mid = left + (right - left) / 2;
-        const last = right - 1;
-        swap(s.getUnchecked(mid), s.getUnchecked(last));
-        var store = left;
-        for (var i = left; i < last; i += 1) {
-            if (cmp(s.getUnchecked(i), s.getUnchecked(last)) == Ordering.Less) {
-                swap(s.getUnchecked(i), s.getUnchecked(store));
-                store += 1;
-            }
-        }
-        swap(s.getUnchecked(store), s.getUnchecked(last));
-        if (store - left < right - (store + 1)) {
-            introSortByLoop[T](s, left, store, depth, cmp);
-            left = store + 1;
-        } else {
-            introSortByLoop[T](s, store + 1, right, depth, cmp);
-            right = store;
-        }
-    }
-    var i = left + 1;
-    while (i < right) {
-        var j = i;
-        while (j > left && cmp(s.getUnchecked(j), s.getUnchecked(j - 1)) == Ordering.Less) {
-            swap(s.getUnchecked(j), s.getUnchecked(j - 1));
-            j -= 1;
-        }
-        i += 1;
-    }
+    const cmp = LessComparator[T]();
+    introSortLoop[T, LessComparator[T]](s, 0, n, maxDepthForLen(n), cmp);
 }
 
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
@@ -420,116 +416,90 @@ public func sortBy(s: mut_slice[T], cmp: func(&const T, &const T) -> Ordering) -
     if (n <= 1) {
         return;
     }
-    introSortByLoop[T](s, 0, n, maxDepthForLen(n), cmp);
+    const adapter = FnComparator[T](move(cmp));
+    introSortLoop[T, FnComparator[T]](s, 0, n, maxDepthForLen(n), adapter);
 }
 
 // ============================================================================
-// Stable Merge Sort (O(n log n), preserves equal-element relative order)
+// Unified Stable Merge Sort (O(n log n), move-only safe, zero std.collections dep)
 // ============================================================================
 
-template[T: type] where (isCopyConstructible(T) && hasLt(T))
-private func mergeSortRange(s: mut_slice[T], lo: usize, hi: usize, scratch: &List[T]) -> void {
+template[T: type] where (isMovable(T))
+#[allow(manual_move)]
+private func moveElem(src: *T, dst: *T) -> void {
+    var val = move(*src);
+    _ = new[dst] T(move(val));
+}
+
+template[T: type, C: type] where (isMovable(T))
+private func mergeSortRange(s: mut_slice[T], lo: usize, hi: usize, scratch: *T, cmp: &const C) -> void {
     if (hi - lo <= 16) {
-        var i = lo + 1;
-        while (i < hi) {
-            var j = i;
-            while (j > lo && s.getUnchecked(j) < s.getUnchecked(j - 1)) {
-                swap(s.getUnchecked(j), s.getUnchecked(j - 1));
-                j -= 1;
-            }
-            i += 1;
-        }
+        insertionSortRange[T, C](s, lo, hi, cmp);
         return;
     }
-    const mid = lo + (hi - lo) / 2;
-    mergeSortRange[T](s, lo, mid, scratch);
-    mergeSortRange[T](s, mid, hi, scratch);
-    if (!(s.getUnchecked(mid) < s.getUnchecked(mid - 1))) {
+    const mid = lo + ((hi - lo) >> 1);
+    mergeSortRange[T, C](s, lo, mid, scratch, cmp);
+    mergeSortRange[T, C](s, mid, hi, scratch, cmp);
+    if (!cmp.isLess(s.getUnchecked(mid), s.getUnchecked(mid - 1))) {
         return;
     }
-    scratch.clear();
+    const base = s.asMutPtr();
     var l = lo;
     var r = mid;
+    var k: usize = 0;
     while (l < mid && r < hi) {
-        if (s.getUnchecked(r) < s.getUnchecked(l)) {
-            scratch.push(s.getUnchecked(r));
+        if (cmp.isLess(s.getUnchecked(r), s.getUnchecked(l))) {
+            moveElem[T](base.add(cast[isize](r)), scratch.add(cast[isize](k)));
             r += 1;
         } else {
-            scratch.push(s.getUnchecked(l));
+            moveElem[T](base.add(cast[isize](l)), scratch.add(cast[isize](k)));
             l += 1;
         }
+        k += 1;
     }
     while (l < mid) {
-        scratch.push(s.getUnchecked(l));
+        moveElem[T](base.add(cast[isize](l)), scratch.add(cast[isize](k)));
         l += 1;
+        k += 1;
     }
     while (r < hi) {
-        scratch.push(s.getUnchecked(r));
+        moveElem[T](base.add(cast[isize](r)), scratch.add(cast[isize](k)));
         r += 1;
+        k += 1;
     }
-    for (var k: usize = 0; k < scratch.len(); k += 1) {
-        s.getUnchecked(lo + k) = scratch[k];
+    for (var i: usize = 0; i < k; i += 1) {
+        moveElem[T](scratch.add(cast[isize](i)), base.add(cast[isize](lo + i)));
     }
 }
 
-template[T: type] where (isCopyConstructible(T) && hasLt(T))
+template[T: type] where (isMovable(T) && hasLt(T))
 public func stableSort(s: mut_slice[T]) -> void {
     const n = s.len();
     if (n <= 1) {
         return;
     }
-    var scratch = List[T].withCapacity(n);
-    mergeSortRange[T](s, 0, n, scratch);
-}
-
-template[T: type] where (isCopyConstructible(T) && !typeInfo(T).isComptimeOnly)
-private func mergeSortByRange(s: mut_slice[T], lo: usize, hi: usize, scratch: &List[T], cmp: func(&const T, &const T) -> Ordering) -> void {
-    if (hi - lo <= 16) {
-        var i = lo + 1;
-        while (i < hi) {
-            var j = i;
-            while (j > lo && cmp(s.getUnchecked(j), s.getUnchecked(j - 1)) == Ordering.Less) {
-                swap(s.getUnchecked(j), s.getUnchecked(j - 1));
-                j -= 1;
-            }
-            i += 1;
-        }
+    const cmp = LessComparator[T]();
+    if (n <= 16) {
+        insertionSortRange[T, LessComparator[T]](s, 0, n, cmp);
         return;
     }
-    const mid = lo + (hi - lo) / 2;
-    mergeSortByRange[T](s, lo, mid, scratch, cmp);
-    mergeSortByRange[T](s, mid, hi, scratch, cmp);
-    scratch.clear();
-    var l = lo;
-    var r = mid;
-    while (l < mid && r < hi) {
-        if (cmp(s.getUnchecked(r), s.getUnchecked(l)) == Ordering.Less) {
-            scratch.push(s.getUnchecked(r));
-            r += 1;
-        } else {
-            scratch.push(s.getUnchecked(l));
-            l += 1;
-        }
-    }
-    while (l < mid) {
-        scratch.push(s.getUnchecked(l));
-        l += 1;
-    }
-    while (r < hi) {
-        scratch.push(s.getUnchecked(r));
-        r += 1;
-    }
-    for (var k: usize = 0; k < scratch.len(); k += 1) {
-        s.getUnchecked(lo + k) = scratch[k];
-    }
+    const scratch = allocBuffer[T](n);
+    mergeSortRange[T, LessComparator[T]](s, 0, n, scratch.asMutPtr(), cmp);
+    freeBuffer[T](scratch);
 }
 
-template[T: type] where (isCopyConstructible(T) && !typeInfo(T).isComptimeOnly)
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 public func stableSortBy(s: mut_slice[T], cmp: func(&const T, &const T) -> Ordering) -> void {
     const n = s.len();
     if (n <= 1) {
         return;
     }
-    var scratch = List[T].withCapacity(n);
-    mergeSortByRange[T](s, 0, n, scratch, cmp);
+    const adapter = FnComparator[T](move(cmp));
+    if (n <= 16) {
+        insertionSortRange[T, FnComparator[T]](s, 0, n, adapter);
+        return;
+    }
+    const scratch = allocBuffer[T](n);
+    mergeSortRange[T, FnComparator[T]](s, 0, n, scratch.asMutPtr(), adapter);
+    freeBuffer[T](scratch);
 }

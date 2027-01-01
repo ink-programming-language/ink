@@ -30,7 +30,15 @@ typedef struct InkCombination
 
 void __ink_join_release(void* Combination)
 {
+    if (Combination == NULL)
+    {
+        return;
+    }
     InkCombination* F = (InkCombination*)Combination;
+    if (F->RefCount == 0U)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     if (--F->RefCount != 0U)
     {
         return;
@@ -44,7 +52,7 @@ void __ink_join_release(void* Combination)
             B->Drop(B->Result);
         }
     }
-    for (size_t I = 0; I < F->Count; ++I)
+    for (size_t I = 0U; I < F->Count; ++I)
     {
         InkBranch* B = &F->Branches[I];
         __ink_task_destroy(B->Frame, B->Dispatch);
@@ -68,7 +76,7 @@ static void* takeBranchResult(InkBranch* B)
 void* __ink_join_take_next(void* Combination)
 {
     InkCombination* F = (InkCombination*)Combination;
-    if (F->Race || F->Next >= F->Count)
+    if (F == NULL || F->Race || F->Next >= F->Count)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -112,7 +120,7 @@ static uint8_t combinePoll(void* Frame, const InkPollContext* Ctx, void* Out)
     bool Pending = false;
     if (!F->Cancelled && F->Winner == NULL)
     {
-        for (size_t I = 0; I < F->Count; ++I)
+        for (size_t I = 0U; I < F->Count; ++I)
         {
             InkBranch* B = &F->Branches[I];
             if (B->Frame == NULL)
@@ -138,7 +146,7 @@ static uint8_t combinePoll(void* Frame, const InkPollContext* Ctx, void* Out)
         // Stop every active loser in this same turn, including branches
         // visited before the winner. Never start an unpolled branch here.
         Pending = false;
-        for (size_t I = 0; I < F->Count; ++I)
+        for (size_t I = 0U; I < F->Count; ++I)
         {
             InkBranch* B = &F->Branches[I];
             if (B->Frame != NULL)
@@ -159,13 +167,11 @@ static uint8_t combinePoll(void* Frame, const InkPollContext* Ctx, void* Out)
     {
         if (F->Race)
         {
-            // Matches the explicitly C-layout RaceResult in std.task and InkRaceResult in runtime.h.
             const InkRaceResult Result = {(size_t)(F->Winner - F->Branches), takeBranchResult(F->Winner)};
             memcpy(Out, &Result, sizeof(Result));
         }
         else
         {
-            // Ink builds the typed tuple so the C runtime never computes tuple layout.
             ++F->RefCount;
             memcpy(Out, &F, sizeof(F));
         }
@@ -175,8 +181,12 @@ static uint8_t combinePoll(void* Frame, const InkPollContext* Ctx, void* Out)
 
 static const InkTaskDispatch CombineDispatch = {combinePoll, __ink_join_release};
 
-void __ink_combine_create(uint8_t Race, size_t Capacity, void** OutFrame, const void** OutDispatch)
+void __ink_combine_create(uint8_t Race, size_t Capacity, void** OutFrame, const InkTaskDispatch** OutDispatch)
 {
+    if (OutFrame == NULL || OutDispatch == NULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     if (Capacity > SIZE_MAX / sizeof(InkBranch))
     {
         __ink_trap(INK_TRAP_CAPACITY_OVERFLOW);
@@ -190,7 +200,7 @@ void __ink_combine_create(uint8_t Race, size_t Capacity, void** OutFrame, const 
     *OutDispatch = &CombineDispatch;
 }
 
-void __ink_combine_add(void* Combination, void* Frame, const void* Dispatch, size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*))
+void __ink_combine_add(void* Combination, void* Frame, const InkTaskDispatch* Dispatch, size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*))
 {
     InkCombination* F = (InkCombination*)Combination;
     if (F == NULL || F->Count >= F->Capacity || Frame == NULL || Dispatch == NULL)
@@ -199,194 +209,8 @@ void __ink_combine_add(void* Combination, void* Frame, const void* Dispatch, siz
     }
     InkBranch* B = &F->Branches[F->Count++];
     B->Frame = Frame;
-    B->Dispatch = (const InkTaskDispatch*)Dispatch;
+    B->Dispatch = Dispatch;
     B->Size = ResultSize;
-    B->Align = ResultAlign == 0U ? 1U : ResultAlign;
+    B->Align = inkNormalizeAlign(ResultAlign);
     B->Drop = ResultDrop;
-}
-
-// ============================================================================
-// Timeout adapter (dual-branch business + monotonic timer)
-// ============================================================================
-
-typedef struct InkTimeoutFrame
-{
-        void* ChildFrame;
-        const InkTaskDispatch* ChildDispatch;
-        uint64_t DelayMs;
-        uint64_t StartNs;
-        void* TimerHandle;
-        size_t ResultSize;
-        size_t ResultAlign;
-        void (*ResultDrop)(void*);
-        void* CapturedResult;
-        uint8_t ChildStarted;
-        uint8_t ChildDone;
-        uint8_t ChildSucceeded;
-        uint8_t TimedOutWon;
-} InkTimeoutFrame;
-
-static void timeoutCleanupChildAndResult(InkTimeoutFrame* F)
-{
-    if (F->TimerHandle != NULL)
-    {
-        __ink_timer_unregister(F->TimerHandle);
-        F->TimerHandle = NULL;
-    }
-    if (F->ChildFrame != NULL && F->ChildDispatch != NULL)
-    {
-        __ink_task_destroy(F->ChildFrame, F->ChildDispatch);
-        F->ChildFrame = NULL;
-        F->ChildDispatch = NULL;
-    }
-    if (F->CapturedResult != NULL)
-    {
-        if (F->ChildSucceeded && F->ResultDrop != NULL)
-        {
-            InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-            inkTaskSetCurrentDriver(NULL);
-            F->ResultDrop(F->CapturedResult);
-            inkTaskSetCurrentDriver(Saved);
-        }
-        if (F->ResultSize > 0U)
-        {
-            __ink_heap_free(F->CapturedResult, F->ResultSize, F->ResultAlign == 0U ? 1U : F->ResultAlign);
-        }
-        F->CapturedResult = NULL;
-        F->ChildSucceeded = 0U;
-    }
-}
-
-static uint8_t timeoutPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
-{
-    InkTimeoutFrame* F = (InkTimeoutFrame*)FrameRaw;
-    if (Ctx->cancel)
-    {
-        if (F->TimerHandle != NULL)
-        {
-            __ink_timer_unregister(F->TimerHandle);
-            F->TimerHandle = NULL;
-        }
-        if (!F->ChildStarted || F->ChildDone)
-        {
-            timeoutCleanupChildAndResult(F);
-            return INK_POLL_CANCELLED;
-        }
-        // Reuse the pre-allocated CapturedResult slot rather than heap-allocating on each cancel poll.
-        if (F->CapturedResult == NULL && F->ResultSize > 0U)
-        {
-            F->CapturedResult = __ink_heap_alloc(F->ResultSize, F->ResultAlign);
-        }
-        const uint8_t S = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, 1U, F->CapturedResult);
-        if (S == INK_POLL_PENDING)
-        {
-            return INK_POLL_PENDING;
-        }
-        F->ChildDone = 1U;
-        F->ChildSucceeded = (S == INK_POLL_READY) ? 1U : 0U;
-        timeoutCleanupChildAndResult(F);
-        return INK_POLL_CANCELLED;
-    }
-
-    const uint64_t Now = osMonotonicNowNs();
-    if (!F->ChildStarted)
-    {
-        F->ChildStarted = 1U;
-        F->StartNs = Now;
-        if (F->ResultSize > 0U)
-        {
-            F->CapturedResult = __ink_heap_alloc(F->ResultSize, F->ResultAlign);
-        }
-    }
-
-    if (!F->TimedOutWon && !F->ChildDone)
-    {
-        const uint8_t S = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, 0U, F->CapturedResult);
-        if (S == INK_POLL_READY)
-        {
-            F->ChildDone = 1U;
-            F->ChildSucceeded = 1U;
-            if (F->TimerHandle != NULL)
-            {
-                __ink_timer_unregister(F->TimerHandle);
-                F->TimerHandle = NULL;
-            }
-            // Deliver CapturedResult pointer into TimeoutResult.state (Out is void**).
-            if (Out != NULL)
-            {
-                void* Token = F->CapturedResult != NULL ? F->CapturedResult : (void*)(uintptr_t)1U;
-                memcpy(Out, &Token, sizeof(void*));
-                F->CapturedResult = NULL;
-                F->ChildSucceeded = 0U;
-            }
-            return INK_POLL_READY;
-        }
-        if (S == INK_POLL_CANCELLED)
-        {
-            F->ChildDone = 1U;
-            timeoutCleanupChildAndResult(F);
-            return INK_POLL_CANCELLED;
-        }
-    }
-
-    // Check timer expiration.
-    const uint64_t ElapsedNs = Now >= F->StartNs ? (Now - F->StartNs) : 0ULL;
-    if (!F->TimedOutWon && (F->DelayMs == 0ULL || ElapsedNs / 1000000ULL >= F->DelayMs))
-    {
-        F->TimedOutWon = 1U;
-        if (F->TimerHandle != NULL)
-        {
-            __ink_timer_unregister(F->TimerHandle);
-            F->TimerHandle = NULL;
-        }
-    }
-    else if (!F->TimedOutWon && F->TimerHandle == NULL)
-    {
-        F->TimerHandle = __ink_timer_register(Ctx->wake_token, F->StartNs, F->DelayMs);
-    }
-
-    if (F->TimedOutWon)
-    {
-        if (!F->ChildDone)
-        {
-            const uint8_t S = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, 1U, F->CapturedResult);
-            if (S == INK_POLL_PENDING)
-            {
-                return INK_POLL_PENDING;
-            }
-            F->ChildDone = 1U;
-            F->ChildSucceeded = (S == INK_POLL_READY) ? 1U : 0U;
-        }
-        timeoutCleanupChildAndResult(F);
-        if (Out != NULL)
-        {
-            void* NullState = NULL;
-            memcpy(Out, &NullState, sizeof(void*));
-        }
-        return INK_POLL_READY;
-    }
-
-    return INK_POLL_PENDING;
-}
-
-static void timeoutDestroy(void* FrameRaw)
-{
-    InkTimeoutFrame* F = (InkTimeoutFrame*)FrameRaw;
-    timeoutCleanupChildAndResult(F);
-    free(F);
-}
-
-static const InkTaskDispatch TimeoutDispatch = {timeoutPoll, timeoutDestroy};
-
-void __ink_timeout_create(void* Frame, const void* DispatchRaw, uint64_t Milliseconds, size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*), void** OutFrame, const void** OutDispatch)
-{
-    InkTimeoutFrame* F = (InkTimeoutFrame*)inkRtAlloc(sizeof(InkTimeoutFrame));
-    F->ChildFrame = Frame;
-    F->ChildDispatch = (const InkTaskDispatch*)DispatchRaw;
-    F->DelayMs = Milliseconds;
-    F->ResultSize = ResultSize;
-    F->ResultAlign = ResultAlign == 0U ? 1U : ResultAlign;
-    F->ResultDrop = ResultDrop;
-    *OutFrame = F;
-    *OutDispatch = &TimeoutDispatch;
 }

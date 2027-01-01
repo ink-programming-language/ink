@@ -63,7 +63,7 @@ namespace ink::toolchain::driver
         std::string buildBootstrapHelp()
         {
             std::string Help = "Bootstrap standard library build mode:";
-            for (const auto Mode : {DriverBootstrapMode::BuildingBuiltin, DriverBootstrapMode::BuildingCore, DriverBootstrapMode::BuildingStdConcurrency})
+            for (const auto Mode : {DriverBootstrapMode::BuildingBuiltin, DriverBootstrapMode::BuildingCore})
             {
                 Help.push_back(' ');
                 Help.append(bootstrapModeName(Mode));

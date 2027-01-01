@@ -82,22 +82,13 @@ public struct Arena {
 
 ## 低层内存操作与智能指针
 
-`std.memory` 除 `Arena` 外，还提供原始内存辅助函数、分配器抽象、固定块池分配器与所有权智能指针。
+`std.memory` 除 `Arena` 外，还提供分配器抽象、固定块池分配器与所有权智能指针，并重导出 [`std.core`](core.md#基础协议与结果类型) 中的 `sizeOf`、`alignOf`、`copyNonOverlapping`、`copyOverlapping`、`writeBytes`、`compareBytes`、`zeroed`、`replace` 与 `forget`。
 
 ```ink
-template[T: type] public comptime func sizeOf() -> usize { /* ... */ }
-template[T: type] public comptime func alignOf() -> usize { /* ... */ }
-template[T: type] public func copyNonOverlapping(dst: *T, src: *const T, count: usize) -> void { /* ... */ }
-template[T: type] public func copyOverlapping(dst: *T, src: *const T, count: usize) -> void { /* ... */ }
-public func writeBytes(dst: *u8, value: u8, count: usize) -> void { /* ... */ }
-public func compareBytes(a: *const u8, b: *const u8, count: usize) -> i32 { /* ... */ }
-template[T: type] where (isUnmanaged(T)) public func zeroed() -> T { /* ... */ }
-template[T: type] where (isMovable(T)) public func replace(dst: &T, src: T) -> T { /* ... */ }
-template[T: type] where (isMovable(T)) public func forget(value: T) -> void { /* ... */ }
-
 public struct Layout {
-    public var size: usize;
-    public var align: usize;
+    public func __construct__(&self, size: usize, align: usize) -> void { /* ... */ } // 要求 align 为 2 的幂
+    public func size(&const self) -> usize { /* ... */ }
+    public func align(&const self) -> usize { /* ... */ }
     template[T: type] public static func of() -> Self { /* ... */ }
     template[T: type] public static func array(count: usize) -> optional[Self] { /* ... */ }
 }
@@ -123,7 +114,7 @@ public struct Box {
     public func take(self) -> T { /* ... */ } // 当 isMovable(T)
 }
 
-// 单线程与多线程原子引用计数智能指针及弱引用
+// 单线程与多线程原子引用计数智能指针及弱引用（基于统一引用计数控制块实现）
 template[T: type] public struct Rc { /* make, fromValue, strongCount, weakCount, get, getMut, clone, downgrade */ }
 template[T: type] public struct Weak { /* strongCount, upgrade, clone */ }
 template[T: type] public struct Arc { /* make, fromValue, strongCount, weakCount, get, getMut, clone, downgrade */ }
@@ -140,49 +131,74 @@ public struct PoolAllocator {
 
 ## 内部可变性
 
-`Mutex` 和 `Atomic[T]` 通过 `#[mutable]` 字段保存可变状态。字段访问与编译期只读限制见 [`place-const-value`](../semantic/03-memory-and-ownership.md#place-const-value)。
+单线程内部可变单元 [`Cell[T]`](core.md#基础协议与结果类型) 与并发原语 `RawMutex`、`Mutex[T]`、`Atomic[T]` 通过 `#[mutable]` 字段保存可变状态。字段访问与编译期只读限制见 [`place-const-value`](../semantic/03-memory-and-ownership.md#place-const-value)。
 
 ### 互斥锁
 
-`Mutex` 是非递归互斥锁。加锁与解锁的同步关系见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。加锁成功时创建 `MutexGuard`，它借用该锁并独占解锁责任。移动守卫时一并转移解锁责任。加锁和解锁只在运行期进行。
+`std.concurrency` 提供底层非递归互斥锁 `RawMutex`（返回 `RawMutexGuard`）以及封装受保护数据所有权的泛型 `Mutex[T]`（返回 `MutexGuard[T]`）。加锁与解锁的同步关系见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。加锁成功时创建对应守卫，它借用该锁并独占解锁责任。移动守卫时一并转移解锁责任。加锁和解锁只在运行期进行。
 
 ```ink
 #[noncopyable, nonmovable]
-public struct Mutex {
+public struct RawMutex {
     // 创建未锁定的互斥锁。
     public func __construct__(&self) -> void { /* ... */ }
 
     // 等待取得锁并返回守卫。
-    public func lock(&const self) -> MutexGuard { /* ... */ }
+    public func lock(&const self) -> RawMutexGuard { /* ... */ }
 
     // 立即尝试取得锁，成功时返回守卫。
-    public func tryLock(&const self) -> optional[MutexGuard] { /* ... */ }
+    public func tryLock(&const self) -> optional[RawMutexGuard] { /* ... */ }
 
     // 销毁互斥锁。
     public func __deinit__(&self) -> void { /* ... */ }
 }
 
 #[noncopyable]
-public struct MutexGuard {
+public struct RawMutexGuard {
     // 先释放目标原来持有的锁，再接管 other 的解锁责任。other 不再负责解锁。
     public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
 
     // 仍负有解锁责任时释放锁。
     public func __deinit__(&self) -> void { /* ... */ }
 }
+
+template[T: type]
+#[noncopyable, nonmovable]
+public struct Mutex {
+    public func __construct__(&self, value: T) -> void { /* ... */ } // 当 isMovable(T)
+    public func lock(&const self) -> MutexGuard[T] { /* ... */ }
+    public func tryLock(&const self) -> optional[MutexGuard[T]] { /* ... */ }
+    public func getMut(&self) -> &T { /* ... */ }
+}
+
+template[T: type]
+#[noncopyable]
+public struct MutexGuard {
+    public func get(&const self) -> &const T { /* ... */ }
+    public func getMut(&self) -> &T { /* ... */ }
+    public func __deref__(&const self) -> &const T { /* ... */ }
+    public func __deref__(&self) -> &T { /* ... */ }
+    public func rawGuard(&self) -> &RawMutexGuard { /* ... */ }
+    public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
+}
 ```
 
 锁已被持有时，`tryLock` 返回无值，包括持有线程自己尝试的情形。守卫的静态诊断见 [`drop-guard-checks`](../semantic/04-calls-and-lifecycle.md#drop-guard-checks)。通过静态检查后，持有线程再次调用 `lock`、在其他线程释放守卫持有的锁（含[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)和[析构](../semantic/04-calls-and-lifecycle.md#drop-order)中的释放）、销毁仍被持有或仍有等待者的锁，均触发运行期契约陷阱。销毁期间还须保证没有其他并发访问，见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。
 
-下例用[匿名声明](../semantic/03-memory-and-ownership.md#place-category)或[条件头绑定](../semantic/05-expressions-and-flow.md#flow-if-init)持有守卫。
+下例用[匿名声明](../semantic/03-memory-and-ownership.md#place-category)或[条件头绑定](../semantic/05-expressions-and-flow.md#flow-if-init)持有守卫，并演示通过 `Mutex[i32]` 直接访问受保护数据。
 
 ```ink
-func increment(mu: &const Mutex, value: &i32) -> void {
+func increment(mu: &const RawMutex, value: &i32) -> void {
     const _ = mu.lock();
     value += 1;             // 若上一行写成 _ = mu.lock();，会告警，执行到这里时已解锁
 }                           // 守卫析构，解锁
 
-func tryIncrement(mu: &const Mutex, value: &i32) -> void {
+func incrementOwned(mu: &const Mutex[i32]) -> void {
+    var guard = mu.lock();
+    guard.getMut() += 1;
+}
+
+func tryIncrement(mu: &const RawMutex, value: &i32) -> void {
     // if (mu.tryLock().hasValue()) { value += 1; }  // 告警，进入分支前已解锁
     if (const guard = mu.tryLock(); guard.hasValue()) {
         value += 1;         // 持锁
@@ -190,8 +206,8 @@ func tryIncrement(mu: &const Mutex, value: &i32) -> void {
 }
 
 func localLock() -> void {
-    var mu = Mutex();
-    var guard: MutexGuard;  // 若将声明移到 mu 之前，退出时 mu 先于持锁的 guard 析构，编译错误
+    var mu = RawMutex();
+    var guard: RawMutexGuard;  // 若将声明移到 mu 之前，退出时 mu 先于持锁的 guard 析构，编译错误
     guard = mu.lock();
 }
 ```
@@ -200,7 +216,7 @@ func localLock() -> void {
 
 ### 内存序与线程栅栏
 
-`MemoryOrder` 是普通枚举。原子访问和线程栅栏只在运行期执行，内存序可以是运行期值。各序的效果见 [`basic-atomic-order`](../semantic/01-basic-concepts.md#basic-atomic-order)。
+`MemoryOrder`、`atomicThreadFence`、`Atomic[T]` 与 `AtomicPtr[T]` 定义在 `std.atomic` 中，并由 `std.concurrency` 重导出。`MemoryOrder` 是普通枚举。原子访问和线程栅栏只在运行期执行，内存序可以是运行期值。各序的效果见 [`basic-atomic-order`](../semantic/01-basic-concepts.md#basic-atomic-order)。
 
 ```ink
 public enum MemoryOrder {
@@ -220,7 +236,7 @@ public func atomicThreadFence(order: MemoryOrder) -> void { /* ... */ }
 
 ### 原子值
 
-`Atomic[T]` 构造完成后可执行下列[原子操作](../semantic/01-basic-concepts.md#basic-atomic-order)。类型分类见 [`TypeKind`](../semantic/10-reflection.md#reflect-type-kind)。各参数的取值范围见[内存序与线程栅栏](#内存序与线程栅栏)。
+`std.atomic.Atomic[T]` 构造完成后可执行下列[原子操作](../semantic/01-basic-concepts.md#basic-atomic-order)。类型分类见 [`TypeKind`](../semantic/10-reflection.md#reflect-type-kind)。各参数的取值范围见[内存序与线程栅栏](#内存序与线程栅栏)。
 
 ```ink
 template[T: type] where (T == bool || typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt)
@@ -243,6 +259,22 @@ public struct Atomic {
 
     public func compareExchangeObserved(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, T] { /* ... */ }
     public func compareExchangeObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] { /* ... */ }
+
+    // 以 CAS 循环尝试按 f 更新当前值，返回旧值或无值。
+    public func fetchUpdate(&const self, setOrder: MemoryOrder, fetchOrder: MemoryOrder, f: func(T) -> optional[T]) -> optional[T] { /* ... */ }
+}
+
+template[T: type]
+#[noncopyable, nonmovable]
+public struct AtomicPtr {
+    public func __construct__(&self, ptr: *T = nullptr) -> void { /* ... */ }
+    public func load(&const self, order: MemoryOrder = MemoryOrder.SeqCst) -> *T { /* ... */ }
+    public func store(&const self, ptr: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> void { /* ... */ }
+    public func exchange(&const self, ptr: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> *T { /* ... */ }
+    public func compareExchange(&const self, expected: *T, desired: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool { /* ... */ }
+    public func compareExchange(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> bool { /* ... */ }
+    public func compareExchangeObserved(&const self, expected: *T, desired: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, *T] { /* ... */ }
+    public func compareExchangeObserved(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, *T] { /* ... */ }
 }
 ```
 
@@ -268,47 +300,51 @@ func incrementAtomic(a: &const Atomic[i32]) -> void {
 }
 ```
 
-对整数类型，`Atomic[T]` 另提供 `fetchAdd`、`fetchSub`、`fetchAnd`、`fetchOr`、`fetchXor` 原子读改写操作。
+对整数类型，`Atomic[T]` 另提供 `fetchAdd`、`fetchSub`、`fetchAnd`、`fetchOr`、`fetchXor`、`fetchMax`、`fetchMin` 原子读改写操作。
 
 ### 高级并发原语与线程
 
-`std.concurrency` 在原始 `Mutex` 与 `Atomic[T]` 之上提供完整的同步原语、操作系统线程与同步通道：
+`std.concurrency` 在 `RawMutex`、`Mutex[T]` 与重导出的 `std.atomic` 原语之上，提供读写锁、条件变量、同步原语、操作系统线程与同步通道：
 
 ```ink
-// 原子指针
+// 底层与封装数据所有权的读写锁
+#[noncopyable, nonmovable]
+public struct RawRwLock { /* readLock, tryReadLock, readUnlock, writeLock, tryWriteLock, writeUnlock */ }
 template[T: type] #[noncopyable, nonmovable]
-public struct AtomicPtr { /* load, store, exchange, compareExchange */ }
+public struct RwLock { /* read -> RwLockReadGuard[T], tryRead, write -> RwLockWriteGuard[T], tryWrite, getMut */ }
 
-// 封装数据所有权的互斥锁与读写锁
-template[T: type] #[noncopyable, nonmovable]
-public struct LockedMutex { /* lock -> LockedMutexGuard[T], tryLock, getMut */ }
-template[T: type] #[noncopyable, nonmovable]
-public struct RwLock { /* read -> RwLockReadGuard[T], tryRead, write -> RwLockWriteGuard[T], tryWrite */ }
-
-// 条件变量、计数信号量、同步屏障与倒计时门闩
-#[noncopyable, nonmovable] public struct Condvar { /* wait, waitTimeout, notifyOne, notifyAll */ }
+// 条件变量（配对 &RawMutexGuard）、计数信号量、同步屏障与倒计时门闩
+#[noncopyable, nonmovable] public struct Condvar { /* wait(&RawMutexGuard), waitTimeout(&RawMutexGuard, Duration), notifyOne, notifyAll */ }
 #[noncopyable, nonmovable] public struct Semaphore { /* acquire, tryAcquire, release, available */ }
 #[noncopyable, nonmovable] public struct Barrier { /* wait -> bool */ }
-#[noncopyable, nonmovable] public struct Latch { /* countDown, wait, tryWait, count */ }
+#[noncopyable, nonmovable] public struct Latch { /* countDown, wait, remaining */ }
 
 // 一次性与惰性初始化
 #[noncopyable, nonmovable] public struct Once { /* callOnce, isCompleted */ }
-template[T: type] #[noncopyable, nonmovable] public struct OnceCell { /* get, set, getOrInit */ }
-template[T: type] #[noncopyable, nonmovable] public struct LazyLock { /* get */ }
+template[T: type] #[noncopyable, nonmovable] public struct OnceCell { /* isInitialized, get, set, getOrInit */ }
+template[T: type] #[noncopyable, nonmovable] public struct LazyLock { /* isInitialized, get, __deref__ */ }
 
-// 操作系统线程与线程局部存储
-template[T: type] #[noncopyable] public struct JoinHandle { /* join(self) -> T, detach(self) */ }
+// 操作系统线程与线程局部原始指针槽位
+template[T: type] #[noncopyable] public struct ThreadJoinHandle { /* isJoinable, join(self) -> T, detach(self) */ }
+public using VoidThreadHandle = ThreadJoinHandle[void];
+
 public struct Thread {
-    template[T: type] public static func spawn(f: func() -> T) -> JoinHandle[T] { /* ... */ }
-    public static func spawnVoid(f: func() -> void) -> JoinHandle[tuple[]] { /* ... */ }
+    template[T: type] public static func trySpawn(f: func() -> T) -> Result[ThreadJoinHandle[T], IoError] { /* ... */ }
+    template[T: type] public static func spawn(f: func() -> T) -> ThreadJoinHandle[T] { /* ... */ }
+    public static func trySpawnVoid(f: func() -> void) -> Result[VoidThreadHandle, IoError] { /* ... */ }
+    public static func spawnVoid(f: func() -> void) -> VoidThreadHandle { /* ... */ }
     public static func currentId() -> u64 { /* ... */ }
     public static func yieldNow() -> void { /* ... */ }
+    public static func sleep(duration: Duration) -> void { /* ... */ }
 }
-template[T: type] #[noncopyable, nonmovable] public struct ThreadLocal { /* get, set */ }
 
-// 多生产者多消费者有界/无界同步通道与一次性通道
+#[noncopyable] public struct ThreadLocalPtr { /* get -> *u8, set(*u8) */ }
+
+// 多生产者多消费者有界/无界同步通道与一次性单次消费通道
 template[T: type] where (isMovable(T))
 public func channel(capacity: usize = 0) -> tuple[Sender[T], Receiver[T]] { /* ... */ }
 template[T: type] where (isMovable(T))
 public func oneshot() -> tuple[OneshotSender[T], OneshotReceiver[T]] { /* ... */ }
 ```
+
+`OneshotSender[T]` 与 `OneshotReceiver[T]` 均不可拷贝：`send(self, value: T) -> bool` 与 `recv(self) -> optional[T]` 按值消费句柄以强制单次发送/接收语义，`tryRecv(&self) -> optional[T]` 用于非阻塞轮询。`Thread.sleep(duration)` 阻塞当前操作系统线程指定时长（协程异步休眠见 [`std.task.sleep`](task.md#让出与定时等待)）。

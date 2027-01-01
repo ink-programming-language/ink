@@ -1,10 +1,11 @@
 // std.debug — Panic, assertions, panic hooks, stack backtrace capture, and debug helpers.
 
-from std.core import fromUtf8Lossy;
+from std.core import copyNonOverlapping, fromUtf8Lossy, trapCapacityOverflow;
+from std.core.util import formatUnsignedRadixBytes;
 
 public using NativePanicHook = #[abi("C")] func(*const u8, usize, *const u8, usize, u32, *u8) -> void;
 
-#[abi("C"), linkImport("__ink_panic")]
+#[abi("C"), linkImport("__ink_panic"), noreturn]
 private func rtPanic(msgPtr: *const u8, msgLen: usize, filePtr: *const u8, fileLen: usize, line: u32) -> void;
 
 #[abi("C"), linkImport("__ink_set_panic_hook")]
@@ -22,11 +23,13 @@ private func rtStderrWrite(buf: *const u8, len: usize, outErr: *i32) -> isize;
 #[abi("C"), linkImport("__ink_io_stderr_flush")]
 private func rtStderrFlush(outErr: *i32) -> i32;
 
+#[noreturn]
 public func panic(msg: &const string) -> void {
     const b = msg.bytes();
     rtPanic(b.asPtr(), b.len(), nullptr, 0, 0);
 }
 
+#[noreturn]
 public func panicAt(msg: &const string, file: &const string, line: u32) -> void {
     const mb = msg.bytes();
     const fb = file.bytes();
@@ -46,23 +49,32 @@ public func assertMsg(cond: bool, msg: &const string) -> void {
 }
 
 public func debugAssert(cond: bool, msg: &const string = "debug assertion failed") -> void {
+    #if (build.mode == BuildMode.Debug)
     if (!cond) {
         panic("debug assertion failed: " + msg);
     }
+    #else
+    _ = cond;
+    _ = msg;
+    #endif
 }
 
+#[noreturn]
 public func unreachable() -> void {
     panic("entered unreachable code");
 }
 
+#[noreturn]
 public func unreachableMsg(msg: &const string) -> void {
     panic("unreachable: " + msg);
 }
 
+#[noreturn]
 public func todo() -> void {
     panic("not yet implemented");
 }
 
+#[noreturn]
 public func todoMsg(msg: &const string) -> void {
     panic("not yet implemented: " + msg);
 }
@@ -73,6 +85,14 @@ public func setPanicHook(hook: NativePanicHook, userData: *u8 = nullptr) -> void
 
 public func clearPanicHook() -> void {
     rtSetPanicHook(nullptr, nullptr);
+}
+
+private func formatHexUsize(v: usize) -> string {
+    var buf: array[u8, 65] = [0; 65];
+    const out: mut_slice[u8] = buf;
+    const start = formatUnsignedRadixBytes(cast[u64](v), 16, false, out);
+    const view: slice[u8] = buf;
+    return fromUtf8Lossy(view[start..65]);
 }
 
 public struct StackFrame {
@@ -100,25 +120,37 @@ public struct StackFrame {
     }
 }
 
-private func formatHexUsize(v: usize) -> string {
-    var buf: array[u8, 16] = [48; 16];
-    var cur: u64 = cast[u64](v);
-    var pos: usize = 16;
-    if (cur == 0) {
-        return "0";
+private func appendStrBytes(buf: &mut_slice[u8], len: &usize, text: &const string) -> void {
+    const src = text.bytes();
+    const n = src.len();
+    if (n == 0) {
+        return;
     }
-    while (cur > 0 && pos > 0) {
-        pos -= 1;
-        const d: u8 = cast[u8](cur & 15);
-        if (d < 10) {
-            buf[pos] = cast[u8](48) + d;
-        } else {
-            buf[pos] = cast[u8](87) + d;
+    const needOpt = len.checkedAdd(n);
+    if (!needOpt.hasValue()) {
+        trapCapacityOverflow();
+    }
+    const need = needOpt.value();
+    if (need > buf.len()) {
+        var newCap = if (buf.len() == 0) cast[usize](128) else buf.len();
+        while (newCap < need) {
+            if (newCap > (usize.MAX >> 1)) {
+                newCap = need;
+                break;
+            }
+            newCap = newCap * 2;
         }
-        cur = cur >> 4;
+        const next = allocBuffer[u8](newCap);
+        if (len > 0) {
+            copyNonOverlapping[u8](next.asMutPtr(), buf.asPtr(), len);
+        }
+        if (buf.len() > 0) {
+            freeBuffer[u8](buf);
+        }
+        buf = next;
     }
-    const view: slice[u8] = buf;
-    return fromUtf8Lossy(view[pos..16]);
+    copyNonOverlapping[u8](buf.asMutPtr().add(cast[isize](len)), src.asPtr(), n);
+    len += n;
 }
 
 #[noncopyable]
@@ -127,7 +159,7 @@ public struct Backtrace {
     private var count: usize;
 
     public func __construct__(&self) -> void {
-        self.frames = allocBuffer[usize](0);
+        self.frames = mut_slice[usize].fromRawParts(nullptr, 0);
         self.count = 0;
     }
 
@@ -140,12 +172,12 @@ public struct Backtrace {
         }
         self.frames = other.frames;
         self.count = other.count;
-        other.frames = allocBuffer[usize](0);
+        other.frames = mut_slice[usize].fromRawParts(nullptr, 0);
         other.count = 0;
     }
 
     public static func capture(maxFrames: usize = 64) -> Self {
-        return Self.captureSkip(maxFrames, 1);
+        return Self.captureSkip(maxFrames, 2);
     }
 
     public static func captureSkip(maxFrames: usize, skipFrames: usize) -> Self {
@@ -205,20 +237,31 @@ public struct Backtrace {
     }
 
     public func toString(&const self) -> string {
-        var out: string = "";
+        if (self.count == 0) {
+            return "";
+        }
+        var buf = allocBuffer[u8](self.count * 48);
+        var used: usize = 0;
         for (var i: usize = 0; i < self.count; i += 1) {
             const frame = self.resolveFrame(i);
             if (frame.hasValue()) {
-                out += "  #" + i.toString() + " " + frame.value().toString() + "\n";
+                appendStrBytes(buf, used, "  #");
+                appendStrBytes(buf, used, i.toString());
+                appendStrBytes(buf, used, " ");
+                appendStrBytes(buf, used, frame.value().toString());
+                appendStrBytes(buf, used, "\n");
             }
         }
+        const view: slice[u8] = buf;
+        const out = fromUtf8Lossy(view[0..used]);
+        freeBuffer[u8](buf);
         return out;
     }
 
     public func __deinit__(&self) -> void {
         if (self.frames.len() > 0) {
             freeBuffer[usize](self.frames);
-            self.frames = allocBuffer[usize](0);
+            self.frames = mut_slice[usize].fromRawParts(nullptr, 0);
         }
         self.count = 0;
     }
@@ -227,7 +270,15 @@ public struct Backtrace {
 public func dbgPrint(label: &const string, rendered: &const string) -> void {
     const line = "[dbg] " + label + " = " + rendered + "\n";
     const b = line.bytes();
+    var offset: usize = 0;
+    const total = b.len();
     var err: i32 = 0;
-    _ = rtStderrWrite(b.asPtr(), b.len(), addrOf(err));
+    while (offset < total) {
+        const written = rtStderrWrite(b.asPtr().add(cast[isize](offset)), total - offset, addrOf(err));
+        if (written <= 0) {
+            break;
+        }
+        offset += cast[usize](written);
+    }
     _ = rtStderrFlush(addrOf(err));
 }

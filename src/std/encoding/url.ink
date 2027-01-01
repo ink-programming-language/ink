@@ -1,6 +1,7 @@
 // std.encoding.url — RFC 3986 percent-encoding and x-www-form-urlencoded query string helpers.
 
 from std.core import Error, Result, fromUtf8;
+from std.core.util import decodeHexNibble, hexDigit;
 from std.collections import List;
 from std.fmt import StringBuilder, split;
 
@@ -22,34 +23,26 @@ private func isUnreserved(b: u8) -> bool {
     return b == 45 || b == 46 || b == 95 || b == 126; // '-', '.', '_', '~'
 }
 
-private func hexUpper(n: u8) -> u8 {
-    if (n < 10) {
-        return 48 + n;
-    }
-    return 65 + (n - 10);
-}
-
-private func fromHex(b: u8) -> i32 {
-    if (b >= 48 && b <= 57) { return cast[i32](b - 48); }
-    if (b >= 65 && b <= 70) { return cast[i32](b - 55); }
-    if (b >= 97 && b <= 102) { return cast[i32](b - 87); }
-    return -1;
-}
-
-public func percentEncode(s: &const string) -> string {
+private func encodeImpl(s: &const string, spaceAsPlus: bool) -> string {
     const bytes = s.bytes();
     var sb = StringBuilder.withCapacity(bytes.len());
     for (var i: usize = 0; i < bytes.len(); i += 1) {
         const b = bytes[i];
-        if (isUnreserved(b)) {
+        if (spaceAsPlus && b == 32) {
+            sb.pushByte(43); // '+'
+        } elif (isUnreserved(b)) {
             sb.pushByte(b);
         } else {
             sb.pushByte(37); // '%'
-            sb.pushByte(hexUpper(b >> 4));
-            sb.pushByte(hexUpper(b & 0x0F));
+            sb.pushByte(hexDigit(b >> 4, true));
+            sb.pushByte(hexDigit(b & 0x0F, true));
         }
     }
     return sb.toString();
+}
+
+public func percentEncode(s: &const string) -> string {
+    return encodeImpl(s, false);
 }
 
 public func percentDecode(s: &const string) -> Result[string, UrlError] {
@@ -63,8 +56,8 @@ public func percentDecode(s: &const string) -> Result[string, UrlError] {
             if (i + 2 >= n) {
                 return Result[string, UrlError].err(UrlError("incomplete percent-escape sequence"));
             }
-            const hi = fromHex(bytes[i + 1]);
-            const lo = fromHex(bytes[i + 2]);
+            const hi = decodeHexNibble(bytes[i + 1]);
+            const lo = decodeHexNibble(bytes[i + 2]);
             if (hi < 0 || lo < 0) {
                 return Result[string, UrlError].err(UrlError("invalid hex digit in percent-escape"));
             }
@@ -83,21 +76,7 @@ public func percentDecode(s: &const string) -> Result[string, UrlError] {
 }
 
 public func encodeFormComponent(s: &const string) -> string {
-    const bytes = s.bytes();
-    var sb = StringBuilder.withCapacity(bytes.len());
-    for (var i: usize = 0; i < bytes.len(); i += 1) {
-        const b = bytes[i];
-        if (b == 32) {
-            sb.pushByte(43); // '+'
-        } elif (isUnreserved(b)) {
-            sb.pushByte(b);
-        } else {
-            sb.pushByte(37);
-            sb.pushByte(hexUpper(b >> 4));
-            sb.pushByte(hexUpper(b & 0x0F));
-        }
-    }
-    return sb.toString();
+    return encodeImpl(s, true);
 }
 
 public func decodeFormComponent(s: &const string) -> Result[string, UrlError] {

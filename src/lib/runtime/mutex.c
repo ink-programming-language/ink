@@ -11,6 +11,7 @@ typedef struct InkMutexState
         InkOsThreadId OwnerThread;
         uint32_t Magic;
         uint32_t Waiters;
+        uint32_t CondWaiters;
         uint8_t Locked;
 } InkMutexState;
 
@@ -50,13 +51,14 @@ void __ink_mutex_init(void* RawMutex)
     M->Magic = INK_MUTEX_MAGIC;
     M->Locked = 0U;
     M->Waiters = 0U;
+    M->CondWaiters = 0U;
 }
 
 void __ink_mutex_destroy(void* RawMutex)
 {
     InkMutexState* M = requireValidMutexState(RawMutex);
     osLockAcquire(&M->StateLock);
-    const bool Busy = (M->Locked != 0U || M->Waiters != 0U);
+    const bool Busy = (M->Locked != 0U || M->Waiters != 0U || M->CondWaiters != 0U);
     if (!Busy)
     {
         M->Magic = 0U;
@@ -135,22 +137,24 @@ bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t
         osLockRelease(&M->StateLock);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    // Release logical ownership while holding StateLock so no wakeup is lost before waiting on Cond.
+    // Release logical ownership while holding StateLock so no wakeup is lost before waiting on Cond,
+    // and track CondWaiters so __ink_mutex_destroy cannot destroy StateLock while waiting.
     M->Locked = 0U;
     if (M->Waiters > 0U)
     {
         osCondSignalOne(&M->StateCond);
     }
-    const uint64_t StartNs = HasTimeout ? osMonotonicNowNs() : 0ULL;
+    ++M->CondWaiters;
+    bool Notified = true;
     if (HasTimeout)
     {
-        osCondWaitMs(Cond, &M->StateLock, Millis);
+        Notified = osCondWaitMs(Cond, &M->StateLock, Millis);
     }
     else
     {
         osCondWait(Cond, &M->StateLock);
     }
-    const bool TimedOut = HasTimeout && ((osMonotonicNowNs() - StartNs) >= Millis * 1000000ULL);
+    --M->CondWaiters;
     while (M->Locked != 0U)
     {
         ++M->Waiters;
@@ -160,5 +164,5 @@ bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t
     M->Locked = 1U;
     M->OwnerThread = Self;
     osLockRelease(&M->StateLock);
-    return !TimedOut;
+    return Notified;
 }

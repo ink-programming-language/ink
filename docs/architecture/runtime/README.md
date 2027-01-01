@@ -2,6 +2,7 @@
 
 - **目标代码**　`src/include/ink/runtime/`、`src/lib/runtime/`，C11 运行库（阶段 6.5 实现）。当前实现进度见[项目说明](../../../README.md)。
 - **边界**　编译器负责[生成协程入口](../codegen/emit.md#arch-codegen-async)。本页定义 [`std.task`](../../std/task.md#任务)、[`std.iter`](../../std/generator.md#同步生成器) 与目标运行库之间的调用、所有权交接和调度算法。运行库不依赖编译器模块或工作区的构建调度器。
+- **目标与符号清单**　除常规静态库 `ink_runtime` 外，构建系统同时提供 `ink_runtime_host` 宿主静态库供进程内 JIT 装载器链接。平台抽象层（PAL）与任务调度 C ABI 导出由 X-macro 清单 `pal_api.def`、`task_api.def` 与 `math_ops.def` 作为单一来源统一驱动声明、JIT 符号注册与实现，另包含定点浮点缓冲格式化 `__ink_f64_to_fixed_buf` 与并发双管道排空 `__ink_proc_drain_pipes`。
 
 ### arch-runtime-task
 
@@ -100,6 +101,12 @@ void __ink_groups_check_exit(void* owner);
 [后台工作](../../std/task.md#后台工作)以独立池记录持有工作队列、线程和退出状态。池句柄和仍可提交的任务分别保活该记录。由实例化桩把类型化调用封装为上下文和目标 C 调用入口，工作线程不得按 C 签名直接调用 Ink 函数指针。工作记录保存入口、输入槽、结果槽、状态和独立通知引用，不包含指向轮询栈的地址。
 
 工作线程出队和驱动者撤销待处理项在同一锁下争用输入所有权。胜出的工作线程只在锁外调用入口，退出后经[同步通知](../../semantic/01-basic-concepts.md#basic-memory-model)回交结果和停止确认。未取走的输入在所属线程清理，已取走时等待工作结束才释放记录。最后一个池使用者退出后停止接收、唤醒并回收工作线程。不能在工作线程上恢复帧或让线程等待自身退出。
+
+#### OS I/O 反应器与协作式 M:N 多线程执行器
+
+- **OS I/O 反应器（`task_reactor.c`）**　为 [`std.task.waitIoReady`](../../std/task.md#让出与定时等待) 与 [`std.net` 异步套接字](../../std/net_rand_encoding.md#网络通信stdnet)提供按操作系统的非阻塞事件多路复用线程（Windows 使用 `WSAPoll` 配合环回唤醒套接字，Linux 使用 `epoll` 配合 `eventfd`，macOS/BSD 使用 `kqueue` 配合自管道）。经 `__ink_net_wait_ready_create`、`__ink_net_tcp_connect_start` 与 `__ink_net_tcp_connect_finish` 接入事件等待与非阻塞连接握手；任务取消时由撤销回调摘除兴趣登记并同步确认停止访问。
+- **纳秒精度定时器**　除毫秒入口外，定时与超时帧支持单调纳秒入口 `__ink_sleep_ns_create`、`__ink_sleep_until_ns_create` 与 `__ink_timeout_ns_create`，统一按单调时钟截止时间调度。
+- **协作式 M:N 多线程执行器（`task_mt_executor.c`）**　为 [`std.task.MultiThreadExecutor`](../../std/task.md#多线程执行器与异步同步原语) 提供多线程工作池与并发就绪队列（`__ink_mt_exec_*`）。每个由 `spawn` 提交的根任务封装为独立的并发根驱动记录，支持跨工作线程唤醒、通过 `MtJoinHandle.wait` 在异步体中协作等待结果以及通过 `MtJoinHandle.join` 从外部线程阻塞等待；关闭执行器前等待全部在途与取消收尾任务终结。
 
 ### arch-runtime-generators
 

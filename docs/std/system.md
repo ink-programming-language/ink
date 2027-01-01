@@ -1,6 +1,6 @@
-# 算法、时间、路径、文件系统、环境、进程与 FFI
+# 算法、时间、路径、文件系统、平台、环境、进程与 FFI
 
-本页列出 `std.algo`、`std.time`、`std.path`、`std.fs`、`std.env`、`std.process` 与 `std.ffi` 的公开接口。流协议与 `IoError` 见[统一输入输出](io_and_fmt.md#统一输入输出stdio)。
+本页列出 `std.algo`、`std.time`、`std.path`、`std.fs`、`std.platform`、`std.env`、`std.process` 与 `std.ffi` 的公开接口。流协议与 `IoError` 见[统一输入输出](io_and_fmt.md#统一输入输出stdio)。
 
 ## 通用切片算法（std.algo）
 
@@ -28,7 +28,7 @@ public func lowerBound(s: slice[T], value: &const T) -> usize { /* ... */ }
 template[T: type] where (hasLt(T))
 public func upperBound(s: slice[T], value: &const T) -> usize { /* ... */ }
 template[T: type] where (hasLt(T))
-public func binarySearch(s: slice[T], value: &const T) -> optional[usize] { /* ... */ }
+public func binarySearch(s: slice[T], value: &const T) -> Result[usize, usize] { /* ... */ }
 
 template[T: type] where (isMovable(T))
 public func reverse(s: mut_slice[T]) -> void { /* ... */ }
@@ -51,11 +51,11 @@ template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 public func stableSortBy(s: mut_slice[T], cmp: func(&const T, &const T) -> Ordering) -> void { /* ... */ }
 ```
 
-`sort` 与 `sortBy` 采用内省排序（快速排序 + 堆排序回退 + 插入排序），最坏时间复杂度为 $O(n \log n)$；`stableSort` 与 `stableSortBy` 采用归并排序，保持等价元素的相对顺序。
+`binarySearch` 命中时返回 `Result.ok(index)`，未命中时返回 `Result.err(insertionIndex)`（应插入位置）。`nthElement` 采用三路划分以在大量重复元素输入下保持线性期望时间。`sort` 与 `sortBy` 采用内省排序（快速排序 + 堆排序回退 + 插入排序），最坏时间复杂度为 $O(n \log n)$；`stableSort` 与 `stableSortBy` 采用归并排序，保持等价元素的相对顺序。
 
 ## 时间与日历（std.time）
 
-`std.time` 提供非负时间间隔 `Duration`、单调时钟 `Instant`、系统挂钟 `SystemTime`、UTC 日历时间 `DateTime` 及当前线程阻塞休眠 `sleep`。
+`std.time` 提供非负时间间隔 `Duration`、单调时钟 `Instant`、系统挂钟 `SystemTime` 与 UTC 日历时间 `DateTime`。当前线程阻塞休眠归属 [`std.concurrency.Thread.sleep`](memory.md#高级并发原语与线程)，协程异步休眠归属 [`std.task.sleep`](task.md#让出与定时等待)。
 
 ```ink
 public struct Duration : Display {
@@ -117,13 +117,11 @@ public struct DateTime : Display {
     public func toUnixTimestamp(&const self) -> i64 { /* ... */ }
     public func toRfc3339(&const self) -> string { /* ... */ }
 }
-
-public func sleep(duration: Duration) -> void { /* ... */ }
 ```
 
 ## 跨平台路径（std.path）
 
-`std.path` 提供跨 Windows（盘符、UNC 与反斜杠）与 POSIX 路径处理的 `PathBuf` 与分隔符辅助函数。
+`std.path` 提供跨 Windows（盘符、UNC 与反斜杠）与 POSIX 路径处理的 `PathBuf` 与分隔符辅助函数（`isWindowsHost` 重导出自 [`std.platform`](#宿主机平台查询stdplatform)）。
 
 ```ink
 public func isWindowsHost() -> bool { /* ... */ }
@@ -232,7 +230,9 @@ public func canonicalize(path: &const string) -> Result[PathBuf, IoError] { /* .
 public func readDir(path: &const string) -> Result[List[DirEntry], IoError] { /* ... */ }
 ```
 
-## 进程环境与宿主机查询（std.env）
+## 宿主机平台查询（std.platform）
+
+`std.platform` 为轻量无依赖的宿主机操作系统、体系结构与硬件并发查询包，供 `std.path`、`std.env`、`std.task` 等包共用。
 
 ```ink
 public enum Platform {
@@ -243,6 +243,23 @@ public enum Arch {
     case Unknown = 0, X86_64 = 1, AArch64 = 2, X86 = 3, Arm = 4;
 }
 
+public func osPlatform() -> Platform { /* ... */ }
+public func isWindowsHost() -> bool { /* ... */ }
+public func osName() -> string { /* ... */ }
+public func osFamily() -> string { /* ... */ }
+public func arch() -> Arch { /* ... */ }
+public func archName() -> string { /* ... */ }
+public func exeSuffix() -> string { /* ... */ }
+public func dllPrefix() -> string { /* ... */ }
+public func dllSuffix() -> string { /* ... */ }
+public func cpuCount() -> usize { /* ... */ }
+```
+
+## 进程环境（std.env）
+
+`std.env` 提供命令行参数、环境变量、工作目录与系统目录查询，并重导出 [`std.platform`](#宿主机平台查询stdplatform) 的全部平台查询类型与函数（`Platform`、`Arch`、`osPlatform`、`isWindowsHost`、`osName`、`osFamily`、`arch`、`archName`、`exeSuffix`、`dllPrefix`、`dllSuffix`、`cpuCount`）。
+
+```ink
 public func argCount() -> usize { /* ... */ }
 public func argAt(index: usize) -> optional[string] { /* ... */ }
 public func args() -> List[string] { /* ... */ }
@@ -256,11 +273,6 @@ public func setCurrentDir(path: &const string) -> Result[tuple[], IoError] { /* 
 public func currentExe() -> Result[PathBuf, IoError] { /* ... */ }
 public func tempDir() -> Result[PathBuf, IoError] { /* ... */ }
 public func homeDir() -> optional[PathBuf] { /* ... */ }
-public func osPlatform() -> Platform { /* ... */ }
-public func osArch() -> Arch { /* ... */ }
-public func osName() -> string { /* ... */ }
-public func archName() -> string { /* ... */ }
-public func cpuCount() -> usize { /* ... */ }
 ```
 
 ## 进程控制与子进程（std.process）
@@ -272,6 +284,10 @@ public func pid() -> u32 { /* ... */ }
 public func exit(code: i32) -> void { /* ... */ }
 public func abort() -> void { /* ... */ }
 public func setCtrlCHandler(handler: CtrlCHandler, userData: *u8 = nullptr) -> bool { /* ... */ }
+
+#[noncopyable] public struct ChildStdin : Writer, Closer { /* isOpen, rawHandle, write, flush, close */ }
+#[noncopyable] public struct ChildStdout : Reader, Closer { /* isOpen, rawHandle, read, close */ }
+#[noncopyable] public struct ChildStderr : Reader, Closer { /* isOpen, rawHandle, read, close */ }
 
 public enum Stdio {
     case Inherit = 0, Null = 1, Piped = 2;
@@ -295,12 +311,12 @@ public struct Output {
 #[noncopyable]
 public struct Child {
     public func id(&const self) -> u32 { /* ... */ }
-    public func stdin(&self) -> *File { /* ... */ }
-    public func stdout(&self) -> *File { /* ... */ }
-    public func stderr(&self) -> *File { /* ... */ }
-    public func takeStdin(&self) -> optional[File] { /* ... */ }
-    public func takeStdout(&self) -> optional[File] { /* ... */ }
-    public func takeStderr(&self) -> optional[File] { /* ... */ }
+    public func stdin(&self) -> *ChildStdin { /* ... */ }
+    public func stdout(&self) -> *ChildStdout { /* ... */ }
+    public func stderr(&self) -> *ChildStderr { /* ... */ }
+    public func takeStdin(&self) -> optional[ChildStdin] { /* ... */ }
+    public func takeStdout(&self) -> optional[ChildStdout] { /* ... */ }
+    public func takeStderr(&self) -> optional[ChildStderr] { /* ... */ }
     public func wait(&self) -> Result[ExitStatus, IoError] { /* ... */ }
     public func tryWait(&self) -> Result[optional[ExitStatus], IoError] { /* ... */ }
     public func kill(&self) -> Result[tuple[], IoError] { /* ... */ }
@@ -314,6 +330,7 @@ public struct Command {
     public func args(&self, values: slice[string]) -> &Self { /* ... */ }
     public func currentDir(&self, dir: string) -> &Self { /* ... */ }
     public func env(&self, key: string, value: string) -> &Self { /* ... */ }
+    public func envRemove(&self, key: string) -> &Self { /* ... */ }
     public func envClear(&self) -> &Self { /* ... */ }
     public func stdin(&self, cfg: Stdio) -> &Self { /* ... */ }
     public func stdout(&self, cfg: Stdio) -> &Self { /* ... */ }
@@ -324,18 +341,27 @@ public struct Command {
 }
 ```
 
+`Child.waitWithOutput` 与 `Command.output` 在等待子进程退出前并发排空 `stdout` 与 `stderr` 管道，避免子进程双向大输出导致管道缓冲区死锁。
+
 ## 外部函数接口支持（std.ffi）
 
-`std.ffi` 提供可移植 C ABI 类型别名、借用与拥有的零终止字符串、UTF-16 宽字符互转以及动态库运行时加载。C ABI 与布局规则见 [`layout-repr-c`](../semantic/09-layout-and-ffi.md#layout-repr-c)，基础 `std.core.CString` 见[C 字符串](string.md#c-字符串)。
+`std.ffi` 提供按目标 ABI 精确选择的 C 类型别名、标准库唯一的拥有型零终止字符串 `CString` 与借用视图 `CStr`、UTF-16 宽字符互转以及动态库运行时加载。C ABI 与布局规则见 [`layout-repr-c`](../semantic/09-layout-and-ffi.md#layout-repr-c)。
 
 ```ink
-public using CChar = i8;
+// 按目标平台条件编译的 C ABI 别名：
+// CChar 在 Linux AArch64 上为 u8，其余为 i8；
+// CLong/CULong 在 Windows 或 32 位目标上为 i32/u32，其余 64 位目标为 i64/u64；
+// CWChar 在 Windows 上为 u16，其余为 i32。
+public using CChar = /* i8 | u8 */;
 public using CSChar = i8;
 public using CUChar = u8;
 public using CShort = i16;
 public using CUShort = u16;
 public using CInt = i32;
 public using CUInt = u32;
+public using CLong = /* i32 | i64 */;
+public using CULong = /* u32 | u64 */;
+public using CWChar = /* u16 | i32 */;
 public using CLongLong = i64;
 public using CULongLong = u64;
 public using CSize = usize;
@@ -345,7 +371,7 @@ public using CVoidPtr = *u8;
 public using CConstVoidPtr = *const u8;
 
 public struct NulError : Error {
-    public var nulPosition: usize;
+    public const nulPosition: usize;
 }
 
 public struct CStr {
@@ -354,6 +380,7 @@ public struct CStr {
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
     public func toBytes(&const self) -> slice[u8] { /* ... */ }
+    public func asBytes(&const self) -> slice[u8] { /* ... */ }
     public func toBytesWithNul(&const self) -> slice[u8] { /* ... */ }
     public func toString(&const self) -> Result[string, IoError] { /* ... */ }
     public func toStringLossy(&const self) -> string { /* ... */ }
@@ -368,6 +395,7 @@ public struct CString {
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
     public func toBytes(&const self) -> slice[u8] { /* ... */ }
+    public func asBytes(&const self) -> slice[u8] { /* ... */ }
     public func toBytesWithNul(&const self) -> slice[u8] { /* ... */ }
     public func toStringLossy(&const self) -> string { /* ... */ }
 }
@@ -384,3 +412,5 @@ public struct DynamicLibrary {
     public func close(&self) -> void { /* ... */ }
 }
 ```
+
+`CString.fromBytes` 与 `CString.fromString` 拒绝输入中的内部零字节并返回 `NulError(nulPosition)`；空输入成功生成仅含一个终止零字节的独占缓冲区。`asPtr()` 借出以零结尾的只读首地址，在 `CString` 被移动、改写或销毁后失效，调用方与 C 接口不得改写或释放该缓冲区；`asCStr()` 按已知长度 $O(1)$ 构造借用视图。

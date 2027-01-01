@@ -1,5 +1,6 @@
 // std.iter — Synchronous/asynchronous generators and leak-free composable lazy Iter[T] pipelines.
 
+from std.core import Cell, MaybeUninit, coreAssert;
 from std.collections import List, Set;
 from std.memory import Rc;
 from std.task import Task;
@@ -11,12 +12,6 @@ private func rtGeneratorSyncNext(frame: *u8, dispatch: *const u8, out: *u8) -> u
 private func rtGeneratorDestroy(frame: *u8, dispatch: *const u8) -> void;
 
 private comptime const GenYielded: u8 = 1;
-
-template[T: type]
-private union GeneratorSlot {
-    var empty: u8 = 0;
-    var item: T;
-}
 
 template[T: type]
 #[noncopyable]
@@ -38,10 +33,10 @@ public struct Generator {
         if (self.frame == nullptr || self.dispatch == nullptr) {
             return optional[T]();
         }
-        var slot = GeneratorSlot[T]();
-        const status = rtGeneratorSyncNext(self.frame, self.dispatch, ptrCast[*u8](addrOf(slot.item)));
+        var slot = MaybeUninit[T].uninit();
+        const status = rtGeneratorSyncNext(self.frame, self.dispatch, ptrCast[*u8](slot.asMutPtr()));
         if (status == GenYielded) {
-            return optional[T](move(slot).item);
+            return optional[T](move(slot).assumeInit());
         }
         return optional[T]();
     }
@@ -121,19 +116,8 @@ public struct AsyncGenerator {
 }
 
 // ============================================================================
-// Iter[T] — Composable lazy functional iterator pipeline (RC-backed, zero leaks)
+// Iter[T] — Composable lazy functional iterator pipeline (noncopyable, RC-backed)
 // ============================================================================
-
-template[T: type] where (isMovable(T))
-#[noncopyable]
-private struct IterCell {
-    #[mutable]
-    public var value: T;
-
-    public func __construct__(&self, value: T) -> void {
-        self.value = move(value);
-    }
-}
 
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 #[noncopyable]
@@ -150,6 +134,7 @@ private struct IterStep {
 }
 
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+#[noncopyable]
 public struct Iter {
     private var step: Rc[IterStep[T]];
 
@@ -172,38 +157,33 @@ public struct Iter {
     }
 
     public static func once(value: T) -> Self {
-        const cell = Rc[IterCell[optional[T]]].make(optional[T](move(value)));
+        const cell = Rc[Cell[optional[T]]].make(optional[T](move(value)));
         return Self(lambda[cell = move(cell)]() -> optional[T] {
-            const c: &const IterCell[optional[T]] = cell.get();
-            if (c.value.hasValue()) {
-                return optional[T](c.value.take());
-            }
-            return optional[T]();
+            return cell.get().replace(optional[T]());
         });
     }
 
     comptime if (isCopyConstructible(T)) ${
         public static func fromSlice(s: slice[T]) -> Self {
-            const idx = Rc[IterCell[usize]].make(cast[usize](0));
+            const idx = Rc[Cell[usize]].make(cast[usize](0));
             return Self(lambda[s, idx = move(idx)]() -> optional[T] {
-                const c: &const IterCell[usize] = idx.get();
-                if (c.value >= s.len()) {
+                const cur = idx.get().get();
+                if (cur >= s.len()) {
                     return optional[T]();
                 }
-                const cur = c.value;
-                c.value = cur + 1;
+                idx.get().set(cur + 1);
                 return optional[T](s.getUnchecked(cur));
             });
         }
 
         public static func repeat(value: T, count: usize) -> Self {
-            const rem = Rc[IterCell[usize]].make(count);
+            const rem = Rc[Cell[usize]].make(count);
             return Self(lambda[value = move(value), rem = move(rem)]() -> optional[T] {
-                const c: &const IterCell[usize] = rem.get();
-                if (c.value == 0) {
+                const cur = rem.get().get();
+                if (cur == 0) {
                     return optional[T]();
                 }
-                c.value = c.value - 1;
+                rem.get().set(cur - 1);
                 return optional[T](value);
             });
         }
@@ -269,24 +249,25 @@ public struct Iter {
 
     public func take(self, n: usize) -> Iter[T] {
         const src = self.step.clone();
-        const rem = Rc[IterCell[usize]].make(n);
+        const rem = Rc[Cell[usize]].make(n);
         return Iter[T](lambda[src = move(src), rem = move(rem)]() -> optional[T] {
-            const c: &const IterCell[usize] = rem.get();
-            if (c.value == 0) {
+            const cur = rem.get().get();
+            if (cur == 0) {
                 return optional[T]();
             }
-            c.value = c.value - 1;
+            rem.get().set(cur - 1);
             return src.get().call();
         });
     }
 
     public func skip(self, n: usize) -> Iter[T] {
         const src = self.step.clone();
-        const toSkip = Rc[IterCell[usize]].make(n);
+        const toSkip = Rc[Cell[usize]].make(n);
         return Iter[T](lambda[src = move(src), toSkip = move(toSkip)]() -> optional[T] {
-            const c: &const IterCell[usize] = toSkip.get();
-            while (c.value > 0) {
-                c.value = c.value - 1;
+            var rem = toSkip.get().get();
+            while (rem > 0) {
+                rem -= 1;
+                toSkip.get().set(rem);
                 if (!src.get().call().hasValue()) {
                     return optional[T]();
                 }
@@ -297,15 +278,14 @@ public struct Iter {
 
     public func takeWhile(self, pred: func(&const T) -> bool) -> Iter[T] {
         const src = self.step.clone();
-        const done = Rc[IterCell[bool]].make(false);
+        const done = Rc[Cell[bool]].make(false);
         return Iter[T](lambda[src = move(src), pred = move(pred), done = move(done)]() -> optional[T] {
-            const c: &const IterCell[bool] = done.get();
-            if (c.value) {
+            if (done.get().get()) {
                 return optional[T]();
             }
             var item = src.get().call();
             if (!item.hasValue() || !pred(item.value())) {
-                c.value = true;
+                done.get().set(true);
                 return optional[T]();
             }
             return item;
@@ -314,16 +294,15 @@ public struct Iter {
 
     public func skipWhile(self, pred: func(&const T) -> bool) -> Iter[T] {
         const src = self.step.clone();
-        const skipping = Rc[IterCell[bool]].make(true);
+        const skipping = Rc[Cell[bool]].make(true);
         return Iter[T](lambda[src = move(src), pred = move(pred), skipping = move(skipping)]() -> optional[T] {
-            const c: &const IterCell[bool] = skipping.get();
             while (true) {
                 var item = src.get().call();
                 if (!item.hasValue()) {
                     return optional[T]();
                 }
-                if (!c.value || !pred(item.value())) {
-                    c.value = false;
+                if (!skipping.get().get() || !pred(item.value())) {
+                    skipping.get().set(false);
                     return item;
                 }
             }
@@ -331,16 +310,15 @@ public struct Iter {
     }
 
     public func stepBy(self, step: usize) -> Iter[T] {
-        const stride = if (step == 0) cast[usize](1) else step;
+        coreAssert(step != 0);
         const src = self.step.clone();
-        const first = Rc[IterCell[bool]].make(true);
-        return Iter[T](lambda[src = move(src), stride, first = move(first)]() -> optional[T] {
-            const c: &const IterCell[bool] = first.get();
-            if (c.value) {
-                c.value = false;
+        const first = Rc[Cell[bool]].make(true);
+        return Iter[T](lambda[src = move(src), step, first = move(first)]() -> optional[T] {
+            if (first.get().get()) {
+                first.get().set(false);
                 return src.get().call();
             }
-            for (var i: usize = 1; i < stride; i += 1) {
+            for (var i: usize = 1; i < step; i += 1) {
                 if (!src.get().call().hasValue()) {
                     return optional[T]();
                 }
@@ -352,15 +330,14 @@ public struct Iter {
     template[Idx: type = usize]
     public func enumerate(self) -> Iter[tuple[Idx, T]] {
         const src = self.step.clone();
-        const idx = Rc[IterCell[usize]].make(cast[usize](0));
+        const idx = Rc[Cell[usize]].make(cast[usize](0));
         return Iter[tuple[Idx, T]](lambda[src = move(src), idx = move(idx)]() -> optional[tuple[Idx, T]] {
             var item = src.get().call();
             if (!item.hasValue()) {
                 return optional[tuple[Idx, T]]();
             }
-            const c: &const IterCell[usize] = idx.get();
-            const cur = c.value;
-            c.value = cur + 1;
+            const cur = idx.get().get();
+            idx.get().set(cur + 1);
             return optional[tuple[Idx, T]]((cast[Idx](cur), item.take()));
         });
     }
@@ -385,15 +362,14 @@ public struct Iter {
     public func chain(self, other: Iter[T]) -> Iter[T] {
         const a = self.step.clone();
         const b = other.step.clone();
-        const onSecond = Rc[IterCell[bool]].make(false);
+        const onSecond = Rc[Cell[bool]].make(false);
         return Iter[T](lambda[a = move(a), b = move(b), onSecond = move(onSecond)]() -> optional[T] {
-            const c: &const IterCell[bool] = onSecond.get();
-            if (!c.value) {
+            if (!onSecond.get().get()) {
                 var item = a.get().call();
                 if (item.hasValue()) {
                     return item;
                 }
-                c.value = true;
+                onSecond.get().set(true);
             }
             return b.get().call();
         });
@@ -627,35 +603,42 @@ public func iterSlice(s: slice[T]) -> Iter[T] {
 }
 
 public func iterRange(start: i64, end: i64) -> Iter[i64] {
-    const cur = Rc[IterCell[i64]].make(start);
+    const cur = Rc[Cell[i64]].make(start);
     return Iter[i64](lambda[cur = move(cur), end]() -> optional[i64] {
-        const c: &const IterCell[i64] = cur.get();
-        if (c.value >= end) {
+        const v = cur.get().get();
+        if (v >= end) {
             return optional[i64]();
         }
-        const v = c.value;
-        c.value = v + 1;
+        cur.get().set(v + 1);
         return optional[i64](v);
     });
 }
 
 public func iterRangeStep(start: i64, end: i64, step: i64) -> Iter[i64] {
-    const cur = Rc[IterCell[i64]].make(start);
-    return Iter[i64](lambda[cur = move(cur), end, step]() -> optional[i64] {
-        const c: &const IterCell[i64] = cur.get();
-        if (step == 0 || (step > 0 && c.value >= end) || (step < 0 && c.value <= end)) {
+    coreAssert(step != 0);
+    const initialDone = (step > 0 && start >= end) || (step < 0 && start <= end);
+    const state = Rc[Cell[tuple[i64, bool]]].make((start, initialDone));
+    return Iter[i64](lambda[state = move(state), end, step]() -> optional[i64] {
+        const (cur, done) = state.get().get();
+        if (done) {
             return optional[i64]();
         }
-        const v = c.value;
-        c.value = v + step;
-        return optional[i64](v);
+        const nextOpt = cur.checkedAdd(step);
+        if (!nextOpt.hasValue()) {
+            state.get().set((cur, true));
+        } else {
+            const next = nextOpt.value();
+            const nextDone = (step > 0 && next >= end) || (step < 0 && next <= end);
+            state.get().set((next, nextDone));
+        }
+        return optional[i64](cur);
     });
 }
 
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-public func iterGenerator(gen: &Generator[T]) -> Iter[T] {
-    const ptr = &gen;
-    return Iter[T](lambda[ptr]() -> optional[T] {
-        return ptr->next();
+public func iterGenerator(gen: Generator[T]) -> Iter[T] {
+    const cell = Rc[Cell[Generator[T]]].make(move(gen));
+    return Iter[T](lambda[cell = move(cell)]() -> optional[T] {
+        return cell.get().asPtr()->next();
     });
 }

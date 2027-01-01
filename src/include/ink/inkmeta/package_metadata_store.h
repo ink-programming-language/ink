@@ -457,6 +457,7 @@ namespace ink::inkmeta
             std::expected<void, MetaError> initFromManifestLite(const struct PackageManifestLite& Lite);
             std::expected<void, MetaError> loadManifestSummary(std::optional<std::string_view> ExpectedPackageName);
             std::expected<void, MetaError> buildDeclKeyIndex() const;
+            std::expected<void, MetaError> drainDeferredHydrations(sema::SemaSession& Session);
             void bindResolvedDependencies(std::vector<PackageMetadataStore*> Dependencies) noexcept;
 
             PackageStoreRegistry& Registry;
@@ -513,6 +514,7 @@ namespace ink::inkmeta
             std::unordered_set<std::uint32_t> HydratedDeclDetails;
             std::vector<std::pair<LocalRef, hir::DefId>> DeferredDeclHydrations;
             std::vector<std::pair<hir::TypeId, LocalRef>> DeferredLayoutHydrations;
+            bool DrainingDeferredHydrations = false;
     };
 
     class PackageStoreRegistry final

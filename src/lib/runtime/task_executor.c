@@ -2,53 +2,41 @@
 
 #include <string.h>
 
-static INK_THREAD_LOCAL InkDriverRecord* CurrentDriver = NULL;
-
-InkDriverRecord* inkTaskGetCurrentDriver(void)
+static void timerHeapSwap(InkTimerHeap* Heap, size_t Left, size_t Right)
 {
-    return CurrentDriver;
+    InkTimerNode* Temp = Heap->Items[Left];
+    Heap->Items[Left] = Heap->Items[Right];
+    Heap->Items[Right] = Temp;
+    Heap->Items[Left]->HeapIndex = Left;
+    Heap->Items[Right]->HeapIndex = Right;
 }
 
-void inkTaskSetCurrentDriver(InkDriverRecord* Driver)
-{
-    CurrentDriver = Driver;
-}
-
-static void timerHeapSwap(InkLocalExecutor* Exec, size_t Left, size_t Right)
-{
-    InkTimerNode* Temp = Exec->TimerHeap[Left];
-    Exec->TimerHeap[Left] = Exec->TimerHeap[Right];
-    Exec->TimerHeap[Right] = Temp;
-    Exec->TimerHeap[Left]->HeapIndex = Left;
-    Exec->TimerHeap[Right]->HeapIndex = Right;
-}
-
-static void timerHeapSiftUp(InkLocalExecutor* Exec, size_t Index)
+static void timerHeapSiftUp(InkTimerHeap* Heap, size_t Index)
 {
     while (Index > 0U)
     {
         const size_t Parent = (Index - 1U) / 2U;
-        if (Exec->TimerHeap[Parent]->DeadlineNs <= Exec->TimerHeap[Index]->DeadlineNs)
+        if (Heap->Items[Parent]->DeadlineNs <= Heap->Items[Index]->DeadlineNs)
         {
             break;
         }
-        timerHeapSwap(Exec, Parent, Index);
+        timerHeapSwap(Heap, Parent, Index);
         Index = Parent;
     }
 }
 
-static void timerHeapSiftDown(InkLocalExecutor* Exec, size_t Index)
+static void timerHeapSiftDown(InkTimerHeap* Heap, size_t Index)
 {
     for (;;)
     {
         const size_t Left = Index * 2U + 1U;
         const size_t Right = Left + 1U;
         size_t Smallest = Index;
-        if (Left < Exec->TimerHeapCount && Exec->TimerHeap[Left]->DeadlineNs < Exec->TimerHeap[Smallest]->DeadlineNs)
+        if (Left < Heap->Count && Heap->Items[Left]->DeadlineNs < Heap->Items[Smallest]->DeadlineNs)
         {
             Smallest = Left;
         }
-        if (Right < Exec->TimerHeapCount && Exec->TimerHeap[Right]->DeadlineNs < Exec->TimerHeap[Smallest]->DeadlineNs)
+        if (Right < Heap->Count && Heap->Items[Right]->DeadlineNs < Heap->Items[Smallest]->DeadlineNs)
         {
             Smallest = Right;
         }
@@ -56,71 +44,93 @@ static void timerHeapSiftDown(InkLocalExecutor* Exec, size_t Index)
         {
             break;
         }
-        timerHeapSwap(Exec, Index, Smallest);
+        timerHeapSwap(Heap, Index, Smallest);
         Index = Smallest;
     }
 }
 
-static void timerHeapPush(InkLocalExecutor* Exec, InkTimerNode* Node)
+void inkTimerHeapPush(InkTimerHeap* Heap, InkTimerNode* Node)
 {
-    if (Exec->TimerHeapCount == Exec->TimerHeapCapacity)
+    if (Heap->Count == Heap->Capacity)
     {
-        const size_t NextCap = Exec->TimerHeapCapacity == 0U ? 16U : Exec->TimerHeapCapacity * 2U;
-        if (NextCap < Exec->TimerHeapCapacity || NextCap > SIZE_MAX / sizeof(InkTimerNode*))
+        const size_t NextCap = Heap->Capacity == 0U ? 16U : Heap->Capacity * 2U;
+        if (NextCap < Heap->Capacity || NextCap > SIZE_MAX / sizeof(InkTimerNode*))
         {
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
-        InkTimerNode** Next = (InkTimerNode**)realloc(Exec->TimerHeap, NextCap * sizeof(InkTimerNode*));
+        InkTimerNode** Next = (InkTimerNode**)realloc(Heap->Items, NextCap * sizeof(InkTimerNode*));
         if (Next == NULL)
         {
             __ink_trap(INK_TRAP_OUT_OF_MEMORY);
         }
-        Exec->TimerHeap = Next;
-        Exec->TimerHeapCapacity = NextCap;
+        Heap->Items = Next;
+        Heap->Capacity = NextCap;
     }
-    const size_t Index = Exec->TimerHeapCount++;
-    Exec->TimerHeap[Index] = Node;
+    const size_t Index = Heap->Count++;
+    Heap->Items[Index] = Node;
     Node->HeapIndex = Index;
     Node->Active = true;
-    timerHeapSiftUp(Exec, Index);
+    timerHeapSiftUp(Heap, Index);
 }
 
-static void timerHeapRemoveAt(InkLocalExecutor* Exec, size_t Index)
+void inkTimerHeapRemoveAt(InkTimerHeap* Heap, size_t Index)
 {
-    InkTimerNode* Removed = Exec->TimerHeap[Index];
+    InkTimerNode* Removed = Heap->Items[Index];
     Removed->Active = false;
     Removed->HeapIndex = SIZE_MAX;
-    const size_t Last = --Exec->TimerHeapCount;
+    const size_t Last = --Heap->Count;
     if (Index < Last)
     {
-        InkTimerNode* Moved = Exec->TimerHeap[Last];
-        Exec->TimerHeap[Index] = Moved;
+        InkTimerNode* Moved = Heap->Items[Last];
+        Heap->Items[Index] = Moved;
         Moved->HeapIndex = Index;
-        if (Index > 0U && Moved->DeadlineNs < Exec->TimerHeap[(Index - 1U) / 2U]->DeadlineNs)
+        if (Index > 0U && Moved->DeadlineNs < Heap->Items[(Index - 1U) / 2U]->DeadlineNs)
         {
-            timerHeapSiftUp(Exec, Index);
+            timerHeapSiftUp(Heap, Index);
         }
         else
         {
-            timerHeapSiftDown(Exec, Index);
+            timerHeapSiftDown(Heap, Index);
         }
     }
 }
 
-InkWakeRecord* inkWakeCreate(InkLocalExecutor* Exec, InkDriverRecord* Driver)
+void inkTimerHeapDeactivateAllLocked(InkTimerHeap* Heap, bool ReleaseWakesLocked)
 {
-    InkWakeRecord* W = (InkWakeRecord*)inkRtAlloc(sizeof(InkWakeRecord));
-    W->Queue = Exec->Queue;
-    osLockAcquire(&W->Queue->Lock);
-    ++W->Queue->RefCount;
-    osLockRelease(&W->Queue->Lock);
-    W->TargetDriver = Driver;
-    W->Generation = Driver->Generation;
-    W->RefCount = 1U;
-    return W;
+    for (size_t I = 0U; I < Heap->Count; ++I)
+    {
+        InkTimerNode* Node = Heap->Items[I];
+        Node->Active = false;
+        Node->HeapIndex = SIZE_MAX;
+        Node->LocalExec = NULL;
+        if (Node->Wake != NULL)
+        {
+            InkWakeRecord* W = Node->Wake;
+            Node->Wake = NULL;
+            if (ReleaseWakesLocked)
+            {
+                inkWakeReleaseLocked(W);
+            }
+            else
+            {
+                __ink_wait_token_release(W);
+            }
+        }
+    }
+    Heap->Count = 0U;
 }
 
-static void wakeReleaseLocked(InkWakeRecord* W)
+InkWakeQueue* inkWakeQueueCreate(InkMtExecutor* MtExec)
+{
+    InkWakeQueue* Queue = (InkWakeQueue*)inkRtAlloc(sizeof(InkWakeQueue));
+    Queue->MtExec = MtExec;
+    Queue->RefCount = 1U;
+    osLockInit(&Queue->Lock);
+    osCondInit(&Queue->Cond);
+    return Queue;
+}
+
+void inkWakeReleaseLocked(InkWakeRecord* W)
 {
     if (W == NULL)
     {
@@ -138,7 +148,7 @@ static void wakeReleaseLocked(InkWakeRecord* W)
     }
 }
 
-static void wakeQueueUnlockAndCollect(InkWakeQueue* Queue)
+void inkWakeQueueUnlockAndCollect(InkWakeQueue* Queue)
 {
     const bool Last = Queue->RefCount == 0U;
     osLockRelease(&Queue->Lock);
@@ -148,6 +158,57 @@ static void wakeQueueUnlockAndCollect(InkWakeQueue* Queue)
         osLockDestroy(&Queue->Lock);
         free(Queue);
     }
+}
+
+void inkWakeNotifyLocked(InkWakeRecord* W)
+{
+    if (W == NULL || W->Closed)
+    {
+        return;
+    }
+    InkWakeQueue* Queue = W->Queue;
+    if (Queue->MtExec != NULL)
+    {
+        inkMtWakeNotifyLocked(Queue->MtExec, W);
+        return;
+    }
+    W->PendingNotify = true;
+    if (!W->QueuedInInbox)
+    {
+        W->QueuedInInbox = true;
+        ++W->RefCount;
+        W->NextInbox = NULL;
+        if (Queue->InboxTail == NULL)
+        {
+            Queue->InboxHead = W;
+            Queue->InboxTail = W;
+        }
+        else
+        {
+            Queue->InboxTail->NextInbox = W;
+            Queue->InboxTail = W;
+        }
+    }
+    osCondSignalAll(&Queue->Cond);
+}
+
+InkWakeRecord* inkWakeCreate(InkLocalExecutor* Exec, InkMtExecutor* MtExec, InkDriverRecord* Driver)
+{
+    InkWakeQueue* Queue = Exec != NULL ? Exec->Queue : (MtExec != NULL ? inkMtExecutorQueue(MtExec) : NULL);
+    if (Queue == NULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    InkWakeRecord* W = (InkWakeRecord*)inkRtAlloc(sizeof(InkWakeRecord));
+    W->Queue = Queue;
+    osLockAcquire(&Queue->Lock);
+    ++Queue->RefCount;
+    osLockRelease(&Queue->Lock);
+    W->TargetDriver = Driver;
+    W->MtNode = Driver->MtNode;
+    W->Generation = Driver->Generation;
+    W->RefCount = 1U;
+    return W;
 }
 
 void inkWakeCloseAndRelease(InkWakeRecord* W)
@@ -160,19 +221,21 @@ void inkWakeCloseAndRelease(InkWakeRecord* W)
     osLockAcquire(&Queue->Lock);
     W->Closed = true;
     W->TargetDriver = NULL;
-    // A queued record has a separate reference until its inbox is drained.
-    wakeReleaseLocked(W);
-    wakeQueueUnlockAndCollect(Queue);
+    // A queued record holds a separate reference until its inbox is drained.
+    inkWakeReleaseLocked(W);
+    inkWakeQueueUnlockAndCollect(Queue);
 }
 
 void inkEnqueueMemberNextRound(InkLocalExecutor* Exec, InkGroupMember* Member)
 {
-    if (Member->Finished || Member->QueuedNextRound)
+    if (Exec == NULL || Member == NULL || Member->Finished || Member->QueuedNextRound)
     {
         return;
     }
     Member->QueuedNextRound = 1U;
     Member->NextReady = NULL;
+    // Retain a queue reference so the member cannot be freed while queued for polling.
+    inkGroupMemberRetain(Member);
     if (Exec->NextRoundMembersTail == NULL)
     {
         Exec->NextRoundMembersHead = Member;
@@ -190,6 +253,14 @@ void inkScheduleRootNextRound(InkLocalExecutor* Exec)
     if (Exec != NULL && !Exec->Idle)
     {
         Exec->RootQueuedNextRound = 1U;
+    }
+}
+
+static void validateExecutorOwner(const InkLocalExecutor* Exec)
+{
+    if (Exec == NULL || !osThreadEq(Exec->OwnerThread, osCurrentThreadId()))
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
 }
 
@@ -215,27 +286,7 @@ void __ink_wait_token_notify(void* WakeRef)
     }
     InkWakeQueue* Queue = W->Queue;
     osLockAcquire(&Queue->Lock);
-    if (!W->Closed)
-    {
-        W->PendingNotify = true;
-        if (!W->QueuedInInbox)
-        {
-            W->QueuedInInbox = true;
-            ++W->RefCount;
-            W->NextInbox = NULL;
-            if (Queue->InboxTail == NULL)
-            {
-                Queue->InboxHead = W;
-                Queue->InboxTail = W;
-            }
-            else
-            {
-                Queue->InboxTail->NextInbox = W;
-                Queue->InboxTail = W;
-            }
-        }
-        osCondSignalAll(&Queue->Cond);
-    }
+    inkWakeNotifyLocked(W);
     osLockRelease(&Queue->Lock);
 }
 
@@ -248,46 +299,61 @@ void __ink_wait_token_release(void* WakeRef)
     }
     InkWakeQueue* Queue = W->Queue;
     osLockAcquire(&Queue->Lock);
-    wakeReleaseLocked(W);
-    wakeQueueUnlockAndCollect(Queue);
+    inkWakeReleaseLocked(W);
+    inkWakeQueueUnlockAndCollect(Queue);
 }
 
-uint64_t __ink_clock_now_ns(void)
-{
-    return osMonotonicNowNs();
-}
-
-void* __ink_timer_register(void* WakeToken, uint64_t StartNs, uint64_t DelayMs)
+void* __ink_timer_register_ns(void* WakeToken, uint64_t DeadlineNs)
 {
     InkWakeRecord* W = (InkWakeRecord*)__ink_wait_token_retain(WakeToken);
     if (W == NULL)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    InkLocalExecutor* Exec = NULL;
-    osLockAcquire(&W->Queue->Lock);
-    if (!W->Closed && W->TargetDriver != NULL)
+    InkWakeQueue* Queue = W->Queue;
+    InkTimerNode* Node = (InkTimerNode*)inkRtAlloc(sizeof(InkTimerNode));
+    Node->Wake = W;
+    Node->DeadlineNs = DeadlineNs;
+    Node->HeapIndex = SIZE_MAX;
+
+    osLockAcquire(&Queue->Lock);
+    if (W->Closed)
     {
-        Exec = W->TargetDriver->Executor;
+        inkWakeReleaseLocked(W);
+        inkWakeQueueUnlockAndCollect(Queue);
+        free(Node);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    osLockRelease(&W->Queue->Lock);
+    if (Queue->MtExec != NULL)
+    {
+        ++Queue->RefCount;
+        Node->MtQueue = Queue;
+        inkMtTimerPushLocked(Queue->MtExec, Node);
+        osLockRelease(&Queue->Lock);
+        return Node;
+    }
+    InkLocalExecutor* Exec = W->TargetDriver != NULL ? W->TargetDriver->Executor : NULL;
+    osLockRelease(&Queue->Lock);
     if (Exec == NULL)
     {
         __ink_wait_token_release(W);
+        free(Node);
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    uint64_t Deadline = UINT64_MAX;
-    if (DelayMs <= (UINT64_MAX - StartNs) / 1000000ULL)
-    {
-        Deadline = StartNs + DelayMs * 1000000ULL;
-    }
-    InkTimerNode* Node = (InkTimerNode*)inkRtAlloc(sizeof(InkTimerNode));
-    Node->Executor = Exec;
-    Node->Wake = W;
-    Node->DeadlineNs = Deadline;
-    Node->HeapIndex = SIZE_MAX;
-    timerHeapPush(Exec, Node);
+    validateExecutorOwner(Exec);
+    Node->LocalExec = Exec;
+    inkTimerHeapPush(&Exec->Timers, Node);
     return Node;
+}
+
+void* __ink_timer_register(void* WakeToken, uint64_t StartNs, uint64_t DelayMs)
+{
+    uint64_t Deadline = UINT64_MAX;
+    if (DelayMs <= (UINT64_MAX - StartNs) / INK_NS_PER_MS)
+    {
+        Deadline = StartNs + DelayMs * INK_NS_PER_MS;
+    }
+    return __ink_timer_register_ns(WakeToken, Deadline);
 }
 
 void __ink_timer_unregister(void* TimerHandle)
@@ -297,27 +363,40 @@ void __ink_timer_unregister(void* TimerHandle)
     {
         return;
     }
-    InkLocalExecutor* Exec = Node->Executor;
-    if (Node->Active && Exec != NULL && Node->HeapIndex < Exec->TimerHeapCount && Exec->TimerHeap[Node->HeapIndex] == Node)
+    if (Node->MtQueue != NULL)
     {
-        timerHeapRemoveAt(Exec, Node->HeapIndex);
+        InkWakeQueue* Queue = Node->MtQueue;
+        osLockAcquire(&Queue->Lock);
+        if (Node->Active && Queue->MtExec != NULL)
+        {
+            inkMtTimerRemoveLocked(Queue->MtExec, Node);
+        }
+        if (Node->Wake != NULL)
+        {
+            inkWakeReleaseLocked(Node->Wake);
+            Node->Wake = NULL;
+        }
+        --Queue->RefCount;
+        inkWakeQueueUnlockAndCollect(Queue);
+        free(Node);
+        return;
     }
-    if (Node->Wake != NULL)
+    InkLocalExecutor* Exec = Node->LocalExec;
+    if (Exec != NULL)
     {
-        __ink_wait_token_release(Node->Wake);
-        Node->Wake = NULL;
+        validateExecutorOwner(Exec);
+        if (Node->Active && Node->HeapIndex < Exec->Timers.Count && Exec->Timers.Items[Node->HeapIndex] == Node)
+        {
+            inkTimerHeapRemoveAt(&Exec->Timers, Node->HeapIndex);
+        }
     }
+    inkWakeRelease(&Node->Wake);
     free(Node);
-}
-
-void* __ink_current_driver(void)
-{
-    return CurrentDriver;
 }
 
 uint8_t inkTaskPollChildSlot(InkDriverRecord* Parent, InkDriverRecord** Slot, void* Frame, const InkTaskDispatch* Dispatch, uint8_t Cancel, void* Out)
 {
-    if (Parent != CurrentDriver || Parent->Exited || Frame == NULL || Dispatch == NULL || Cancel > 1U)
+    if (Parent != inkTaskGetCurrentDriver() || Parent->Exited || Frame == NULL || Dispatch == NULL || Cancel > 1U)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -326,11 +405,24 @@ uint8_t inkTaskPollChildSlot(InkDriverRecord* Parent, InkDriverRecord** Slot, vo
     {
         Child = (InkDriverRecord*)inkRtAlloc(sizeof(InkDriverRecord));
         Child->Executor = Parent->Executor;
+        Child->MtExecutor = Parent->MtExecutor;
+        Child->MtNode = Parent->MtNode;
         Child->Parent = Parent;
         Child->Frame = Frame;
         Child->Dispatch = Dispatch;
-        Child->Generation = Parent->Executor != NULL ? ++Parent->Executor->NextGeneration : 1ULL;
-        Child->Wake = Parent->Executor != NULL ? inkWakeCreate(Parent->Executor, Child) : NULL;
+        if (Parent->Executor != NULL)
+        {
+            Child->Generation = ++Parent->Executor->NextGeneration;
+        }
+        else if (Parent->MtExecutor != NULL)
+        {
+            Child->Generation = inkMtExecutorNextGeneration(Parent->MtExecutor);
+        }
+        else
+        {
+            Child->Generation = 1ULL;
+        }
+        Child->Wake = (Parent->Executor != NULL || Parent->MtExecutor != NULL) ? inkWakeCreate(Parent->Executor, Parent->MtExecutor, Child) : NULL;
         Child->NextSibling = Parent->FirstChild;
         Parent->FirstChild = Child;
         *Slot = Child;
@@ -342,11 +434,11 @@ uint8_t inkTaskPollChildSlot(InkDriverRecord* Parent, InkDriverRecord** Slot, vo
     Child->Cancelling = Cancel;
     Child->Ready = false;
 
-    InkDriverRecord* Saved = CurrentDriver;
-    CurrentDriver = Child;
+    InkDriverRecord* Saved = inkTaskGetCurrentDriver();
+    inkTaskSetCurrentDriver(Child);
     const InkPollContext Ctx = {Child->Wake, Child, Cancel};
     const uint8_t Status = Dispatch->poll(Frame, &Ctx, Out);
-    CurrentDriver = Saved;
+    inkTaskSetCurrentDriver(Saved);
 
     if (Status != INK_POLL_PENDING)
     {
@@ -381,7 +473,7 @@ uint8_t __ink_task_poll_child(void* Owner, void* Frame, const InkTaskDispatch* D
 void __ink_groups_pending(void* Owner)
 {
     InkDriverRecord* Driver = (InkDriverRecord*)Owner;
-    if (Driver == NULL || Driver != CurrentDriver || Driver->Exited)
+    if (Driver == NULL || Driver != inkTaskGetCurrentDriver() || Driver->Exited)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -390,7 +482,7 @@ void __ink_groups_pending(void* Owner)
 void __ink_groups_cancel(void* Owner)
 {
     InkDriverRecord* Driver = (InkDriverRecord*)Owner;
-    if (Driver == NULL || Driver != CurrentDriver || Driver->Exited)
+    if (Driver == NULL || Driver != inkTaskGetCurrentDriver() || Driver->Exited)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -404,7 +496,7 @@ void __ink_groups_cancel(void* Owner)
 uint8_t __ink_groups_drained(void* Owner)
 {
     InkDriverRecord* Driver = (InkDriverRecord*)Owner;
-    if (Driver == NULL || Driver != CurrentDriver || Driver->Exited)
+    if (Driver == NULL || Driver != inkTaskGetCurrentDriver() || Driver->Exited)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -412,11 +504,34 @@ uint8_t __ink_groups_drained(void* Owner)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    for (InkTaskGroup* G = Driver->RegisteredGroups; G != NULL; G = G->NextOnOwner)
+    InkMtExecutor* MtExec = Driver->MtExecutor;
+    if (MtExec != NULL)
     {
-        if (G->ActiveCount > 0U)
+        InkWakeQueue* Queue = inkMtExecutorQueue(MtExec);
+        osLockAcquire(&Queue->Lock);
+        bool Drained = true;
+        for (InkTaskGroup* G = Driver->RegisteredGroups; G != NULL; G = G->NextOnOwner)
+        {
+            if (G->ActiveCount > 0U)
+            {
+                Drained = false;
+                break;
+            }
+        }
+        osLockRelease(&Queue->Lock);
+        if (!Drained)
         {
             return 0U;
+        }
+    }
+    else
+    {
+        for (InkTaskGroup* G = Driver->RegisteredGroups; G != NULL; G = G->NextOnOwner)
+        {
+            if (G->ActiveCount > 0U)
+            {
+                return 0U;
+            }
         }
     }
     while (Driver->RegisteredGroups != NULL)
@@ -429,7 +544,7 @@ uint8_t __ink_groups_drained(void* Owner)
 void __ink_groups_check_exit(void* Owner)
 {
     InkDriverRecord* Driver = (InkDriverRecord*)Owner;
-    if (Driver == NULL || Driver != CurrentDriver || Driver->Exited)
+    if (Driver == NULL || Driver != inkTaskGetCurrentDriver() || Driver->Exited)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
@@ -440,19 +555,15 @@ void __ink_groups_check_exit(void* Owner)
     Driver->Exited = 1U;
 }
 
-void __ink_task_destroy(void* Frame, const void* DispatchRaw)
+void __ink_task_destroy(void* Frame, const InkTaskDispatch* Dispatch)
 {
-    if (Frame == NULL || DispatchRaw == NULL)
+    if (Frame == NULL || Dispatch == NULL)
     {
         return;
     }
-    const InkTaskDispatch* Dispatch = (const InkTaskDispatch*)DispatchRaw;
     if (Dispatch->destroy != NULL)
     {
-        InkDriverRecord* Saved = CurrentDriver;
-        CurrentDriver = NULL;
-        Dispatch->destroy(Frame);
-        CurrentDriver = Saved;
+        inkInvokeOutsideDriver(Dispatch->destroy, Frame);
     }
 }
 
@@ -460,10 +571,7 @@ void* __ink_executor_create(void)
 {
     InkLocalExecutor* Exec = (InkLocalExecutor*)inkRtAlloc(sizeof(InkLocalExecutor));
     Exec->OwnerThread = osCurrentThreadId();
-    Exec->Queue = (InkWakeQueue*)inkRtAlloc(sizeof(InkWakeQueue));
-    Exec->Queue->RefCount = 1U;
-    osLockInit(&Exec->Queue->Lock);
-    osCondInit(&Exec->Queue->Cond);
+    Exec->Queue = inkWakeQueueCreate(NULL);
     Exec->Idle = 1U;
     Exec->NextGeneration = 1ULL;
     return Exec;
@@ -471,14 +579,11 @@ void* __ink_executor_create(void)
 
 static void mergeReadyBatch(InkLocalExecutor* Exec, uint64_t NowNs)
 {
-    _Static_assert(offsetof(InkPollContext, wake_token) == 0U, "InkPollContext.wake_token offset mismatch");
-    _Static_assert(offsetof(InkPollContext, owner) == sizeof(void*), "InkPollContext.owner offset mismatch");
-    _Static_assert(offsetof(InkPollContext, cancel) == sizeof(void*) * 2U, "InkPollContext.cancel offset mismatch");
     // 1. Fire expired timers from the min-heap in O(k log n).
-    while (Exec->TimerHeapCount > 0U && Exec->TimerHeap[0]->DeadlineNs <= NowNs)
+    while (Exec->Timers.Count > 0U && Exec->Timers.Items[0]->DeadlineNs <= NowNs)
     {
-        InkTimerNode* T = Exec->TimerHeap[0];
-        timerHeapRemoveAt(Exec, 0U);
+        InkTimerNode* T = Exec->Timers.Items[0];
+        inkTimerHeapRemoveAt(&Exec->Timers, 0U);
         if (T->Wake != NULL)
         {
             __ink_wait_token_notify(T->Wake);
@@ -499,7 +604,7 @@ static void mergeReadyBatch(InkLocalExecutor* Exec, uint64_t NowNs)
         Inbox->PendingNotify = false;
         InkDriverRecord* Drv = Inbox->TargetDriver;
         const uint64_t Gen = Inbox->Generation;
-        wakeReleaseLocked(Inbox);
+        inkWakeReleaseLocked(Inbox);
         if (Active && Drv != NULL && Drv->Generation == Gen)
         {
             // Propagate readiness through nested combinations up to the
@@ -549,10 +654,11 @@ void inkPropagateDriverCancel(InkDriverRecord* Driver)
 
 static void propagateRootCancelToSubtree(InkLocalExecutor* Exec)
 {
-    if (!Exec->RootCancelRequested || Exec->RootDriver == NULL)
+    if (!Exec->RootCancelRequested || Exec->RootCancelPropagated || Exec->RootDriver == NULL)
     {
         return;
     }
+    Exec->RootCancelPropagated = 1U;
     Exec->RootReadyNow = 1U;
     inkPropagateDriverCancel(Exec->RootDriver);
 }
@@ -564,17 +670,17 @@ static uint8_t executeOneBatch(InkLocalExecutor* Exec, void* OutSlot, bool* OutP
     propagateRootCancelToSubtree(Exec);
 
     bool Progressed = false;
-    // Drive ready group members first if root isn't cancelling; if root IS cancelling, drive root first so cancellation propagates cleanly.
+    // If root is cancelling, drive root first so cancellation propagates cleanly before members run.
     if (Exec->RootCancelRequested && Exec->RootReadyNow)
     {
         Exec->RootReadyNow = 0U;
         Progressed = true;
         Exec->RootDriver->Cancelling = 1U;
-        InkDriverRecord* Saved = CurrentDriver;
-        CurrentDriver = Exec->RootDriver;
+        InkDriverRecord* Saved = inkTaskGetCurrentDriver();
+        inkTaskSetCurrentDriver(Exec->RootDriver);
         const InkPollContext Ctx = {Exec->RootDriver->Wake, Exec->RootDriver, 1U};
         const uint8_t Status = Exec->RootDispatch->poll(Exec->RootFrame, &Ctx, OutSlot);
-        CurrentDriver = Saved;
+        inkTaskSetCurrentDriver(Saved);
         if (Status != INK_POLL_PENDING)
         {
             if (OutProgressed != NULL)
@@ -595,6 +701,8 @@ static uint8_t executeOneBatch(InkLocalExecutor* Exec, void* OutSlot, bool* OutP
         Mem->QueuedNextRound = 0U;
         Progressed = true;
         inkDriveGroupMember(Exec, Mem);
+        // Release the queue reference acquired in inkEnqueueMemberNextRound.
+        inkGroupMemberRelease(Mem);
         Mem = Next;
     }
 
@@ -602,11 +710,11 @@ static uint8_t executeOneBatch(InkLocalExecutor* Exec, void* OutSlot, bool* OutP
     {
         Exec->RootReadyNow = 0U;
         Progressed = true;
-        InkDriverRecord* Saved = CurrentDriver;
-        CurrentDriver = Exec->RootDriver;
+        InkDriverRecord* Saved = inkTaskGetCurrentDriver();
+        inkTaskSetCurrentDriver(Exec->RootDriver);
         const InkPollContext Ctx = {Exec->RootDriver->Wake, Exec->RootDriver, 0U};
         const uint8_t Status = Exec->RootDispatch->poll(Exec->RootFrame, &Ctx, OutSlot);
-        CurrentDriver = Saved;
+        inkTaskSetCurrentDriver(Saved);
         if (Status != INK_POLL_PENDING)
         {
             if (OutProgressed != NULL)
@@ -624,8 +732,25 @@ static uint8_t executeOneBatch(InkLocalExecutor* Exec, void* OutSlot, bool* OutP
     return INK_POLL_PENDING;
 }
 
+static void releasePendingMemberQueue(InkGroupMember** Head, InkGroupMember** Tail)
+{
+    InkGroupMember* Mem = *Head;
+    *Head = NULL;
+    *Tail = NULL;
+    while (Mem != NULL)
+    {
+        InkGroupMember* Next = Mem->NextReady;
+        Mem->NextReady = NULL;
+        Mem->QueuedNextRound = 0U;
+        inkGroupMemberRelease(Mem);
+        Mem = Next;
+    }
+}
+
 static void finishExecutorRoot(InkLocalExecutor* Exec)
 {
+    releasePendingMemberQueue(&Exec->ReadyMembersHead, &Exec->ReadyMembersTail);
+    releasePendingMemberQueue(&Exec->NextRoundMembersHead, &Exec->NextRoundMembersTail);
     if (Exec->RootDriver != NULL)
     {
         if (Exec->RootDriver->Wake != NULL)
@@ -638,23 +763,21 @@ static void finishExecutorRoot(InkLocalExecutor* Exec)
     }
     if (Exec->RootFrame != NULL && Exec->RootDispatch != NULL && Exec->RootDispatch->destroy != NULL)
     {
-        InkDriverRecord* Saved = CurrentDriver;
-        CurrentDriver = NULL;
-        Exec->RootDispatch->destroy(Exec->RootFrame);
-        CurrentDriver = Saved;
+        inkInvokeOutsideDriver(Exec->RootDispatch->destroy, Exec->RootFrame);
     }
     Exec->RootFrame = NULL;
     Exec->RootDispatch = NULL;
     Exec->Idle = 1U;
     Exec->HostMode = 0U;
     Exec->RootCancelRequested = 0U;
+    Exec->RootCancelPropagated = 0U;
     Exec->RootQueuedNextRound = 0U;
     Exec->RootReadyNow = 0U;
 }
 
 static void waitForEventsOrTimer(InkLocalExecutor* Exec)
 {
-    const uint64_t Earliest = Exec->TimerHeapCount > 0U ? Exec->TimerHeap[0]->DeadlineNs : UINT64_MAX;
+    const uint64_t Earliest = Exec->Timers.Count > 0U ? Exec->Timers.Items[0]->DeadlineNs : UINT64_MAX;
     osLockAcquire(&Exec->Queue->Lock);
     if (Exec->Queue->InboxHead == NULL)
     {
@@ -668,49 +791,38 @@ static void waitForEventsOrTimer(InkLocalExecutor* Exec)
             if (Earliest > Now)
             {
                 const uint64_t RemNs = Earliest - Now;
-                const uint64_t WaitMs = (RemNs + 999999ULL) / 1000000ULL;
-                osCondWaitMs(&Exec->Queue->Cond, &Exec->Queue->Lock, WaitMs == 0ULL ? 1ULL : WaitMs);
+                const uint64_t WaitMs = RemNs > UINT64_MAX - (INK_NS_PER_MS - 1ULL) ? (UINT64_MAX / INK_NS_PER_MS) : (RemNs + (INK_NS_PER_MS - 1ULL)) / INK_NS_PER_MS;
+                (void)osCondWaitMs(&Exec->Queue->Cond, &Exec->Queue->Lock, WaitMs == 0ULL ? 1ULL : WaitMs);
             }
         }
     }
     osLockRelease(&Exec->Queue->Lock);
 }
 
-static void validateExecutorOwner(const InkLocalExecutor* Exec)
+static void executorAttachRoot(InkLocalExecutor* Exec, void* Frame, const InkTaskDispatch* Dispatch, uint8_t HostMode)
 {
-    if (Exec == NULL || !osThreadEq(Exec->OwnerThread, osCurrentThreadId()))
-    {
-        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-    }
-}
-
-void __ink_executor_run(void* ExecRaw, void* Frame, const void* DispatchRaw, void* Out)
-{
-    InkLocalExecutor* Exec = (InkLocalExecutor*)ExecRaw;
-    validateExecutorOwner(Exec);
-    if (!Exec->Idle || Exec->Driving || Frame == NULL || DispatchRaw == NULL)
-    {
-        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-    }
     Exec->Idle = 0U;
-    Exec->Driving = 1U;
-    Exec->HostMode = 0U;
+    Exec->HostMode = HostMode;
     Exec->RootCancelRequested = 0U;
+    Exec->RootCancelPropagated = 0U;
     Exec->RootFrame = Frame;
-    Exec->RootDispatch = (const InkTaskDispatch*)DispatchRaw;
+    Exec->RootDispatch = Dispatch;
     Exec->RootDriver = (InkDriverRecord*)inkRtAlloc(sizeof(InkDriverRecord));
     Exec->RootDriver->Executor = Exec;
     Exec->RootDriver->Frame = Frame;
-    Exec->RootDriver->Dispatch = Exec->RootDispatch;
+    Exec->RootDriver->Dispatch = Dispatch;
     Exec->RootDriver->Generation = ++Exec->NextGeneration;
-    Exec->RootDriver->Wake = inkWakeCreate(Exec, Exec->RootDriver);
+    Exec->RootDriver->Wake = inkWakeCreate(Exec, NULL, Exec->RootDriver);
     Exec->RootQueuedNextRound = 1U;
+}
 
+static uint8_t executorDriveUntilDone(InkLocalExecutor* Exec, void* Out)
+{
+    Exec->Driving = 1U;
     uint8_t FinalStatus = INK_POLL_PENDING;
     while (FinalStatus == INK_POLL_PENDING)
     {
-        bool Progressed = false;
-        FinalStatus = executeOneBatch(Exec, Out, &Progressed);
+        FinalStatus = executeOneBatch(Exec, Out, NULL);
         if (FinalStatus != INK_POLL_PENDING)
         {
             break;
@@ -722,32 +834,34 @@ void __ink_executor_run(void* ExecRaw, void* Frame, const void* DispatchRaw, voi
     }
     finishExecutorRoot(Exec);
     Exec->Driving = 0U;
+    return FinalStatus;
+}
+
+void __ink_executor_run(void* ExecRaw, void* Frame, const InkTaskDispatch* Dispatch, void* Out)
+{
+    InkLocalExecutor* Exec = (InkLocalExecutor*)ExecRaw;
+    validateExecutorOwner(Exec);
+    if (!Exec->Idle || Exec->Driving || Frame == NULL || Dispatch == NULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+    executorAttachRoot(Exec, Frame, Dispatch, 0U);
+    const uint8_t FinalStatus = executorDriveUntilDone(Exec, Out);
     if (FinalStatus != INK_POLL_READY)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
 }
 
-void __ink_executor_start(void* ExecRaw, void* Frame, const void* DispatchRaw)
+void __ink_executor_start(void* ExecRaw, void* Frame, const InkTaskDispatch* Dispatch)
 {
     InkLocalExecutor* Exec = (InkLocalExecutor*)ExecRaw;
     validateExecutorOwner(Exec);
-    if (!Exec->Idle || Exec->Driving || Frame == NULL || DispatchRaw == NULL)
+    if (!Exec->Idle || Exec->Driving || Frame == NULL || Dispatch == NULL)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    Exec->Idle = 0U;
-    Exec->HostMode = 1U;
-    Exec->RootCancelRequested = 0U;
-    Exec->RootFrame = Frame;
-    Exec->RootDispatch = (const InkTaskDispatch*)DispatchRaw;
-    Exec->RootDriver = (InkDriverRecord*)inkRtAlloc(sizeof(InkDriverRecord));
-    Exec->RootDriver->Executor = Exec;
-    Exec->RootDriver->Frame = Frame;
-    Exec->RootDriver->Dispatch = Exec->RootDispatch;
-    Exec->RootDriver->Generation = ++Exec->NextGeneration;
-    Exec->RootDriver->Wake = inkWakeCreate(Exec, Exec->RootDriver);
-    Exec->RootQueuedNextRound = 1U;
+    executorAttachRoot(Exec, Frame, Dispatch, 1U);
 }
 
 uint8_t __ink_executor_tick(void* ExecRaw)
@@ -804,19 +918,11 @@ void __ink_executor_destroy(void* ExecRaw)
     {
         Exec->RootCancelRequested = 1U;
         Exec->RootQueuedNextRound = 1U;
-        Exec->Driving = 1U;
-        uint8_t Status = INK_POLL_PENDING;
-        while (Status == INK_POLL_PENDING)
-        {
-            Status = executeOneBatch(Exec, NULL, NULL);
-            if (Status == INK_POLL_PENDING && Exec->RootQueuedNextRound == 0U && Exec->NextRoundMembersHead == NULL)
-            {
-                waitForEventsOrTimer(Exec);
-            }
-        }
-        finishExecutorRoot(Exec);
-        Exec->Driving = 0U;
+        (void)executorDriveUntilDone(Exec, NULL);
     }
+    // Deactivate any leaked timers and release their retained wake tokens before freeing TimerHeap.
+    inkTimerHeapDeactivateAllLocked(&Exec->Timers, false);
+
     // Drain any remaining inbox wakes cleanly.
     osLockAcquire(&Exec->Queue->Lock);
     InkWakeRecord* W = Exec->Queue->InboxHead;
@@ -826,117 +932,11 @@ void __ink_executor_destroy(void* ExecRaw)
     {
         InkWakeRecord* Next = W->NextInbox;
         W->QueuedInInbox = false;
-        wakeReleaseLocked(W);
+        inkWakeReleaseLocked(W);
         W = Next;
     }
     --Exec->Queue->RefCount;
-    wakeQueueUnlockAndCollect(Exec->Queue);
-    free(Exec->TimerHeap);
+    inkWakeQueueUnlockAndCollect(Exec->Queue);
+    free(Exec->Timers.Items);
     free(Exec);
-}
-
-// ============================================================================
-// Built-in wait sources: yieldNow & sleep
-// ============================================================================
-
-typedef struct InkYieldFrame
-{
-        uint8_t Yielded;
-} InkYieldFrame;
-
-static uint8_t yieldPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
-{
-    (void)Out;
-    InkYieldFrame* F = (InkYieldFrame*)FrameRaw;
-    if (Ctx->cancel)
-    {
-        return INK_POLL_CANCELLED;
-    }
-    if (!F->Yielded)
-    {
-        F->Yielded = 1U;
-        __ink_wait_token_notify(Ctx->wake_token);
-        return INK_POLL_PENDING;
-    }
-    return INK_POLL_READY;
-}
-
-static void yieldDestroy(void* FrameRaw)
-{
-    free(FrameRaw);
-}
-
-static const InkTaskDispatch YieldDispatch = {yieldPoll, yieldDestroy};
-
-void __ink_yield_now_create(void** OutFrame, const void** OutDispatch)
-{
-    *OutFrame = inkRtAlloc(sizeof(InkYieldFrame));
-    *OutDispatch = &YieldDispatch;
-}
-
-typedef struct InkSleepFrame
-{
-        uint64_t DelayMs;
-        uint64_t StartNs;
-        void* TimerHandle;
-        uint8_t Started;
-} InkSleepFrame;
-
-static uint8_t sleepPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
-{
-    (void)Out;
-    InkSleepFrame* F = (InkSleepFrame*)FrameRaw;
-    if (Ctx->cancel)
-    {
-        if (F->TimerHandle != NULL)
-        {
-            __ink_timer_unregister(F->TimerHandle);
-            F->TimerHandle = NULL;
-        }
-        return INK_POLL_CANCELLED;
-    }
-    if (F->DelayMs == 0ULL)
-    {
-        return INK_POLL_READY;
-    }
-    const uint64_t Now = osMonotonicNowNs();
-    if (!F->Started)
-    {
-        F->Started = 1U;
-        F->StartNs = Now;
-        F->TimerHandle = __ink_timer_register(Ctx->wake_token, Now, F->DelayMs);
-        return INK_POLL_PENDING;
-    }
-    const uint64_t ElapsedNs = Now >= F->StartNs ? (Now - F->StartNs) : 0ULL;
-    if (ElapsedNs / 1000000ULL >= F->DelayMs)
-    {
-        if (F->TimerHandle != NULL)
-        {
-            __ink_timer_unregister(F->TimerHandle);
-            F->TimerHandle = NULL;
-        }
-        return INK_POLL_READY;
-    }
-    return INK_POLL_PENDING;
-}
-
-static void sleepDestroy(void* FrameRaw)
-{
-    InkSleepFrame* F = (InkSleepFrame*)FrameRaw;
-    if (F->TimerHandle != NULL)
-    {
-        __ink_timer_unregister(F->TimerHandle);
-        F->TimerHandle = NULL;
-    }
-    free(F);
-}
-
-static const InkTaskDispatch SleepDispatch = {sleepPoll, sleepDestroy};
-
-void __ink_sleep_create(uint64_t Milliseconds, void** OutFrame, const void** OutDispatch)
-{
-    InkSleepFrame* F = (InkSleepFrame*)inkRtAlloc(sizeof(InkSleepFrame));
-    F->DelayMs = Milliseconds;
-    *OutFrame = F;
-    *OutDispatch = &SleepDispatch;
 }

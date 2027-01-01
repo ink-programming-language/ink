@@ -1,4 +1,4 @@
-from std.core.util import countOnesU64, decodeUtf8Scalar, encodeUtf8Scalar, findInvalidUtf8Byte, formatSignedDecimalBytes, formatUnsignedDecimalBytes, isUtf8Boundary, leadingZerosU64, nextUnicodeScalarCode, swapBytesU16, swapBytesU32, swapBytesU64, trailingZerosU64, utf8ScalarByteLen;
+from std.core.util import countOnesU64, decodeUtf8Scalar, encodeUtf8Scalar, findInvalidUtf8Byte, formatSignedDecimalBytes, formatUnsignedDecimalBytes, isUtf8Boundary, leadingZerosU64, nextUnicodeScalarCode, swapBytesU16, swapBytesU32, swapBytesU64, trailingZerosU64, utf8MaximalSubpartLen, utf8ScalarByteLen;
 
 // ============================================================================
 // Private compiler intrinsics bound during BuildingCore (arch-sema-core-items)
@@ -36,7 +36,118 @@ func __ink_ptr_align_up(p: P, align: usize) -> P {}
 func __ink_string_from_utf8(bytes: slice[u8]) -> string {}
 
 // ============================================================================
-// Foundational protocols, Ordering, Error, Result, MaybeUninit, ManuallyDrop
+// Runtime trap and raw memory C imports (single canonical owner in std.core)
+// ============================================================================
+
+#[abi("C"), linkImport("__ink_trap"), noreturn]
+private func rtCoreTrap(code: u32) -> void;
+
+#[abi("C"), linkImport("__ink_mem_copy")]
+private func rtCoreMemCopy(dst: *u8, src: *const u8, len: usize) -> void;
+
+#[abi("C"), linkImport("__ink_mem_move")]
+private func rtCoreMemMove(dst: *u8, src: *const u8, len: usize) -> void;
+
+#[abi("C"), linkImport("__ink_mem_set")]
+private func rtCoreMemSet(dst: *u8, value: u8, len: usize) -> void;
+
+#[abi("C"), linkImport("__ink_mem_cmp")]
+private func rtCoreMemCmp(a: *const u8, b: *const u8, len: usize) -> i32;
+
+public comptime const TrapBoundsCheck: u32 = 2;
+public comptime const TrapCapacityOverflow: u32 = 8;
+public comptime const TrapOutOfMemory: u32 = 9;
+public comptime const TrapAlignmentViolation: u32 = 10;
+public comptime const TrapContractAssertion: u32 = 11;
+public comptime const TrapPanic: u32 = 13;
+
+#[noreturn]
+public func trapWithCode(code: u32) -> void {
+    rtCoreTrap(code);
+}
+
+#[noreturn]
+public func trapBoundsCheck() -> void {
+    rtCoreTrap(TrapBoundsCheck);
+}
+
+#[noreturn]
+public func trapCapacityOverflow() -> void {
+    rtCoreTrap(TrapCapacityOverflow);
+}
+
+#[noreturn]
+public func trapContractAssertion() -> void {
+    rtCoreTrap(TrapContractAssertion);
+}
+
+public func coreAssert(cond: bool) -> void {
+    if (!cond) {
+        rtCoreTrap(TrapContractAssertion);
+    }
+}
+
+// ============================================================================
+// Foundational type layout, raw memory, and interior mutability primitives
+// ============================================================================
+
+template[T: type]
+public comptime func sizeOf() -> usize {
+    return typeInfo(T).size.value();
+}
+
+template[T: type]
+public comptime func alignOf() -> usize {
+    return typeInfo(T).align.value();
+}
+
+template[T: type]
+public func copyNonOverlapping(dst: *T, src: *const T, count: usize) -> void {
+    if (count == 0) {
+        return;
+    }
+    comptime const elemSize: usize = typeInfo(T).size.value();
+    if (elemSize == 0) {
+        return;
+    }
+    const bytesOpt = count.checkedMul(elemSize);
+    if (!bytesOpt.hasValue()) {
+        trapCapacityOverflow();
+    }
+    rtCoreMemCopy(ptrCast[*u8](dst), ptrCast[*const u8](src), bytesOpt.value());
+}
+
+template[T: type]
+public func copyOverlapping(dst: *T, src: *const T, count: usize) -> void {
+    if (count == 0) {
+        return;
+    }
+    comptime const elemSize: usize = typeInfo(T).size.value();
+    if (elemSize == 0) {
+        return;
+    }
+    const bytesOpt = count.checkedMul(elemSize);
+    if (!bytesOpt.hasValue()) {
+        trapCapacityOverflow();
+    }
+    rtCoreMemMove(ptrCast[*u8](dst), ptrCast[*const u8](src), bytesOpt.value());
+}
+
+public func writeBytes(dst: *u8, value: u8, count: usize) -> void {
+    if (count > 0) {
+        rtCoreMemSet(dst, value, count);
+    }
+}
+
+public func compareBytes(a: *const u8, b: *const u8, count: usize) -> i32 {
+    if (count == 0) {
+        return 0;
+    }
+    return rtCoreMemCmp(a, b, count);
+}
+
+// ============================================================================
+// Foundational protocols, Ordering, Error, Result, MaybeUninit, ManuallyDrop, Cell
 // ============================================================================
 
 public enum Ordering {
@@ -214,6 +325,10 @@ template[T: type]
 public struct ManuallyDrop {
     private var storage: UninitStorage[T];
 
+    private func __construct__(&self, _uninitTag: u8) -> void {
+        self.storage = UninitStorage[T]();
+    }
+
     comptime if (isMovable(T)) ${
         public func __construct__(&self, value: T) -> void {
             self.storage = UninitStorage[T](item = move(value));
@@ -227,6 +342,13 @@ public struct ManuallyDrop {
             _ = new[slot] UninitStorage[T]();
             return move(result);
         }
+    }
+
+    template[Args: type...]
+    public static func emplace(forward args: Args...) -> Self {
+        var out = Self(0);
+        _ = new[std.builtin.addrOf(out.storage.item)] T(forward(args)...);
+        return out;
     }
 
     public func asPtr(&const self) -> *const T {
@@ -256,6 +378,69 @@ public struct ManuallyDrop {
     public func drop(&self) -> void {
         self.storage.item.__deinit__();
         _ = new[&self.storage.empty] u8(0);
+    }
+}
+
+template[T: type] where (isUnmanaged(T))
+public func zeroed() -> T {
+    var slot = MaybeUninit[T].uninit();
+    comptime const elemSize: usize = typeInfo(T).size.value();
+    if (elemSize > 0) {
+        rtCoreMemSet(ptrCast[*u8](slot.asMutPtr()), 0, elemSize);
+    }
+    return move(slot).assumeInit();
+}
+
+template[T: type] where (isMovable(T))
+public func replace(dst: &T, src: T) -> T {
+    var old = move(src);
+    swap(dst, old);
+    return old;
+}
+
+template[T: type] where (isMovable(T))
+public func forget(value: T) -> void {
+    const _ = ManuallyDrop[T](move(value));
+}
+
+// Single-threaded interior-mutable cell (safe replacement for ad-hoc mutable wrappers).
+template[T: type] where (isMovable(T))
+#[noncopyable]
+public struct Cell {
+    #[mutable]
+    private var value: T;
+
+    public func __construct__(&self, value: T) -> void {
+        self.value = move(value);
+    }
+
+    comptime if (isCopyConstructible(T)) ${
+        public func get(&const self) -> T {
+            return self.value;
+        }
+    }
+
+    public func set(&const self, value: T) -> void {
+        var next = move(value);
+        swap(self.value, next);
+    }
+
+    public func replace(&const self, value: T) -> T {
+        var old = move(value);
+        swap(self.value, old);
+        return old;
+    }
+
+    public func getMut(&self) -> &T {
+        return self.value;
+    }
+
+    public func asPtr(&const self) -> *T {
+        return std.builtin.addrOf(self.value);
+    }
+
+    public func intoInner(self) -> T {
+        return move(self).value;
     }
 }
 
@@ -318,6 +503,15 @@ public struct Result {
                 return optional[T](owned.take());
             }
             return optional[T]();
+        }
+    }
+
+    comptime if (isCopyConstructible(T)) ${
+        public func copiedOr(&const self, fallback: T) -> T {
+            if (self.state == 1) {
+                return self.storage.okVal;
+            }
+            return fallback;
         }
     }
 
@@ -421,6 +615,15 @@ public struct Result {
         return Result[U, E].err(owned.takeError());
     }
 
+    template[U: type] where (isMovable(T) && isMovable(U) && isMovable(E) && !typeInfo(T).isComptimeOnly && !typeInfo(E).isComptimeOnly && !typeInfo(U).isComptimeOnly)
+    public func andThen(self, f: func(T) -> Result[U, E]) -> Result[U, E] {
+        var owned = move(self);
+        if (owned.state == 1) {
+            return f(owned.take());
+        }
+        return Result[U, E].err(owned.takeError());
+    }
+
     template[F: type] where (isMovable(T) && isMovable(E) && isMovable(F) && !typeInfo(T).isComptimeOnly && !typeInfo(E).isComptimeOnly && !typeInfo(F).isComptimeOnly)
     public func mapErr(self, f: func(E) -> F) -> Result[T, F] {
         var owned = move(self);
@@ -442,9 +645,7 @@ public struct Result {
             }
             return out;
         }
-    }
 
-    comptime if (isCopyConstructible(T) && isCopyConstructible(E)) ${
         public func __assign__(&self, other: &const Self) -> void {
             if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
                 return;
@@ -496,13 +697,6 @@ public struct Result {
     }
 }
 
-public func coreAssert(cond: bool) -> void {
-    if (!cond) {
-        const empty = slice[u8].fromRawParts(nullptr, 0);
-        _ = empty[0];
-    }
-}
-
 template[T: type] where (!typeInfo(T).isComptimeOnly)
 extend optional[T] {
     comptime if (isMovable(T)) ${
@@ -542,744 +736,370 @@ extend optional[T] {
 }
 
 // ============================================================================
-// Numerics and char extensions (docs/std/numeric.md)
+// Numerics and char extensions (comptime-generated full method matrix)
 // ============================================================================
 
-extend i8 {
-    public static comptime const MIN: i8 = -128;
-    public static comptime const MAX: i8 = 127;
-    public static comptime const BITS: u32 = 8;
+comptime for (T in (i8, i16, i32, i64, isize)) ${
+    extend T {
+        public static comptime const BITS: u32 = cast[u32](typeInfo(T).size.value() * 8);
+        public static comptime const MAX: T = (comptime if (T == i8) cast[T](127) elif (T == i16) cast[T](32767) elif (T == i32) cast[T](2147483647) elif (T == i64) cast[T](9223372036854775807) else cast[T]((~cast[usize](0)) >> 1));
+        public static comptime const MIN: T = -T.MAX - 1;
 
-    public func abs(&const self) -> i8 {
-        if (self < 0) {
-            return -self;
+        public func abs(&const self) -> T {
+            if (self < 0) {
+                return -self;
+            }
+            return self;
         }
-        return self;
-    }
 
-    public func checkedAdd(&const self, rhs: i8) -> optional[i8] {
-        const r: i32 = cast[i32](self) + cast[i32](rhs);
-        if (r < cast[i32](i8.MIN) || r > cast[i32](i8.MAX)) {
-            return optional[i8]();
+        public func countOnes(&const self) -> u32 {
+            const mask: u64 = (~cast[u64](0)) >> (64 - T.BITS);
+            return countOnesU64(cast[u64](self) & mask);
         }
-        return optional[i8](cast[i8](r));
-    }
 
-    public func checkedSub(&const self, rhs: i8) -> optional[i8] {
-        const r: i32 = cast[i32](self) - cast[i32](rhs);
-        if (r < cast[i32](i8.MIN) || r > cast[i32](i8.MAX)) {
-            return optional[i8]();
+        public func leadingZeros(&const self) -> u32 {
+            const mask: u64 = (~cast[u64](0)) >> (64 - T.BITS);
+            return leadingZerosU64(cast[u64](self) & mask, T.BITS);
         }
-        return optional[i8](cast[i8](r));
-    }
 
-    public func checkedMul(&const self, rhs: i8) -> optional[i8] {
-        const r: i32 = cast[i32](self) * cast[i32](rhs);
-        if (r < cast[i32](i8.MIN) || r > cast[i32](i8.MAX)) {
-            return optional[i8]();
+        public func trailingZeros(&const self) -> u32 {
+            const mask: u64 = (~cast[u64](0)) >> (64 - T.BITS);
+            return trailingZerosU64(cast[u64](self) & mask, T.BITS);
         }
-        return optional[i8](cast[i8](r));
-    }
 
-    public func saturatingAdd(&const self, rhs: i8) -> i8 {
-        const r: i32 = cast[i32](self) + cast[i32](rhs);
-        if (r < cast[i32](i8.MIN)) { return i8.MIN; }
-        if (r > cast[i32](i8.MAX)) { return i8.MAX; }
-        return cast[i8](r);
-    }
+        public func swapBytes(&const self) -> T {
+            comptime if (T.BITS == 8) ${
+                return self;
+            } elif (T.BITS == 16) ${
+                return cast[T](swapBytesU16(cast[u16](self)));
+            } elif (T.BITS == 32) ${
+                return cast[T](swapBytesU32(cast[u32](self)));
+            } else ${
+                return cast[T](swapBytesU64(cast[u64](self)));
+            }
+        }
 
-    public func saturatingSub(&const self, rhs: i8) -> i8 {
-        const r: i32 = cast[i32](self) - cast[i32](rhs);
-        if (r < cast[i32](i8.MIN)) { return i8.MIN; }
-        if (r > cast[i32](i8.MAX)) { return i8.MAX; }
-        return cast[i8](r);
-    }
+        public func rotateLeft(&const self, n: u32) -> T {
+            const s: u32 = n & (T.BITS - 1);
+            if (s == 0) { return self; }
+            const mask: u64 = (~cast[u64](0)) >> (64 - T.BITS);
+            const u: u64 = cast[u64](self) & mask;
+            const r: u64 = ((u << s) | (u >> (T.BITS - s))) & mask;
+            return cast[T](r);
+        }
 
-    public func wrappingAdd(&const self, rhs: i8) -> i8 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: i8) -> i8 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: i8) -> i8 { return self * rhs; }
+        public func rotateRight(&const self, n: u32) -> T {
+            const s: u32 = n & (T.BITS - 1);
+            if (s == 0) { return self; }
+            const mask: u64 = (~cast[u64](0)) >> (64 - T.BITS);
+            const u: u64 = cast[u64](self) & mask;
+            const r: u64 = ((u >> s) | (u << (T.BITS - s))) & mask;
+            return cast[T](r);
+        }
+
+        public func checkedAdd(&const self, rhs: T) -> optional[T] {
+            if ((rhs > 0 && self > T.MAX - rhs) || (rhs < 0 && self < T.MIN - rhs)) {
+                return optional[T]();
+            }
+            return optional[T](self + rhs);
+        }
+
+        public func checkedSub(&const self, rhs: T) -> optional[T] {
+            if ((rhs < 0 && self > T.MAX + rhs) || (rhs > 0 && self < T.MIN + rhs)) {
+                return optional[T]();
+            }
+            return optional[T](self - rhs);
+        }
+
+        public func checkedMul(&const self, rhs: T) -> optional[T] {
+            if (self == 0 || rhs == 0) {
+                return optional[T](0);
+            }
+            if (self > 0) {
+                if (rhs > 0) {
+                    if (self > T.MAX / rhs) { return optional[T](); }
+                } else {
+                    if (rhs < T.MIN / self) { return optional[T](); }
+                }
+            } else {
+                if (rhs > 0) {
+                    if (self < T.MIN / rhs) { return optional[T](); }
+                } else {
+                    if (rhs < T.MAX / self) { return optional[T](); }
+                }
+            }
+            return optional[T](self * rhs);
+        }
+
+        public func checkedDiv(&const self, rhs: T) -> optional[T] {
+            if (rhs == 0 || (self == T.MIN && rhs == -1)) {
+                return optional[T]();
+            }
+            return optional[T](self / rhs);
+        }
+
+        public func saturatingAdd(&const self, rhs: T) -> T {
+            if (rhs > 0 && self > T.MAX - rhs) { return T.MAX; }
+            if (rhs < 0 && self < T.MIN - rhs) { return T.MIN; }
+            return self + rhs;
+        }
+
+        public func saturatingSub(&const self, rhs: T) -> T {
+            if (rhs < 0 && self > T.MAX + rhs) { return T.MAX; }
+            if (rhs > 0 && self < T.MIN + rhs) { return T.MIN; }
+            return self - rhs;
+        }
+
+        public func wrappingAdd(&const self, rhs: T) -> T { return self + rhs; }
+        public func wrappingSub(&const self, rhs: T) -> T { return self - rhs; }
+        public func wrappingMul(&const self, rhs: T) -> T { return self * rhs; }
+
+        public func toString(&const self) -> string {
+            var buf: array[u8, 21] = [0; 21];
+            const out: mut_slice[u8] = buf;
+            const start = formatSignedDecimalBytes(cast[i64](self), out);
+            const view: slice[u8] = buf;
+            return __ink_string_from_utf8(view[start..21]);
+        }
+    }
 }
 
-extend i16 {
-    public static comptime const MIN: i16 = -32768;
-    public static comptime const MAX: i16 = 32767;
-    public static comptime const BITS: u32 = 16;
+comptime for (T in (u8, u16, u32, u64, usize)) ${
+    extend T {
+        public static comptime const BITS: u32 = cast[u32](typeInfo(T).size.value() * 8);
+        public static comptime const MIN: T = 0;
+        public static comptime const MAX: T = ~cast[T](0);
 
-    public func abs(&const self) -> i16 {
-        if (self < 0) {
-            return -self;
+        public func countOnes(&const self) -> u32 {
+            return countOnesU64(cast[u64](self));
         }
-        return self;
-    }
 
-    public func swapBytes(&const self) -> i16 {
-        return bitCast[i16](swapBytesU16(bitCast[u16](self)));
-    }
-
-    public func checkedAdd(&const self, rhs: i16) -> optional[i16] {
-        const r: i32 = cast[i32](self) + cast[i32](rhs);
-        if (r < cast[i32](i16.MIN) || r > cast[i32](i16.MAX)) {
-            return optional[i16]();
+        public func leadingZeros(&const self) -> u32 {
+            return leadingZerosU64(cast[u64](self), T.BITS);
         }
-        return optional[i16](cast[i16](r));
-    }
 
-    public func checkedSub(&const self, rhs: i16) -> optional[i16] {
-        const r: i32 = cast[i32](self) - cast[i32](rhs);
-        if (r < cast[i32](i16.MIN) || r > cast[i32](i16.MAX)) {
-            return optional[i16]();
+        public func trailingZeros(&const self) -> u32 {
+            return trailingZerosU64(cast[u64](self), T.BITS);
         }
-        return optional[i16](cast[i16](r));
-    }
 
-    public func saturatingAdd(&const self, rhs: i16) -> i16 {
-        const r: i32 = cast[i32](self) + cast[i32](rhs);
-        if (r < cast[i32](i16.MIN)) { return i16.MIN; }
-        if (r > cast[i32](i16.MAX)) { return i16.MAX; }
-        return cast[i16](r);
-    }
-
-    public func saturatingSub(&const self, rhs: i16) -> i16 {
-        const r: i32 = cast[i32](self) - cast[i32](rhs);
-        if (r < cast[i32](i16.MIN)) { return i16.MIN; }
-        if (r > cast[i32](i16.MAX)) { return i16.MAX; }
-        return cast[i16](r);
-    }
-
-    public func wrappingAdd(&const self, rhs: i16) -> i16 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: i16) -> i16 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: i16) -> i16 { return self * rhs; }
-}
-
-extend i32 {
-    public static comptime const MIN: i32 = -2147483648;
-    public static comptime const MAX: i32 = 2147483647;
-    public static comptime const BITS: u32 = 32;
-
-    public func abs(&const self) -> i32 {
-        if (self < 0) {
-            return -self;
+        public func swapBytes(&const self) -> T {
+            comptime if (T == u8) ${
+                return self;
+            } elif (T == u16) ${
+                return swapBytesU16(self);
+            } elif (T == u32) ${
+                return swapBytesU32(self);
+            } elif (T == u64) ${
+                return swapBytesU64(self);
+            } elif (T.BITS == 32) ${
+                return cast[T](swapBytesU32(cast[u32](self)));
+            } else ${
+                return cast[T](swapBytesU64(cast[u64](self)));
+            }
         }
-        return self;
-    }
 
-    public func swapBytes(&const self) -> i32 {
-        return bitCast[i32](swapBytesU32(bitCast[u32](self)));
-    }
-
-    public func checkedAdd(&const self, rhs: i32) -> optional[i32] {
-        const r: i64 = cast[i64](self) + cast[i64](rhs);
-        if (r < cast[i64](i32.MIN) || r > cast[i64](i32.MAX)) {
-            return optional[i32]();
+        public func rotateLeft(&const self, n: u32) -> T {
+            const s: u32 = n & (T.BITS - 1);
+            if (s == 0) { return self; }
+            return (self << s) | (self >> (T.BITS - s));
         }
-        return optional[i32](cast[i32](r));
-    }
 
-    public func checkedSub(&const self, rhs: i32) -> optional[i32] {
-        const r: i64 = cast[i64](self) - cast[i64](rhs);
-        if (r < cast[i64](i32.MIN) || r > cast[i64](i32.MAX)) {
-            return optional[i32]();
+        public func rotateRight(&const self, n: u32) -> T {
+            const s: u32 = n & (T.BITS - 1);
+            if (s == 0) { return self; }
+            return (self >> s) | (self << (T.BITS - s));
         }
-        return optional[i32](cast[i32](r));
-    }
 
-    public func checkedMul(&const self, rhs: i32) -> optional[i32] {
-        const r: i64 = cast[i64](self) * cast[i64](rhs);
-        if (r < cast[i64](i32.MIN) || r > cast[i64](i32.MAX)) {
-            return optional[i32]();
+        public func checkedAdd(&const self, rhs: T) -> optional[T] {
+            if (self > T.MAX - rhs) { return optional[T](); }
+            return optional[T](self + rhs);
         }
-        return optional[i32](cast[i32](r));
-    }
 
-    public func checkedDiv(&const self, rhs: i32) -> optional[i32] {
-        if (rhs == 0 || (self == i32.MIN && rhs == -1)) {
-            return optional[i32]();
+        public func checkedSub(&const self, rhs: T) -> optional[T] {
+            if (self < rhs) { return optional[T](); }
+            return optional[T](self - rhs);
         }
-        return optional[i32](self / rhs);
-    }
 
-    public func saturatingAdd(&const self, rhs: i32) -> i32 {
-        const r: i64 = cast[i64](self) + cast[i64](rhs);
-        if (r < cast[i64](i32.MIN)) { return i32.MIN; }
-        if (r > cast[i64](i32.MAX)) { return i32.MAX; }
-        return cast[i32](r);
-    }
-
-    public func saturatingSub(&const self, rhs: i32) -> i32 {
-        const r: i64 = cast[i64](self) - cast[i64](rhs);
-        if (r < cast[i64](i32.MIN)) { return i32.MIN; }
-        if (r > cast[i64](i32.MAX)) { return i32.MAX; }
-        return cast[i32](r);
-    }
-
-    public func wrappingAdd(&const self, rhs: i32) -> i32 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: i32) -> i32 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: i32) -> i32 { return self * rhs; }
-}
-
-extend i64 {
-    public static comptime const MIN: i64 = -9223372036854775808;
-    public static comptime const MAX: i64 = 9223372036854775807;
-    public static comptime const BITS: u32 = 64;
-
-    public func abs(&const self) -> i64 {
-        if (self < 0) {
-            return -self;
+        public func checkedMul(&const self, rhs: T) -> optional[T] {
+            if (self == 0 || rhs == 0) { return optional[T](0); }
+            if (self > T.MAX / rhs) { return optional[T](); }
+            return optional[T](self * rhs);
         }
-        return self;
-    }
 
-    public func swapBytes(&const self) -> i64 {
-        return bitCast[i64](swapBytesU64(bitCast[u64](self)));
-    }
+        public func checkedDiv(&const self, rhs: T) -> optional[T] {
+            if (rhs == 0) { return optional[T](); }
+            return optional[T](self / rhs);
+        }
 
-    public func checkedAdd(&const self, rhs: i64) -> optional[i64] {
-        if ((rhs > 0 && self > i64.MAX - rhs) || (rhs < 0 && self < i64.MIN - rhs)) {
-            return optional[i64]();
+        public func saturatingAdd(&const self, rhs: T) -> T {
+            if (self > T.MAX - rhs) { return T.MAX; }
+            return self + rhs;
         }
-        return optional[i64](self + rhs);
-    }
 
-    public func checkedSub(&const self, rhs: i64) -> optional[i64] {
-        if ((rhs < 0 && self > i64.MAX + rhs) || (rhs > 0 && self < i64.MIN + rhs)) {
-            return optional[i64]();
+        public func saturatingSub(&const self, rhs: T) -> T {
+            if (self < rhs) { return 0; }
+            return self - rhs;
         }
-        return optional[i64](self - rhs);
-    }
 
-    public func checkedMul(&const self, rhs: i64) -> optional[i64] {
-        if (self == 0 || rhs == 0) {
-            return optional[i64](0);
-        }
-        if ((self == i64.MIN && rhs == -1) || (rhs == i64.MIN && self == -1)) {
-            return optional[i64]();
-        }
-        const prod = self * rhs;
-        if (prod / rhs != self) {
-            return optional[i64]();
-        }
-        return optional[i64](prod);
-    }
+        public func wrappingAdd(&const self, rhs: T) -> T { return self + rhs; }
+        public func wrappingSub(&const self, rhs: T) -> T { return self - rhs; }
+        public func wrappingMul(&const self, rhs: T) -> T { return self * rhs; }
 
-    public func checkedDiv(&const self, rhs: i64) -> optional[i64] {
-        if (rhs == 0 || (self == i64.MIN && rhs == -1)) {
-            return optional[i64]();
+        public func isPowerOfTwo(&const self) -> bool {
+            return self != 0 && (self & (self - 1)) == 0;
         }
-        return optional[i64](self / rhs);
-    }
 
-    public func saturatingAdd(&const self, rhs: i64) -> i64 {
-        const res = self.checkedAdd(rhs);
-        if (res.hasValue()) {
+        public func checkedNextPowerOfTwo(&const self) -> optional[T] {
+            if (self <= 1) { return optional[T](1); }
+            const maxPow2: T = cast[T](1) << (T.BITS - 1);
+            if (self > maxPow2) {
+                return optional[T]();
+            }
+            const shift: u32 = T.BITS - (self - 1).leadingZeros();
+            return optional[T](cast[T](1) << shift);
+        }
+
+        public func nextPowerOfTwo(&const self) -> T {
+            const res = self.checkedNextPowerOfTwo();
+            if (!res.hasValue()) {
+                trapCapacityOverflow();
+            }
             return res.value();
         }
-        if (rhs > 0) { return i64.MAX; }
-        return i64.MIN;
-    }
 
-    public func saturatingSub(&const self, rhs: i64) -> i64 {
-        const res = self.checkedSub(rhs);
-        if (res.hasValue()) {
-            return res.value();
+        public func toString(&const self) -> string {
+            var buf: array[u8, 21] = [0; 21];
+            const out: mut_slice[u8] = buf;
+            const start = formatUnsignedDecimalBytes(cast[u64](self), out);
+            const view: slice[u8] = buf;
+            return __ink_string_from_utf8(view[start..21]);
         }
-        if (rhs < 0) { return i64.MAX; }
-        return i64.MIN;
-    }
-
-    public func wrappingAdd(&const self, rhs: i64) -> i64 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: i64) -> i64 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: i64) -> i64 { return self * rhs; }
-}
-
-extend u8 {
-    public static comptime const MIN: u8 = 0;
-    public static comptime const MAX: u8 = 255;
-    public static comptime const BITS: u32 = 8;
-
-    public func countOnes(&const self) -> u32 {
-        return countOnesU64(cast[u64](self));
-    }
-
-    public func leadingZeros(&const self) -> u32 {
-        return leadingZerosU64(cast[u64](self), 8);
-    }
-
-    public func trailingZeros(&const self) -> u32 {
-        return trailingZerosU64(cast[u64](self), 8);
-    }
-
-    public func rotateLeft(&const self, n: u32) -> u8 {
-        const s = n & 7;
-        if (s == 0) { return self; }
-        return (self << s) | (self >> (8 - s));
-    }
-
-    public func rotateRight(&const self, n: u32) -> u8 {
-        const s = n & 7;
-        if (s == 0) { return self; }
-        return (self >> s) | (self << (8 - s));
-    }
-
-    public func checkedAdd(&const self, rhs: u8) -> optional[u8] {
-        if (self > u8.MAX - rhs) { return optional[u8](); }
-        return optional[u8](self + rhs);
-    }
-
-    public func checkedSub(&const self, rhs: u8) -> optional[u8] {
-        if (self < rhs) { return optional[u8](); }
-        return optional[u8](self - rhs);
-    }
-
-    public func saturatingAdd(&const self, rhs: u8) -> u8 {
-        if (self > u8.MAX - rhs) { return u8.MAX; }
-        return self + rhs;
-    }
-
-    public func saturatingSub(&const self, rhs: u8) -> u8 {
-        if (self < rhs) { return 0; }
-        return self - rhs;
-    }
-
-    public func wrappingAdd(&const self, rhs: u8) -> u8 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: u8) -> u8 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: u8) -> u8 { return self * rhs; }
-
-    public func isPowerOfTwo(&const self) -> bool {
-        return self != 0 && (self & (self - 1)) == 0;
     }
 }
 
-extend u16 {
-    public static comptime const MIN: u16 = 0;
-    public static comptime const MAX: u16 = 65535;
-    public static comptime const BITS: u32 = 16;
+comptime for (F in (f32, f64)) ${
+    extend F {
+        public static comptime const INF: F = cast[F](1.0) / 0.0;
+        public static comptime const NEG_INF: F = cast[F](-1.0) / 0.0;
+        public static comptime const NAN: F = cast[F](0.0) / 0.0;
+        public static comptime const EPSILON: F = (comptime if (F == f32) cast[F](1.1920929e-7) else cast[F](2.2204460492503131e-16));
+        public static comptime const MIN_POSITIVE: F = (comptime if (F == f32) cast[F](1.17549435e-38) else cast[F](2.2250738585072014e-308));
+        public static comptime const MAX: F = (comptime if (F == f32) cast[F](3.40282347e38) else cast[F](1.7976931348623157e308));
+        public static comptime const MIN: F = (comptime if (F == f32) cast[F](-3.40282347e38) else cast[F](-1.7976931348623157e308));
 
-    public func countOnes(&const self) -> u32 {
-        return countOnesU64(cast[u64](self));
-    }
+        comptime if (F == f32) ${
+            public func toBits(&const self) -> u32 {
+                return bitCast[u32](self);
+            }
 
-    public func leadingZeros(&const self) -> u32 {
-        return leadingZerosU64(cast[u64](self), 16);
-    }
+            public static func fromBits(bits: u32) -> f32 {
+                return bitCast[f32](bits);
+            }
 
-    public func trailingZeros(&const self) -> u32 {
-        return trailingZerosU64(cast[u64](self), 16);
-    }
+            public func isInfinite(&const self) -> bool {
+                return (self.toBits() & 0x7FFFFFFF) == 0x7F800000;
+            }
 
-    public func swapBytes(&const self) -> u16 {
-        return swapBytesU16(self);
-    }
+            public func isFinite(&const self) -> bool {
+                return (self.toBits() & 0x7F800000) != 0x7F800000;
+            }
 
-    public func rotateLeft(&const self, n: u32) -> u16 {
-        const s = n & 15;
-        if (s == 0) { return self; }
-        return (self << s) | (self >> (16 - s));
-    }
+            public func isNormal(&const self) -> bool {
+                const exp = self.toBits() & 0x7F800000;
+                return exp != 0 && exp != 0x7F800000;
+            }
 
-    public func rotateRight(&const self, n: u32) -> u16 {
-        const s = n & 15;
-        if (s == 0) { return self; }
-        return (self >> s) | (self << (16 - s));
-    }
+            public func isSignNegative(&const self) -> bool {
+                return (self.toBits() & 0x80000000) != 0;
+            }
 
-    public func checkedAdd(&const self, rhs: u16) -> optional[u16] {
-        if (self > u16.MAX - rhs) { return optional[u16](); }
-        return optional[u16](self + rhs);
-    }
+            public func abs(&const self) -> f32 {
+                return f32.fromBits(self.toBits() & 0x7FFFFFFF);
+            }
+        } else ${
+            public func toBits(&const self) -> u64 {
+                return bitCast[u64](self);
+            }
 
-    public func checkedSub(&const self, rhs: u16) -> optional[u16] {
-        if (self < rhs) { return optional[u16](); }
-        return optional[u16](self - rhs);
-    }
+            public static func fromBits(bits: u64) -> f64 {
+                return bitCast[f64](bits);
+            }
 
-    public func saturatingAdd(&const self, rhs: u16) -> u16 {
-        if (self > u16.MAX - rhs) { return u16.MAX; }
-        return self + rhs;
-    }
+            public func isInfinite(&const self) -> bool {
+                return (self.toBits() & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000;
+            }
 
-    public func saturatingSub(&const self, rhs: u16) -> u16 {
-        if (self < rhs) { return 0; }
-        return self - rhs;
-    }
+            public func isFinite(&const self) -> bool {
+                return (self.toBits() & 0x7FF0000000000000) != 0x7FF0000000000000;
+            }
 
-    public func wrappingAdd(&const self, rhs: u16) -> u16 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: u16) -> u16 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: u16) -> u16 { return self * rhs; }
+            public func isNormal(&const self) -> bool {
+                const exp = self.toBits() & 0x7FF0000000000000;
+                return exp != 0 && exp != 0x7FF0000000000000;
+            }
 
-    public func isPowerOfTwo(&const self) -> bool {
-        return self != 0 && (self & (self - 1)) == 0;
-    }
-}
+            public func isSignNegative(&const self) -> bool {
+                return (self.toBits() & 0x8000000000000000) != 0;
+            }
 
-extend u32 {
-    public static comptime const MIN: u32 = 0;
-    public static comptime const MAX: u32 = 4294967295;
-    public static comptime const BITS: u32 = 32;
-
-    public func countOnes(&const self) -> u32 {
-        return countOnesU64(cast[u64](self));
-    }
-
-    public func leadingZeros(&const self) -> u32 {
-        return leadingZerosU64(cast[u64](self), 32);
-    }
-
-    public func trailingZeros(&const self) -> u32 {
-        return trailingZerosU64(cast[u64](self), 32);
-    }
-
-    public func swapBytes(&const self) -> u32 {
-        return swapBytesU32(self);
-    }
-
-    public func rotateLeft(&const self, n: u32) -> u32 {
-        const s = n & 31;
-        if (s == 0) { return self; }
-        return (self << s) | (self >> (32 - s));
-    }
-
-    public func rotateRight(&const self, n: u32) -> u32 {
-        const s = n & 31;
-        if (s == 0) { return self; }
-        return (self >> s) | (self << (32 - s));
-    }
-
-    public func checkedAdd(&const self, rhs: u32) -> optional[u32] {
-        if (self > u32.MAX - rhs) { return optional[u32](); }
-        return optional[u32](self + rhs);
-    }
-
-    public func checkedSub(&const self, rhs: u32) -> optional[u32] {
-        if (self < rhs) { return optional[u32](); }
-        return optional[u32](self - rhs);
-    }
-
-    public func checkedMul(&const self, rhs: u32) -> optional[u32] {
-        const r: u64 = cast[u64](self) * cast[u64](rhs);
-        if (r > cast[u64](u32.MAX)) { return optional[u32](); }
-        return optional[u32](cast[u32](r));
-    }
-
-    public func saturatingAdd(&const self, rhs: u32) -> u32 {
-        if (self > u32.MAX - rhs) { return u32.MAX; }
-        return self + rhs;
-    }
-
-    public func saturatingSub(&const self, rhs: u32) -> u32 {
-        if (self < rhs) { return 0; }
-        return self - rhs;
-    }
-
-    public func wrappingAdd(&const self, rhs: u32) -> u32 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: u32) -> u32 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: u32) -> u32 { return self * rhs; }
-
-    public func isPowerOfTwo(&const self) -> bool {
-        return self != 0 && (self & (self - 1)) == 0;
-    }
-
-    public func nextPowerOfTwo(&const self) -> u32 {
-        if (self <= 1) { return 1; }
-        var v: u32 = self - 1;
-        v |= v >> 1;
-        v |= v >> 2;
-        v |= v >> 4;
-        v |= v >> 8;
-        v |= v >> 16;
-        return v + 1;
-    }
-}
-
-extend u64 {
-    public static comptime const MIN: u64 = 0;
-    public static comptime const MAX: u64 = 18446744073709551615;
-    public static comptime const BITS: u32 = 64;
-
-    public func countOnes(&const self) -> u32 {
-        return countOnesU64(self);
-    }
-
-    public func leadingZeros(&const self) -> u32 {
-        return leadingZerosU64(self, 64);
-    }
-
-    public func trailingZeros(&const self) -> u32 {
-        return trailingZerosU64(self, 64);
-    }
-
-    public func swapBytes(&const self) -> u64 {
-        return swapBytesU64(self);
-    }
-
-    public func rotateLeft(&const self, n: u32) -> u64 {
-        const s = n & 63;
-        if (s == 0) { return self; }
-        return (self << s) | (self >> (64 - s));
-    }
-
-    public func rotateRight(&const self, n: u32) -> u64 {
-        const s = n & 63;
-        if (s == 0) { return self; }
-        return (self >> s) | (self << (64 - s));
-    }
-
-    public func checkedAdd(&const self, rhs: u64) -> optional[u64] {
-        if (self > u64.MAX - rhs) { return optional[u64](); }
-        return optional[u64](self + rhs);
-    }
-
-    public func checkedSub(&const self, rhs: u64) -> optional[u64] {
-        if (self < rhs) { return optional[u64](); }
-        return optional[u64](self - rhs);
-    }
-
-    public func checkedMul(&const self, rhs: u64) -> optional[u64] {
-        if (self == 0 || rhs == 0) { return optional[u64](0); }
-        if (self > u64.MAX / rhs) { return optional[u64](); }
-        return optional[u64](self * rhs);
-    }
-
-    public func saturatingAdd(&const self, rhs: u64) -> u64 {
-        if (self > u64.MAX - rhs) { return u64.MAX; }
-        return self + rhs;
-    }
-
-    public func saturatingSub(&const self, rhs: u64) -> u64 {
-        if (self < rhs) { return 0; }
-        return self - rhs;
-    }
-
-    public func wrappingAdd(&const self, rhs: u64) -> u64 { return self + rhs; }
-    public func wrappingSub(&const self, rhs: u64) -> u64 { return self - rhs; }
-    public func wrappingMul(&const self, rhs: u64) -> u64 { return self * rhs; }
-
-    public func isPowerOfTwo(&const self) -> bool {
-        return self != 0 && (self & (self - 1)) == 0;
-    }
-
-    public func nextPowerOfTwo(&const self) -> u64 {
-        if (self <= 1) { return 1; }
-        var v: u64 = self - 1;
-        v |= v >> 1;
-        v |= v >> 2;
-        v |= v >> 4;
-        v |= v >> 8;
-        v |= v >> 16;
-        v |= v >> 32;
-        return v + 1;
-    }
-}
-
-extend usize {
-    public static comptime const MIN: usize = 0;
-    public static comptime const MAX: usize = ~cast[usize](0);
-    public static comptime const BITS: u32 = cast[u32](typeInfo(usize).size.value() * 8);
-
-    public func countOnes(&const self) -> u32 {
-        return countOnesU64(cast[u64](self));
-    }
-
-    public func leadingZeros(&const self) -> u32 {
-        return leadingZerosU64(cast[u64](self), usize.BITS);
-    }
-
-    public func trailingZeros(&const self) -> u32 {
-        return trailingZerosU64(cast[u64](self), usize.BITS);
-    }
-
-    public func checkedAdd(&const self, rhs: usize) -> optional[usize] {
-        if (self > usize.MAX - rhs) { return optional[usize](); }
-        return optional[usize](self + rhs);
-    }
-
-    public func checkedSub(&const self, rhs: usize) -> optional[usize] {
-        if (self < rhs) { return optional[usize](); }
-        return optional[usize](self - rhs);
-    }
-
-    public func saturatingAdd(&const self, rhs: usize) -> usize {
-        if (self > usize.MAX - rhs) { return usize.MAX; }
-        return self + rhs;
-    }
-
-    public func saturatingSub(&const self, rhs: usize) -> usize {
-        if (self < rhs) { return 0; }
-        return self - rhs;
-    }
-
-    public func wrappingAdd(&const self, rhs: usize) -> usize { return self + rhs; }
-    public func wrappingSub(&const self, rhs: usize) -> usize { return self - rhs; }
-    public func wrappingMul(&const self, rhs: usize) -> usize { return self * rhs; }
-
-    public func isPowerOfTwo(&const self) -> bool {
-        return self != 0 && (self & (self - 1)) == 0;
-    }
-}
-
-extend isize {
-    public static comptime const MAX: isize = cast[isize](usize.MAX >> 1);
-    public static comptime const MIN: isize = -isize.MAX - 1;
-    public static comptime const BITS: u32 = cast[u32](typeInfo(isize).size.value() * 8);
-
-    public func abs(&const self) -> isize {
-        if (self < 0) {
-            return -self;
+            public func abs(&const self) -> f64 {
+                return f64.fromBits(self.toBits() & 0x7FFFFFFFFFFFFFFF);
+            }
         }
-        return self;
-    }
 
-    public func wrappingAdd(&const self, rhs: isize) -> isize { return self + rhs; }
-    public func wrappingSub(&const self, rhs: isize) -> isize { return self - rhs; }
-    public func wrappingMul(&const self, rhs: isize) -> isize { return self * rhs; }
-}
-
-extend f32 {
-    public static comptime const INF: f32 = cast[f32](1.0) / 0.0;
-    public static comptime const NEG_INF: f32 = cast[f32](-1.0) / 0.0;
-    public static comptime const NAN: f32 = cast[f32](0.0) / 0.0;
-    public static comptime const EPSILON: f32 = 1.1920929e-7;
-    public static comptime const MIN_POSITIVE: f32 = 1.17549435e-38;
-    public static comptime const MAX: f32 = 3.40282347e38;
-    public static comptime const MIN: f32 = -3.40282347e38;
-
-    public func toBits(&const self) -> u32 {
-        return bitCast[u32](self);
-    }
-
-    public static func fromBits(bits: u32) -> f32 {
-        return bitCast[f32](bits);
-    }
-
-    public func isNan(&const self) -> bool {
-        return self != self;
-    }
-
-    public func isInfinite(&const self) -> bool {
-        return (self.toBits() & 0x7FFFFFFF) == 0x7F800000;
-    }
-
-    public func isFinite(&const self) -> bool {
-        return (self.toBits() & 0x7F800000) != 0x7F800000;
-    }
-
-    public func isNormal(&const self) -> bool {
-        const exp = self.toBits() & 0x7F800000;
-        return exp != 0 && exp != 0x7F800000;
-    }
-
-    public func isSignNegative(&const self) -> bool {
-        return (self.toBits() & 0x80000000) != 0;
-    }
-
-    public func isSignPositive(&const self) -> bool {
-        return !self.isSignNegative();
-    }
-
-    public func abs(&const self) -> f32 {
-        return f32.fromBits(self.toBits() & 0x7FFFFFFF);
-    }
-
-    public func signum(&const self) -> f32 {
-        if (self.isNan()) {
-            return f32.NAN;
+        public func isNan(&const self) -> bool {
+            return self != self;
         }
-        if (self.isSignNegative()) {
-            return -1.0;
+
+        public func isSignPositive(&const self) -> bool {
+            return !self.isSignNegative();
         }
-        return 1.0;
-    }
 
-    public func min(&const self, other: f32) -> f32 {
-        if (other.isNan() || self < other) { return self; }
-        if (self.isNan()) { return other; }
-        return other;
-    }
+        public func signum(&const self) -> F {
+            if (self.isNan()) {
+                return F.NAN;
+            }
+            if (self.isSignNegative()) {
+                return -1.0;
+            }
+            return 1.0;
+        }
 
-    public func max(&const self, other: f32) -> f32 {
-        if (other.isNan() || self > other) { return self; }
-        if (self.isNan()) { return other; }
-        return other;
-    }
+        public func min(&const self, other: F) -> F {
+            if (self.isNan()) { return other; }
+            if (other.isNan()) { return self; }
+            if (self < other) { return self; }
+            if (other < self) { return other; }
+            return if (self.isSignNegative()) self else other;
+        }
 
-    public func clamp(&const self, lo: f32, hi: f32) -> f32 {
-        if (self < lo) { return lo; }
-        if (self > hi) { return hi; }
-        return self;
+        public func max(&const self, other: F) -> F {
+            if (self.isNan()) { return other; }
+            if (other.isNan()) { return self; }
+            if (self > other) { return self; }
+            if (other > self) { return other; }
+            return if (self.isSignPositive()) self else other;
+        }
+
+        public func clamp(&const self, lo: F, hi: F) -> F {
+            if (self.isNan()) { return F.NAN; }
+            if (self < lo) { return lo; }
+            if (self > hi) { return hi; }
+            return self;
+        }
+
+        public func toString(&const self) -> string {
+            return __ink_float_to_string[F](self);
+        }
     }
 }
 
-extend f64 {
-    public static comptime const INF: f64 = cast[f64](1.0) / 0.0;
-    public static comptime const NEG_INF: f64 = cast[f64](-1.0) / 0.0;
-    public static comptime const NAN: f64 = cast[f64](0.0) / 0.0;
-    public static comptime const EPSILON: f64 = 2.2204460492503131e-16;
-    public static comptime const MIN_POSITIVE: f64 = 2.2250738585072014e-308;
-    public static comptime const MAX: f64 = 1.7976931348623157e308;
-    public static comptime const MIN: f64 = -1.7976931348623157e308;
-
-    public func toBits(&const self) -> u64 {
-        return bitCast[u64](self);
-    }
-
-    public static func fromBits(bits: u64) -> f64 {
-        return bitCast[f64](bits);
-    }
-
-    public func isNan(&const self) -> bool {
-        return self != self;
-    }
-
-    public func isInfinite(&const self) -> bool {
-        return (self.toBits() & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000;
-    }
-
-    public func isFinite(&const self) -> bool {
-        return (self.toBits() & 0x7FF0000000000000) != 0x7FF0000000000000;
-    }
-
-    public func isNormal(&const self) -> bool {
-        const exp = self.toBits() & 0x7FF0000000000000;
-        return exp != 0 && exp != 0x7FF0000000000000;
-    }
-
-    public func isSignNegative(&const self) -> bool {
-        return (self.toBits() & 0x8000000000000000) != 0;
-    }
-
-    public func isSignPositive(&const self) -> bool {
-        return !self.isSignNegative();
-    }
-
-    public func abs(&const self) -> f64 {
-        return f64.fromBits(self.toBits() & 0x7FFFFFFFFFFFFFFF);
-    }
-
-    public func signum(&const self) -> f64 {
-        if (self.isNan()) {
-            return f64.NAN;
+extend bool {
+    public func toString(&const self) -> string {
+        if (self) {
+            return "true";
         }
-        if (self.isSignNegative()) {
-            return -1.0;
-        }
-        return 1.0;
-    }
-
-    public func min(&const self, other: f64) -> f64 {
-        if (other.isNan() || self < other) { return self; }
-        if (self.isNan()) { return other; }
-        return other;
-    }
-
-    public func max(&const self, other: f64) -> f64 {
-        if (other.isNan() || self > other) { return self; }
-        if (self.isNan()) { return other; }
-        return other;
-    }
-
-    public func clamp(&const self, lo: f64, hi: f64) -> f64 {
-        if (self < lo) { return lo; }
-        if (self > hi) { return hi; }
-        return self;
+        return "false";
     }
 }
 
@@ -1347,10 +1167,18 @@ extend char {
         }
         return self;
     }
+
+    public func toString(&const self) -> string {
+        var buf: array[u8, 4] = [0; 4];
+        const out: mut_slice[u8] = buf;
+        const len = encodeUtf8Scalar(self, out);
+        const view: slice[u8] = buf;
+        return __ink_string_from_utf8(view[0..len]);
+    }
 }
 
 // ============================================================================
-// Slot swap and dynamic heap arrays (docs/std/memory.md)
+// Slot swap and dynamic heap arrays (prelude exports)
 // ============================================================================
 
 template[T: type]
@@ -1370,6 +1198,9 @@ public func allocArray(len: usize) -> mut_slice[T] {
 
 template[T: type]
 public func allocArray(len: usize, initVal: T) -> mut_slice[T] {
+    comptime if (!isCopyConstructible(T)) ${
+        compileError("allocArray(len, initVal) requires a copy-constructible element type");
+    }
     const buf = __ink_raw_alloc_array[T](len);
     const base = buf.asMutPtr();
     for (var i: usize = 0; i < len; i += 1) {
@@ -1389,7 +1220,7 @@ public func freeArray(s: mut_slice[T]) -> void {
 }
 
 // ============================================================================
-// Pointer arithmetic extensions (docs/std/core.md)
+// Pointer arithmetic extensions
 // ============================================================================
 
 template[T: type]
@@ -1630,8 +1461,26 @@ extend mut_slice[T] {
         public func copyFrom(&self, src: slice[T]) -> void {
             coreAssert(self.len() == src.len());
             const n = self.len();
-            for (var i: usize = 0; i < n; i += 1) {
-                self.getUnchecked(i) = src.getUnchecked(i);
+            if (n == 0) {
+                return;
+            }
+            const dstAddr = ptrAddr(self.asPtr());
+            const srcAddr = ptrAddr(src.asPtr());
+            if (dstAddr == srcAddr) {
+                return;
+            }
+            comptime const elemSize: usize = typeInfo(T).size.value();
+            const spanBytes = n * elemSize;
+            if (dstAddr > srcAddr && dstAddr - srcAddr < spanBytes) {
+                var i = n;
+                while (i > 0) {
+                    i -= 1;
+                    self.getUnchecked(i) = src.getUnchecked(i);
+                }
+            } else {
+                for (var i: usize = 0; i < n; i += 1) {
+                    self.getUnchecked(i) = src.getUnchecked(i);
+                }
             }
         }
     }
@@ -1677,6 +1526,36 @@ extend array[T, N] {
     public func __contains__(&const self, item: &const T) -> bool {
         const s: slice[T] = self;
         return s.__contains__(item);
+    }
+
+    public func equals(&const self, other: slice[T]) -> bool {
+        const s: slice[T] = self;
+        return s.equals(other);
+    }
+
+    public func startsWith(&const self, prefix: slice[T]) -> bool {
+        const s: slice[T] = self;
+        return s.startsWith(prefix);
+    }
+
+    public func endsWith(&const self, suffix: slice[T]) -> bool {
+        const s: slice[T] = self;
+        return s.endsWith(suffix);
+    }
+
+    public func indexOf(&const self, item: &const T) -> optional[usize] {
+        const s: slice[T] = self;
+        return s.indexOf(item);
+    }
+
+    public func rindexOf(&const self, item: &const T) -> optional[usize] {
+        const s: slice[T] = self;
+        return s.rindexOf(item);
+    }
+
+    public func countOf(&const self, item: &const T) -> usize {
+        const s: slice[T] = self;
+        return s.countOf(item);
     }
 }
 
@@ -1778,9 +1657,29 @@ extend mut_slice[T] {
         return s.equals(other);
     }
 
+    public func startsWith(&const self, prefix: slice[T]) -> bool {
+        const s: slice[T] = self;
+        return s.startsWith(prefix);
+    }
+
+    public func endsWith(&const self, suffix: slice[T]) -> bool {
+        const s: slice[T] = self;
+        return s.endsWith(suffix);
+    }
+
     public func indexOf(&const self, item: &const T) -> optional[usize] {
         const s: slice[T] = self;
         return s.indexOf(item);
+    }
+
+    public func rindexOf(&const self, item: &const T) -> optional[usize] {
+        const s: slice[T] = self;
+        return s.rindexOf(item);
+    }
+
+    public func countOf(&const self, item: &const T) -> usize {
+        const s: slice[T] = self;
+        return s.countOf(item);
     }
 }
 
@@ -1803,8 +1702,24 @@ extend slice[T] {
     }
 }
 
+template[T: type] where (hasLt(T))
+extend mut_slice[T] {
+    public func binarySearch(&const self, target: &const T) -> Result[usize, usize] {
+        const s: slice[T] = self;
+        return s.binarySearch(target);
+    }
+}
+
+template[T: type, N: usize] where (hasLt(T))
+extend array[T, N] {
+    public func binarySearch(&const self, target: &const T) -> Result[usize, usize] {
+        const s: slice[T] = self;
+        return s.binarySearch(target);
+    }
+}
+
 // ============================================================================
-// Range types, range contains, and range iteration (docs/std/range.md)
+// Range types, range contains, and range iteration
 // ============================================================================
 
 template[T: type] where (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt || T == char)
@@ -1944,7 +1859,7 @@ extend RangeToInclusive[T] {
 }
 
 // ============================================================================
-// String extensions, CharIterator, CharIndicesIterator, UTF-8, and CString
+// String extensions, CharIterator, CharIndicesIterator, and UTF-8
 // ============================================================================
 
 public struct CharIterator {
@@ -2002,6 +1917,36 @@ public struct CharIndicesIterator {
     }
 }
 
+private func ensureU8Cap(buf: &mut_slice[u8], len: usize, extra: usize) -> void {
+    const needOpt = len.checkedAdd(extra);
+    if (!needOpt.hasValue()) {
+        trapCapacityOverflow();
+    }
+    const need = needOpt.value();
+    if (need <= buf.len()) {
+        return;
+    }
+    var newCap = buf.len();
+    if (newCap == 0) {
+        newCap = 32;
+    }
+    while (newCap < need) {
+        if (newCap > (usize.MAX >> 1)) {
+            newCap = need;
+            break;
+        }
+        newCap = newCap * 2;
+    }
+    const next = allocBuffer[u8](newCap);
+    if (len > 0) {
+        rtCoreMemCopy(next.asMutPtr(), buf.asPtr(), len);
+    }
+    if (buf.len() > 0) {
+        freeBuffer[u8](buf);
+    }
+    buf = next;
+}
+
 public func fromUtf8(bytes: slice[u8]) -> Result[string, Utf8Error] {
     const bad = findInvalidUtf8Byte(bytes);
     if (bad.hasValue()) {
@@ -2016,46 +1961,28 @@ public func fromUtf8Lossy(bytes: slice[u8]) -> string {
         return __ink_string_from_utf8(bytes);
     }
     const n = bytes.len();
-    var cap = n + 16;
-    var out = allocBuffer[u8](cap);
+    const initCap = n.saturatingAdd(16);
+    var out = allocBuffer[u8](initCap);
     var outLen: usize = 0;
     var pos: usize = 0;
     while (pos < n) {
         const decoded = decodeUtf8Scalar(bytes, pos);
         if (decoded.hasValue()) {
             const (_, step) = decoded.value();
-            if (outLen + step > cap) {
-                const newCap = (outLen + step) * 2;
-                const next = allocBuffer[u8](newCap);
-                for (var k: usize = 0; k < outLen; k += 1) {
-                    _ = new[next.asMutPtr().add(cast[isize](k))] u8(out[k]);
-                }
-                freeBuffer[u8](out);
-                out = next;
-                cap = newCap;
-            }
-            for (var k: usize = 0; k < step; k += 1) {
-                _ = new[out.asMutPtr().add(cast[isize](outLen + k))] u8(bytes[pos + k]);
-            }
+            ensureU8Cap(out, outLen, step);
+            rtCoreMemCopy(out.asMutPtr().add(cast[isize](outLen)), bytes.asPtr().add(cast[isize](pos)), step);
             outLen += step;
             pos += step;
         } else {
-            // Replacement character U+FFFD (EF BF BD).
-            if (outLen + 3 > cap) {
-                const newCap = (outLen + 3) * 2;
-                const next = allocBuffer[u8](newCap);
-                for (var k: usize = 0; k < outLen; k += 1) {
-                    _ = new[next.asMutPtr().add(cast[isize](k))] u8(out[k]);
-                }
-                freeBuffer[u8](out);
-                out = next;
-                cap = newCap;
-            }
-            _ = new[out.asMutPtr().add(cast[isize](outLen))] u8(0xEF);
-            _ = new[out.asMutPtr().add(cast[isize](outLen + 1))] u8(0xBF);
-            _ = new[out.asMutPtr().add(cast[isize](outLen + 2))] u8(0xBD);
+            // Unicode-standard maximal subpart replacement with U+FFFD (EF BF BD).
+            ensureU8Cap(out, outLen, 3);
+            const dst = out.asMutPtr().add(cast[isize](outLen));
+            _ = new[dst] u8(0xEF);
+            _ = new[dst.add(1)] u8(0xBF);
+            _ = new[dst.add(2)] u8(0xBD);
             outLen += 3;
-            pos += 1;
+            const badLen = utf8MaximalSubpartLen(bytes, pos);
+            pos += if (badLen == 0) cast[usize](1) else badLen;
         }
     }
     const view: slice[u8] = out;
@@ -2084,8 +2011,11 @@ extend string {
     public func sliceUtf8(&const self, start: usize, end: usize) -> Result[string, Utf8Error] {
         const b = self.bytes();
         const n = b.len();
-        if (start > end || end > n) {
-            return Result[string, Utf8Error].err(Utf8Error(if (start > n) n else end));
+        if (start > n || end > n) {
+            return Result[string, Utf8Error].err(Utf8Error(n));
+        }
+        if (start > end) {
+            return Result[string, Utf8Error].err(Utf8Error(start));
         }
         if (!isUtf8Boundary(b, start)) {
             return Result[string, Utf8Error].err(Utf8Error(start));
@@ -2310,14 +2240,16 @@ extend string {
         if (times == 1) {
             return self;
         }
-        const total = n * times;
+        const totalOpt = n.checkedMul(times);
+        if (!totalOpt.hasValue() || totalOpt.value() > cast[usize](isize.MAX)) {
+            trapCapacityOverflow();
+        }
+        const total = totalOpt.value();
         const buf = allocBuffer[u8](total);
         const dst = buf.asMutPtr();
+        const src = b.asPtr();
         for (var t: usize = 0; t < times; t += 1) {
-            const base = t * n;
-            for (var i: usize = 0; i < n; i += 1) {
-                _ = new[dst.add(cast[isize](base + i))] u8(b[i]);
-            }
+            rtCoreMemCopy(dst.add(cast[isize](t * n)), src, n);
         }
         const view: slice[u8] = buf;
         const out = __ink_string_from_utf8(view);
@@ -2340,116 +2272,5 @@ extend string {
 
     public func toString(&const self) -> string {
         return self;
-    }
-}
-
-#[noncopyable]
-public struct CString {
-    private var buffer: mut_slice[u8];
-
-    func __construct__(&self, buf: mut_slice[u8]) -> void {
-        self.buffer = buf;
-    }
-
-    public func asPtr(&const self) -> *const u8 {
-        return self.buffer.asPtr();
-    }
-
-    public func len(&const self) -> usize {
-        if (self.buffer.len() == 0) {
-            return 0;
-        }
-        return self.buffer.len() - 1;
-    }
-
-    public func asBytes(&const self) -> slice[u8] {
-        const n = self.len();
-        if (n == 0) {
-            return slice[u8].fromRawParts(nullptr, 0);
-        }
-        return slice[u8].fromRawParts(self.buffer.asPtr(), n);
-    }
-
-    public func __move_assign__(&self, other: &Self) -> void {
-        swap(self.buffer, other.buffer);
-    }
-
-    public func __deinit__(&self) -> void {
-        if (self.buffer.len() > 0) {
-            freeBuffer[u8](self.buffer);
-        }
-    }
-}
-
-public func tryCString(s: &const string) -> optional[CString] {
-    const bytes = s.bytes();
-    const n = bytes.len();
-    for (var i: usize = 0; i < n; i += 1) {
-        if (bytes[i] == 0) {
-            return optional[CString]();
-        }
-    }
-    if (n >= cast[usize](isize.MAX)) {
-        return optional[CString]();
-    }
-    const buf = allocBuffer[u8](n + 1);
-    const dst = buf.asMutPtr();
-    for (var i: usize = 0; i < n; i += 1) {
-        _ = new[dst.add(cast[isize](i))] u8(bytes[i]);
-    }
-    _ = new[dst.add(cast[isize](n))] u8(0);
-    return optional[CString](CString(buf));
-}
-
-// ============================================================================
-// Builtin toString() formatting extensions (docs/std/formatting.md)
-// ============================================================================
-
-comptime for (T in (i8, i16, i32, i64, isize, u8, u16, u32, u64, usize)) ${
-    extend T {
-        public func toString(&const self) -> string {
-            var buf: array[u8, 21] = [0; 21];
-            const out: mut_slice[u8] = buf;
-            comptime if (typeInfo(T).kind == TypeKind.Int) ${
-                const start = formatSignedDecimalBytes(cast[i64](self), out);
-                const view: slice[u8] = buf;
-                return __ink_string_from_utf8(view[start..21]);
-            } else ${
-                const start = formatUnsignedDecimalBytes(cast[u64](self), out);
-                const view: slice[u8] = buf;
-                return __ink_string_from_utf8(view[start..21]);
-            }
-        }
-    }
-}
-
-extend bool {
-    public func toString(&const self) -> string {
-        if (self) {
-            return "true";
-        }
-        return "false";
-    }
-}
-
-extend char {
-    public func toString(&const self) -> string {
-        var buf: array[u8, 4] = [0; 4];
-        const out: mut_slice[u8] = buf;
-        const len = encodeUtf8Scalar(self, out);
-        const view: slice[u8] = buf;
-        return __ink_string_from_utf8(view[0..len]);
-    }
-}
-
-extend f32 {
-    public func toString(&const self) -> string {
-        return __ink_float_to_string[f32](self);
-    }
-}
-
-extend f64 {
-    public func toString(&const self) -> string {
-        return __ink_float_to_string[f64](self);
     }
 }

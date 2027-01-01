@@ -1,19 +1,17 @@
 #include "ink/runtime/runtime.h"
+#include "pal_internal.h"
 #include "pal_utf.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include <winioctl.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -52,35 +50,58 @@ typedef struct InkFsMetadata
         uint32_t Pad2;
 } InkFsMetadata;
 
-static void setFsErr(int32_t* OutErr, int32_t Code)
-{
-    if (OutErr != NULL)
-    {
-        *OutErr = Code;
-    }
-}
+_Static_assert(sizeof(InkFsMetadata) == 64U, "InkFsMetadata size must match std.fs.RawFsMetadata (64 bytes)");
+_Static_assert(offsetof(InkFsMetadata, Size) == 0U, "InkFsMetadata.Size offset");
+_Static_assert(offsetof(InkFsMetadata, FileType) == 8U, "InkFsMetadata.FileType offset");
+_Static_assert(offsetof(InkFsMetadata, Readonly) == 12U, "InkFsMetadata.Readonly offset");
+_Static_assert(offsetof(InkFsMetadata, ModifiedSecs) == 16U, "InkFsMetadata.ModifiedSecs offset");
+_Static_assert(offsetof(InkFsMetadata, ModifiedNanos) == 24U, "InkFsMetadata.ModifiedNanos offset");
+_Static_assert(offsetof(InkFsMetadata, CreatedSecs) == 32U, "InkFsMetadata.CreatedSecs offset");
+_Static_assert(offsetof(InkFsMetadata, CreatedNanos) == 40U, "InkFsMetadata.CreatedNanos offset");
+_Static_assert(offsetof(InkFsMetadata, AccessedSecs) == 48U, "InkFsMetadata.AccessedSecs offset");
+_Static_assert(offsetof(InkFsMetadata, AccessedNanos) == 56U, "InkFsMetadata.AccessedNanos offset");
 
 #if defined(_WIN32)
-static void filetimeToUnix(FILETIME Ft, int64_t* OutSecs, uint32_t* OutNanos)
+// Mirrors WinNT REPARSE_DATA_BUFFER (unavailable without the Windows DDK).
+typedef struct InkWinReparseDataBuffer
 {
-    const uint64_t Ticks = ((uint64_t)Ft.dwHighDateTime << 32U) | (uint64_t)Ft.dwLowDateTime;
-    const uint64_t UnixEpochTicks = 116444736000000000ULL;
-    if (Ticks >= UnixEpochTicks)
-    {
-        const uint64_t Delta = Ticks - UnixEpochTicks;
-        *OutSecs = (int64_t)(Delta / 10000000ULL);
-        *OutNanos = (uint32_t)((Delta % 10000000ULL) * 100ULL);
-    }
-    else
-    {
-        *OutSecs = 0;
-        *OutNanos = 0U;
-    }
+        ULONG ReparseTag;
+        USHORT ReparseDataLength;
+        USHORT Reserved;
+        union
+        {
+                struct
+                {
+                        USHORT SubstituteNameOffset;
+                        USHORT SubstituteNameLength;
+                        USHORT PrintNameOffset;
+                        USHORT PrintNameLength;
+                        ULONG Flags;
+                        WCHAR PathBuffer[1];
+                } SymbolicLinkReparseBuffer;
+                struct
+                {
+                        USHORT SubstituteNameOffset;
+                        USHORT SubstituteNameLength;
+                        USHORT PrintNameOffset;
+                        USHORT PrintNameLength;
+                        WCHAR PathBuffer[1];
+                } MountPointReparseBuffer;
+                struct
+                {
+                        UCHAR DataBuffer[1];
+                } GenericReparseBuffer;
+        } Data;
+} InkWinReparseDataBuffer;
+
+static bool winIsSymlinkReparseTag(DWORD Tag)
+{
+    return Tag == IO_REPARSE_TAG_SYMLINK || Tag == IO_REPARSE_TAG_MOUNT_POINT;
 }
 
-static uint32_t winAttrToFileType(DWORD Attr)
+static uint32_t winAttrTagToFileType(DWORD Attr, DWORD ReparseTag)
 {
-    if ((Attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
+    if ((Attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0U && winIsSymlinkReparseTag(ReparseTag))
     {
         return INK_FS_TYPE_SYMLINK;
     }
@@ -90,18 +111,218 @@ static uint32_t winAttrToFileType(DWORD Attr)
     }
     return INK_FS_TYPE_FILE;
 }
+
+static DWORD winQueryReparseTag(const wchar_t* WidePath)
+{
+    WIN32_FIND_DATAW FindData;
+    HANDLE Find = FindFirstFileW(WidePath, &FindData);
+    if (Find == INVALID_HANDLE_VALUE)
+    {
+        return 0U;
+    }
+    FindClose(Find);
+    return FindData.dwReserved0;
+}
+
+static void fillWinMetaFromHandleInfo(const BY_HANDLE_FILE_INFORMATION* Info, InkFsMetadata* Meta)
+{
+    Meta->Size = ((uint64_t)Info->nFileSizeHigh << 32U) | (uint64_t)Info->nFileSizeLow;
+    Meta->FileType = (Info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U ? INK_FS_TYPE_DIR : INK_FS_TYPE_FILE;
+    Meta->Readonly = (Info->dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U ? 1U : 0U;
+    palFiletimeToUnix(Info->ftLastWriteTime, &Meta->ModifiedSecs, &Meta->ModifiedNanos);
+    palFiletimeToUnix(Info->ftCreationTime, &Meta->CreatedSecs, &Meta->CreatedNanos);
+    palFiletimeToUnix(Info->ftLastAccessTime, &Meta->AccessedSecs, &Meta->AccessedNanos);
+}
+
+static void fillWinMetaFromAttrData(const WIN32_FILE_ATTRIBUTE_DATA* AttrData, DWORD ReparseTag, InkFsMetadata* Meta)
+{
+    Meta->Size = ((uint64_t)AttrData->nFileSizeHigh << 32U) | (uint64_t)AttrData->nFileSizeLow;
+    Meta->FileType = winAttrTagToFileType(AttrData->dwFileAttributes, ReparseTag);
+    Meta->Readonly = (AttrData->dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U ? 1U : 0U;
+    palFiletimeToUnix(AttrData->ftLastWriteTime, &Meta->ModifiedSecs, &Meta->ModifiedNanos);
+    palFiletimeToUnix(AttrData->ftCreationTime, &Meta->CreatedSecs, &Meta->CreatedNanos);
+    palFiletimeToUnix(AttrData->ftLastAccessTime, &Meta->AccessedSecs, &Meta->AccessedNanos);
+}
+
+static int32_t winSinglePathOp(const uint8_t* PathPtr, size_t PathLen, BOOL (*Op)(const wchar_t*), int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (PathPtr == NULL || PathLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
+    if (Wide == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    const BOOL Ok = Op(Wide);
+    const DWORD Err = Ok ? 0U : GetLastError();
+    free(Wide);
+    if (!Ok)
+    {
+        palSetErr(OutErr, (int32_t)Err);
+        return -1;
+    }
+    return 0;
+}
+
+static BOOL winCreateDirOp(const wchar_t* Path)
+{
+    return CreateDirectoryW(Path, NULL);
+}
+
+static int32_t winTwoPathOp(const uint8_t* FirstPtr, size_t FirstLen, const uint8_t* SecondPtr, size_t SecondLen, BOOL (*Op)(const wchar_t*, const wchar_t*), int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (FirstPtr == NULL || FirstLen == 0U || SecondPtr == NULL || SecondLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    wchar_t* FirstW = palUtf8ToWideAlloc(FirstPtr, FirstLen);
+    wchar_t* SecondW = palUtf8ToWideAlloc(SecondPtr, SecondLen);
+    if (FirstW == NULL || SecondW == NULL)
+    {
+        free(FirstW);
+        free(SecondW);
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    const BOOL Ok = Op(FirstW, SecondW);
+    const DWORD Err = Ok ? 0U : GetLastError();
+    free(FirstW);
+    free(SecondW);
+    if (!Ok)
+    {
+        palSetErr(OutErr, (int32_t)Err);
+        return -1;
+    }
+    return 0;
+}
+
+static BOOL winMoveReplaceOp(const wchar_t* OldW, const wchar_t* NewW)
+{
+    return MoveFileExW(OldW, NewW, MOVEFILE_REPLACE_EXISTING);
+}
+
+static BOOL winCopyOverwriteOp(const wchar_t* SrcW, const wchar_t* DstW)
+{
+    return CopyFileW(SrcW, DstW, FALSE);
+}
+
+static BOOL winHardLinkOp(const wchar_t* SrcW, const wchar_t* DstW)
+{
+    return CreateHardLinkW(DstW, SrcW, NULL);
+}
+#else
+static uint32_t posixModeToFileType(mode_t Mode)
+{
+    if (S_ISLNK(Mode))
+    {
+        return INK_FS_TYPE_SYMLINK;
+    }
+    if (S_ISDIR(Mode))
+    {
+        return INK_FS_TYPE_DIR;
+    }
+    if (S_ISREG(Mode))
+    {
+        return INK_FS_TYPE_FILE;
+    }
+    return INK_FS_TYPE_OTHER;
+}
+
+static void fillPosixMetaFromStat(const struct stat* St, InkFsMetadata* Meta)
+{
+    Meta->Size = St->st_size >= 0 ? (uint64_t)St->st_size : 0ULL;
+    Meta->FileType = posixModeToFileType(St->st_mode);
+    Meta->Readonly = (St->st_mode & 0222) == 0 ? 1U : 0U;
+#if defined(__APPLE__)
+    Meta->ModifiedSecs = (int64_t)St->st_mtimespec.tv_sec;
+    Meta->ModifiedNanos = (uint32_t)St->st_mtimespec.tv_nsec;
+    Meta->CreatedSecs = (int64_t)St->st_birthtimespec.tv_sec;
+    Meta->CreatedNanos = (uint32_t)St->st_birthtimespec.tv_nsec;
+    Meta->AccessedSecs = (int64_t)St->st_atimespec.tv_sec;
+    Meta->AccessedNanos = (uint32_t)St->st_atimespec.tv_nsec;
+#else
+    Meta->ModifiedSecs = (int64_t)St->st_mtim.tv_sec;
+    Meta->ModifiedNanos = (uint32_t)St->st_mtim.tv_nsec;
+    Meta->CreatedSecs = 0;
+    Meta->CreatedNanos = 0U;
+    Meta->AccessedSecs = (int64_t)St->st_atim.tv_sec;
+    Meta->AccessedNanos = (uint32_t)St->st_atim.tv_nsec;
+#endif
+}
+
+static int32_t posixSinglePathOp(const uint8_t* PathPtr, size_t PathLen, int (*Op)(const char*), int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (PathPtr == NULL || PathLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
+    if (Path == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    const int Res = Op(Path);
+    const int SavedErr = Res != 0 ? errno : 0;
+    free(Path);
+    if (Res != 0)
+    {
+        palSetErr(OutErr, SavedErr);
+        return -1;
+    }
+    return 0;
+}
+
+static int posixMkdirOp(const char* Path)
+{
+    return mkdir(Path, 0777);
+}
+
+static int32_t posixTwoPathOp(const uint8_t* FirstPtr, size_t FirstLen, const uint8_t* SecondPtr, size_t SecondLen, int (*Op)(const char*, const char*), int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (FirstPtr == NULL || FirstLen == 0U || SecondPtr == NULL || SecondLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    char* FirstP = palUtf8ToCStrAlloc(FirstPtr, FirstLen);
+    char* SecondP = palUtf8ToCStrAlloc(SecondPtr, SecondLen);
+    if (FirstP == NULL || SecondP == NULL)
+    {
+        free(FirstP);
+        free(SecondP);
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    const int Res = Op(FirstP, SecondP);
+    const int SavedErr = Res != 0 ? errno : 0;
+    free(FirstP);
+    free(SecondP);
+    if (Res != 0)
+    {
+        palSetErr(OutErr, SavedErr);
+        return -1;
+    }
+    return 0;
+}
 #endif
 
 int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, uint32_t Mode, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (PathPtr == NULL || PathLen == 0U)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-#else
-        setFsErr(OutErr, EINVAL);
-#endif
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
 #if defined(_WIN32)
@@ -109,7 +330,7 @@ int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, ui
     wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
     if (Wide == NULL)
     {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     DWORD Access = 0U;
@@ -117,9 +338,13 @@ int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, ui
     {
         Access |= GENERIC_READ;
     }
-    if ((Flags & INK_FS_OPEN_APPEND) != 0U)
+    if ((Flags & INK_FS_OPEN_TRUNCATE) != 0U)
     {
-        Access |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES;
+        Access |= GENERIC_WRITE;
+    }
+    else if ((Flags & INK_FS_OPEN_APPEND) != 0U)
+    {
+        Access |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
     }
     else if ((Flags & INK_FS_OPEN_WRITE) != 0U)
     {
@@ -148,20 +373,20 @@ int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, ui
     free(Wide);
     if (Handle == INVALID_HANDLE_VALUE)
     {
-        setFsErr(OutErr, (int32_t)Err);
+        palSetErr(OutErr, (int32_t)Err);
         return -1;
     }
-    return (int64_t)(intptr_t)Handle;
+    return palHandleToI64(Handle);
 #else
     char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
     if (Path == NULL)
     {
-        setFsErr(OutErr, EINVAL);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     int OpenFlags = 0;
     const bool WantRead = (Flags & INK_FS_OPEN_READ) != 0U;
-    const bool WantWrite = (Flags & INK_FS_OPEN_WRITE) != 0U || (Flags & INK_FS_OPEN_APPEND) != 0U;
+    const bool WantWrite = (Flags & INK_FS_OPEN_WRITE) != 0U || (Flags & INK_FS_OPEN_APPEND) != 0U || (Flags & INK_FS_OPEN_TRUNCATE) != 0U;
     if (WantRead && WantWrite)
     {
         OpenFlags = O_RDWR;
@@ -190,6 +415,9 @@ int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, ui
     {
         OpenFlags |= O_TRUNC;
     }
+#ifdef O_CLOEXEC
+    OpenFlags |= O_CLOEXEC;
+#endif
     const mode_t Perm = Mode == 0U ? 0666 : (mode_t)Mode;
     int Fd = -1;
     do
@@ -200,32 +428,35 @@ int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, ui
     free(Path);
     if (Fd < 0)
     {
-        setFsErr(OutErr, SavedErr);
+        palSetErr(OutErr, SavedErr);
         return -1;
     }
+#ifndef O_CLOEXEC
+    palSetCloexec(Fd);
+#endif
     return (int64_t)Fd;
 #endif
 }
 
 int32_t __ink_fs_close(int64_t Handle, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Handle < 0)
     {
         return 0;
     }
 #if defined(_WIN32)
-    HANDLE WinHandle = (HANDLE)(intptr_t)Handle;
+    HANDLE WinHandle = palI64ToHandle(Handle);
     if (!CloseHandle(WinHandle))
     {
-        setFsErr(OutErr, (int32_t)GetLastError());
+        palSetErr(OutErr, (int32_t)GetLastError());
         return -1;
     }
     return 0;
 #else
     if (close((int)Handle) != 0)
     {
-        setFsErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     return 0;
@@ -234,155 +465,92 @@ int32_t __ink_fs_close(int64_t Handle, int32_t* OutErr)
 
 ptrdiff_t __ink_fs_read(int64_t Handle, uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Len == 0U)
     {
         return 0;
     }
-    if (Handle < 0 || Buf == NULL)
+    if (Handle < 0)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_HANDLE);
-#else
-        setFsErr(OutErr, EBADF);
-#endif
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
 #if defined(_WIN32)
-    const DWORD Chunk = Len > 0x7FFFFFFFU ? 0x7FFFFFFFU : (DWORD)Len;
-    DWORD ReadBytes = 0U;
-    if (!ReadFile((HANDLE)(intptr_t)Handle, Buf, Chunk, &ReadBytes, NULL))
-    {
-        const DWORD Err = GetLastError();
-        if (Err == ERROR_BROKEN_PIPE || Err == ERROR_HANDLE_EOF)
-        {
-            return 0;
-        }
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return (ptrdiff_t)ReadBytes;
+    return palReadWinHandle(palI64ToHandle(Handle), Buf, Len, OutErr);
 #else
-    for (;;)
-    {
-        const ssize_t Res = read((int)Handle, Buf, Len);
-        if (Res < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            setFsErr(OutErr, errno);
-            return -1;
-        }
-        return (ptrdiff_t)Res;
-    }
+    return palReadPosixFd((int)Handle, Buf, Len, OutErr);
 #endif
 }
 
 ptrdiff_t __ink_fs_write(int64_t Handle, const uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Len == 0U)
     {
         return 0;
     }
-    if (Handle < 0 || Buf == NULL)
+    if (Handle < 0)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_HANDLE);
-#else
-        setFsErr(OutErr, EBADF);
-#endif
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
 #if defined(_WIN32)
-    const DWORD Chunk = Len > 0x7FFFFFFFU ? 0x7FFFFFFFU : (DWORD)Len;
-    DWORD Written = 0U;
-    if (!WriteFile((HANDLE)(intptr_t)Handle, Buf, Chunk, &Written, NULL))
-    {
-        setFsErr(OutErr, (int32_t)GetLastError());
-        return -1;
-    }
-    return (ptrdiff_t)Written;
+    return palWriteWinHandle(palI64ToHandle(Handle), Buf, Len, OutErr);
 #else
-    for (;;)
-    {
-        const ssize_t Res = write((int)Handle, Buf, Len);
-        if (Res < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            setFsErr(OutErr, errno);
-            return -1;
-        }
-        return (ptrdiff_t)Res;
-    }
+    return palWritePosixFd((int)Handle, Buf, Len, OutErr);
 #endif
 }
 
 int64_t __ink_fs_seek(int64_t Handle, int64_t Offset, uint32_t Whence, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
-    if (Handle < 0 || Whence > 2U)
+    palSetErr(OutErr, 0);
+    if (Handle < 0 || Whence > INK_SEEK_END)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-#else
-        setFsErr(OutErr, EINVAL);
-#endif
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
 #if defined(_WIN32)
-    const DWORD Method = Whence == 0U ? FILE_BEGIN : (Whence == 1U ? FILE_CURRENT : FILE_END);
+    const DWORD Method = Whence == INK_SEEK_START ? FILE_BEGIN : (Whence == INK_SEEK_CURRENT ? FILE_CURRENT : FILE_END);
     LARGE_INTEGER Dist;
     Dist.QuadPart = Offset;
     LARGE_INTEGER Pos;
     Pos.QuadPart = 0;
-    if (!SetFilePointerEx((HANDLE)(intptr_t)Handle, Dist, &Pos, Method))
+    if (!SetFilePointerEx(palI64ToHandle(Handle), Dist, &Pos, Method))
     {
-        setFsErr(OutErr, (int32_t)GetLastError());
+        palSetErr(OutErr, (int32_t)GetLastError());
         return -1;
     }
     return (int64_t)Pos.QuadPart;
 #else
-    const int PosixWhence = Whence == 0U ? SEEK_SET : (Whence == 1U ? SEEK_CUR : SEEK_END);
+    const int PosixWhence = Whence == INK_SEEK_START ? SEEK_SET : (Whence == INK_SEEK_CURRENT ? SEEK_CUR : SEEK_END);
+    if ((int64_t)(off_t)Offset != Offset)
+    {
+        palSetErr(OutErr, EOVERFLOW);
+        return -1;
+    }
     const off_t Pos = lseek((int)Handle, (off_t)Offset, PosixWhence);
     if (Pos == (off_t)-1)
     {
-        setFsErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     return (int64_t)Pos;
 #endif
 }
 
-int32_t __ink_fs_flush(int64_t Handle, int32_t* OutErr)
-{
-    setFsErr(OutErr, 0);
-    (void)Handle;
-    return 0;
-}
-
 int32_t __ink_fs_sync(int64_t Handle, uint8_t DataOnly, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Handle < 0)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_HANDLE);
-#else
-        setFsErr(OutErr, EBADF);
-#endif
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
 #if defined(_WIN32)
     (void)DataOnly;
-    if (!FlushFileBuffers((HANDLE)(intptr_t)Handle))
+    if (!FlushFileBuffers(palI64ToHandle(Handle)))
     {
-        setFsErr(OutErr, (int32_t)GetLastError());
+        palSetErr(OutErr, (int32_t)GetLastError());
         return -1;
     }
     return 0;
@@ -396,7 +564,7 @@ int32_t __ink_fs_sync(int64_t Handle, uint8_t DataOnly, int32_t* OutErr)
 #endif
     if (Res != 0)
     {
-        setFsErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     return 0;
@@ -405,26 +573,32 @@ int32_t __ink_fs_sync(int64_t Handle, uint8_t DataOnly, int32_t* OutErr)
 
 int32_t __ink_fs_set_len(int64_t Handle, uint64_t Size, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Handle < 0)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_HANDLE);
-#else
-        setFsErr(OutErr, EBADF);
-#endif
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
 #if defined(_WIN32)
+    if (Size > (uint64_t)INT64_MAX)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
     FILE_END_OF_FILE_INFO Info;
     Info.EndOfFile.QuadPart = (LONGLONG)Size;
-    if (!SetFileInformationByHandle((HANDLE)(intptr_t)Handle, FileEndOfFileInfo, &Info, (DWORD)sizeof(Info)))
+    if (!SetFileInformationByHandle(palI64ToHandle(Handle), FileEndOfFileInfo, &Info, (DWORD)sizeof(Info)))
     {
-        setFsErr(OutErr, (int32_t)GetLastError());
+        palSetErr(OutErr, (int32_t)GetLastError());
         return -1;
     }
     return 0;
 #else
+    if (Size > (uint64_t)INT64_MAX || (uint64_t)(off_t)Size != Size)
+    {
+        palSetErr(OutErr, EINVAL);
+        return -1;
+    }
     int Res = 0;
     do
     {
@@ -432,7 +606,7 @@ int32_t __ink_fs_set_len(int64_t Handle, uint64_t Size, int32_t* OutErr)
     } while (Res != 0 && errno == EINTR);
     if (Res != 0)
     {
-        setFsErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     return 0;
@@ -441,14 +615,10 @@ int32_t __ink_fs_set_len(int64_t Handle, uint64_t Size, int32_t* OutErr)
 
 int32_t __ink_fs_stat(const uint8_t* PathPtr, size_t PathLen, uint8_t FollowLinks, void* OutMetaRaw, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (PathPtr == NULL || PathLen == 0U || OutMetaRaw == NULL)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-#else
-        setFsErr(OutErr, EINVAL);
-#endif
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     InkFsMetadata* Meta = (InkFsMetadata*)OutMetaRaw;
@@ -457,7 +627,7 @@ int32_t __ink_fs_stat(const uint8_t* PathPtr, size_t PathLen, uint8_t FollowLink
     wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
     if (Wide == NULL)
     {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     if (FollowLinks != 0U)
@@ -472,139 +642,102 @@ int32_t __ink_fs_stat(const uint8_t* PathPtr, size_t PathLen, uint8_t FollowLink
             free(Wide);
             if (!Ok)
             {
-                setFsErr(OutErr, (int32_t)Err);
+                palSetErr(OutErr, (int32_t)Err);
                 return -1;
             }
-            Meta->Size = ((uint64_t)Info.nFileSizeHigh << 32U) | (uint64_t)Info.nFileSizeLow;
-            Meta->FileType = (Info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U ? INK_FS_TYPE_DIR : INK_FS_TYPE_FILE;
-            Meta->Readonly = (Info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U ? 1U : 0U;
-            filetimeToUnix(Info.ftLastWriteTime, &Meta->ModifiedSecs, &Meta->ModifiedNanos);
-            filetimeToUnix(Info.ftCreationTime, &Meta->CreatedSecs, &Meta->CreatedNanos);
-            filetimeToUnix(Info.ftLastAccessTime, &Meta->AccessedSecs, &Meta->AccessedNanos);
+            fillWinMetaFromHandleInfo(&Info, Meta);
             return 0;
+        }
+        const DWORD OpenErr = GetLastError();
+        // Do not mask missing targets or dangling symlinks with lstat-style GetFileAttributesExW.
+        if (OpenErr != ERROR_ACCESS_DENIED && OpenErr != ERROR_SHARING_VIOLATION && OpenErr != ERROR_CANT_ACCESS_FILE)
+        {
+            free(Wide);
+            palSetErr(OutErr, (int32_t)OpenErr);
+            return -1;
         }
     }
     WIN32_FILE_ATTRIBUTE_DATA AttrData;
     const BOOL Ok = GetFileAttributesExW(Wide, GetFileExInfoStandard, &AttrData);
     const DWORD Err = Ok ? 0U : GetLastError();
-    free(Wide);
     if (!Ok)
     {
-        setFsErr(OutErr, (int32_t)Err);
+        free(Wide);
+        palSetErr(OutErr, (int32_t)Err);
         return -1;
     }
-    Meta->Size = ((uint64_t)AttrData.nFileSizeHigh << 32U) | (uint64_t)AttrData.nFileSizeLow;
-    Meta->FileType = winAttrToFileType(AttrData.dwFileAttributes);
-    Meta->Readonly = (AttrData.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U ? 1U : 0U;
-    filetimeToUnix(AttrData.ftLastWriteTime, &Meta->ModifiedSecs, &Meta->ModifiedNanos);
-    filetimeToUnix(AttrData.ftCreationTime, &Meta->CreatedSecs, &Meta->CreatedNanos);
-    filetimeToUnix(AttrData.ftLastAccessTime, &Meta->AccessedSecs, &Meta->AccessedNanos);
+    DWORD Tag = 0U;
+    if ((AttrData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
+    {
+        Tag = winQueryReparseTag(Wide);
+    }
+    free(Wide);
+    fillWinMetaFromAttrData(&AttrData, Tag, Meta);
     return 0;
 #else
     char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
     if (Path == NULL)
     {
-        setFsErr(OutErr, EINVAL);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     struct stat St;
     const int Res = FollowLinks != 0U ? stat(Path, &St) : lstat(Path, &St);
     const int SavedErr = Res != 0 ? errno : 0;
-    free(Path);
     if (Res != 0)
     {
-        setFsErr(OutErr, SavedErr);
+        free(Path);
+        palSetErr(OutErr, SavedErr);
         return -1;
     }
-    Meta->Size = (uint64_t)St.st_size;
-    if (S_ISLNK(St.st_mode))
+    fillPosixMetaFromStat(&St, Meta);
+#if defined(__linux__) && defined(STATX_BTIME)
+    struct statx Stx;
+    if (statx(AT_FDCWD, Path, FollowLinks != 0U ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BTIME, &Stx) == 0 && (Stx.stx_mask & STATX_BTIME) != 0U)
     {
-        Meta->FileType = INK_FS_TYPE_SYMLINK;
+        Meta->CreatedSecs = (int64_t)Stx.stx_btime.tv_sec;
+        Meta->CreatedNanos = (uint32_t)Stx.stx_btime.tv_nsec;
     }
-    else if (S_ISDIR(St.st_mode))
-    {
-        Meta->FileType = INK_FS_TYPE_DIR;
-    }
-    else if (S_ISREG(St.st_mode))
-    {
-        Meta->FileType = INK_FS_TYPE_FILE;
-    }
-    else
-    {
-        Meta->FileType = INK_FS_TYPE_OTHER;
-    }
-    Meta->Readonly = (St.st_mode & 0222) == 0 ? 1U : 0U;
-#if defined(__APPLE__)
-    Meta->ModifiedSecs = (int64_t)St.st_mtimespec.tv_sec;
-    Meta->ModifiedNanos = (uint32_t)St.st_mtimespec.tv_nsec;
-    Meta->CreatedSecs = (int64_t)St.st_birthtimespec.tv_sec;
-    Meta->CreatedNanos = (uint32_t)St.st_birthtimespec.tv_nsec;
-    Meta->AccessedSecs = (int64_t)St.st_atimespec.tv_sec;
-    Meta->AccessedNanos = (uint32_t)St.st_atimespec.tv_nsec;
-#else
-    Meta->ModifiedSecs = (int64_t)St.st_mtim.tv_sec;
-    Meta->ModifiedNanos = (uint32_t)St.st_mtim.tv_nsec;
-    Meta->CreatedSecs = (int64_t)St.st_ctim.tv_sec;
-    Meta->CreatedNanos = (uint32_t)St.st_ctim.tv_nsec;
-    Meta->AccessedSecs = (int64_t)St.st_atim.tv_sec;
-    Meta->AccessedNanos = (uint32_t)St.st_atim.tv_nsec;
 #endif
+    free(Path);
     return 0;
 #endif
 }
 
 int32_t __ink_fs_fstat(int64_t Handle, void* OutMetaRaw, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Handle < 0 || OutMetaRaw == NULL)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_HANDLE);
-#else
-        setFsErr(OutErr, EBADF);
-#endif
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
     InkFsMetadata* Meta = (InkFsMetadata*)OutMetaRaw;
     memset(Meta, 0, sizeof(*Meta));
 #if defined(_WIN32)
     BY_HANDLE_FILE_INFORMATION Info;
-    if (!GetFileInformationByHandle((HANDLE)(intptr_t)Handle, &Info))
+    if (!GetFileInformationByHandle(palI64ToHandle(Handle), &Info))
     {
-        setFsErr(OutErr, (int32_t)GetLastError());
+        palSetErr(OutErr, (int32_t)GetLastError());
         return -1;
     }
-    Meta->Size = ((uint64_t)Info.nFileSizeHigh << 32U) | (uint64_t)Info.nFileSizeLow;
-    Meta->FileType = (Info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U ? INK_FS_TYPE_DIR : INK_FS_TYPE_FILE;
-    Meta->Readonly = (Info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U ? 1U : 0U;
-    filetimeToUnix(Info.ftLastWriteTime, &Meta->ModifiedSecs, &Meta->ModifiedNanos);
-    filetimeToUnix(Info.ftCreationTime, &Meta->CreatedSecs, &Meta->CreatedNanos);
-    filetimeToUnix(Info.ftLastAccessTime, &Meta->AccessedSecs, &Meta->AccessedNanos);
+    fillWinMetaFromHandleInfo(&Info, Meta);
     return 0;
 #else
     struct stat St;
     if (fstat((int)Handle, &St) != 0)
     {
-        setFsErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
-    Meta->Size = (uint64_t)St.st_size;
-    Meta->FileType = S_ISDIR(St.st_mode) ? INK_FS_TYPE_DIR : (S_ISREG(St.st_mode) ? INK_FS_TYPE_FILE : INK_FS_TYPE_OTHER);
-    Meta->Readonly = (St.st_mode & 0222) == 0 ? 1U : 0U;
-#if defined(__APPLE__)
-    Meta->ModifiedSecs = (int64_t)St.st_mtimespec.tv_sec;
-    Meta->ModifiedNanos = (uint32_t)St.st_mtimespec.tv_nsec;
-    Meta->CreatedSecs = (int64_t)St.st_birthtimespec.tv_sec;
-    Meta->CreatedNanos = (uint32_t)St.st_birthtimespec.tv_nsec;
-    Meta->AccessedSecs = (int64_t)St.st_atimespec.tv_sec;
-    Meta->AccessedNanos = (uint32_t)St.st_atimespec.tv_nsec;
-#else
-    Meta->ModifiedSecs = (int64_t)St.st_mtim.tv_sec;
-    Meta->ModifiedNanos = (uint32_t)St.st_mtim.tv_nsec;
-    Meta->CreatedSecs = (int64_t)St.st_ctim.tv_sec;
-    Meta->CreatedNanos = (uint32_t)St.st_ctim.tv_nsec;
-    Meta->AccessedSecs = (int64_t)St.st_atim.tv_sec;
-    Meta->AccessedNanos = (uint32_t)St.st_atim.tv_nsec;
+    fillPosixMetaFromStat(&St, Meta);
+#if defined(__linux__) && defined(STATX_BTIME) && defined(AT_EMPTY_PATH)
+    struct statx Stx;
+    if (statx((int)Handle, "", AT_EMPTY_PATH, STATX_BTIME, &Stx) == 0 && (Stx.stx_mask & STATX_BTIME) != 0U)
+    {
+        Meta->CreatedSecs = (int64_t)Stx.stx_btime.tv_sec;
+        Meta->CreatedNanos = (uint32_t)Stx.stx_btime.tv_nsec;
+    }
 #endif
     return 0;
 #endif
@@ -612,200 +745,89 @@ int32_t __ink_fs_fstat(int64_t Handle, void* OutMetaRaw, int32_t* OutErr)
 
 int32_t __ink_fs_mkdir(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
 #if defined(_WIN32)
-    wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
-    if (Wide == NULL)
-    {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return -1;
-    }
-    const BOOL Ok = CreateDirectoryW(Wide, NULL);
-    const DWORD Err = Ok ? 0U : GetLastError();
-    free(Wide);
-    if (!Ok)
-    {
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return 0;
+    return winSinglePathOp(PathPtr, PathLen, winCreateDirOp, OutErr);
 #else
-    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
-    if (Path == NULL)
-    {
-        setFsErr(OutErr, EINVAL);
-        return -1;
-    }
-    const int Res = mkdir(Path, 0777);
-    const int SavedErr = Res != 0 ? errno : 0;
-    free(Path);
-    if (Res != 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return -1;
-    }
-    return 0;
+    return posixSinglePathOp(PathPtr, PathLen, posixMkdirOp, OutErr);
 #endif
 }
 
 int32_t __ink_fs_remove_file(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
 #if defined(_WIN32)
-    wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
-    if (Wide == NULL)
-    {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return -1;
-    }
-    const BOOL Ok = DeleteFileW(Wide);
-    const DWORD Err = Ok ? 0U : GetLastError();
-    free(Wide);
-    if (!Ok)
-    {
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return 0;
+    return winSinglePathOp(PathPtr, PathLen, DeleteFileW, OutErr);
 #else
-    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
-    if (Path == NULL)
-    {
-        setFsErr(OutErr, EINVAL);
-        return -1;
-    }
-    const int Res = unlink(Path);
-    const int SavedErr = Res != 0 ? errno : 0;
-    free(Path);
-    if (Res != 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return -1;
-    }
-    return 0;
+    return posixSinglePathOp(PathPtr, PathLen, unlink, OutErr);
 #endif
 }
 
 int32_t __ink_fs_remove_dir(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
 #if defined(_WIN32)
-    wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
-    if (Wide == NULL)
-    {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return -1;
-    }
-    const BOOL Ok = RemoveDirectoryW(Wide);
-    const DWORD Err = Ok ? 0U : GetLastError();
-    free(Wide);
-    if (!Ok)
-    {
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return 0;
+    return winSinglePathOp(PathPtr, PathLen, RemoveDirectoryW, OutErr);
 #else
-    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
-    if (Path == NULL)
-    {
-        setFsErr(OutErr, EINVAL);
-        return -1;
-    }
-    const int Res = rmdir(Path);
-    const int SavedErr = Res != 0 ? errno : 0;
-    free(Path);
-    if (Res != 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return -1;
-    }
-    return 0;
+    return posixSinglePathOp(PathPtr, PathLen, rmdir, OutErr);
 #endif
 }
 
 int32_t __ink_fs_rename(const uint8_t* OldPtr, size_t OldLen, const uint8_t* NewPtr, size_t NewLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
 #if defined(_WIN32)
-    wchar_t* OldW = palUtf8ToWideAlloc(OldPtr, OldLen);
-    wchar_t* NewW = palUtf8ToWideAlloc(NewPtr, NewLen);
-    if (OldW == NULL || NewW == NULL)
-    {
-        free(OldW);
-        free(NewW);
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return -1;
-    }
-    const BOOL Ok = MoveFileExW(OldW, NewW, MOVEFILE_REPLACE_EXISTING);
-    const DWORD Err = Ok ? 0U : GetLastError();
-    free(OldW);
-    free(NewW);
-    if (!Ok)
-    {
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return 0;
+    return winTwoPathOp(OldPtr, OldLen, NewPtr, NewLen, winMoveReplaceOp, OutErr);
 #else
-    char* OldP = palUtf8ToCStrAlloc(OldPtr, OldLen);
-    char* NewP = palUtf8ToCStrAlloc(NewPtr, NewLen);
-    if (OldP == NULL || NewP == NULL)
-    {
-        free(OldP);
-        free(NewP);
-        setFsErr(OutErr, EINVAL);
-        return -1;
-    }
-    const int Res = rename(OldP, NewP);
-    const int SavedErr = Res != 0 ? errno : 0;
-    free(OldP);
-    free(NewP);
-    if (Res != 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return -1;
-    }
-    return 0;
+    return posixTwoPathOp(OldPtr, OldLen, NewPtr, NewLen, rename, OutErr);
 #endif
 }
 
 int32_t __ink_fs_copy(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* DstPtr, size_t DstLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
 #if defined(_WIN32)
-    wchar_t* SrcW = palUtf8ToWideAlloc(SrcPtr, SrcLen);
-    wchar_t* DstW = palUtf8ToWideAlloc(DstPtr, DstLen);
-    if (SrcW == NULL || DstW == NULL)
-    {
-        free(SrcW);
-        free(DstW);
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return -1;
-    }
-    const BOOL Ok = CopyFileW(SrcW, DstW, FALSE);
-    const DWORD Err = Ok ? 0U : GetLastError();
-    free(SrcW);
-    free(DstW);
-    if (!Ok)
-    {
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return 0;
+    return winTwoPathOp(SrcPtr, SrcLen, DstPtr, DstLen, winCopyOverwriteOp, OutErr);
 #else
+    palSetErr(OutErr, 0);
+    if (SrcPtr == NULL || SrcLen == 0U || DstPtr == NULL || DstLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
     int32_t Err = 0;
     const int64_t InH = __ink_fs_open(SrcPtr, SrcLen, INK_FS_OPEN_READ, 0U, &Err);
     if (InH < 0)
     {
-        setFsErr(OutErr, Err);
+        palSetErr(OutErr, Err);
         return -1;
     }
-    const int64_t OutH = __ink_fs_open(DstPtr, DstLen, INK_FS_OPEN_WRITE | INK_FS_OPEN_CREATE | INK_FS_OPEN_TRUNCATE, 0666U, &Err);
+    struct stat SrcSt;
+    if (fstat((int)InH, &SrcSt) != 0)
+    {
+        const int SavedErr = errno;
+        __ink_fs_close(InH, NULL);
+        palSetErr(OutErr, SavedErr);
+        return -1;
+    }
+    char* DstPath = palUtf8ToCStrAlloc(DstPtr, DstLen);
+    if (DstPath == NULL)
+    {
+        __ink_fs_close(InH, NULL);
+        palSetErr(OutErr, EINVAL);
+        return -1;
+    }
+    struct stat DstSt;
+    if (stat(DstPath, &DstSt) == 0 && SrcSt.st_dev == DstSt.st_dev && SrcSt.st_ino == DstSt.st_ino)
+    {
+        free(DstPath);
+        __ink_fs_close(InH, NULL);
+        palSetErr(OutErr, EINVAL);
+        return -1;
+    }
+    free(DstPath);
+
+    const uint32_t Perm = (uint32_t)(SrcSt.st_mode & 0777);
+    const int64_t OutH = __ink_fs_open(DstPtr, DstLen, INK_FS_OPEN_WRITE | INK_FS_OPEN_CREATE | INK_FS_OPEN_TRUNCATE, Perm != 0U ? Perm : 0666U, &Err);
     if (OutH < 0)
     {
         __ink_fs_close(InH, NULL);
-        setFsErr(OutErr, Err);
+        palSetErr(OutErr, Err);
         return -1;
     }
     uint8_t Buf[16384];
@@ -816,7 +838,7 @@ int32_t __ink_fs_copy(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* DstPt
         {
             __ink_fs_close(InH, NULL);
             __ink_fs_close(OutH, NULL);
-            setFsErr(OutErr, Err);
+            palSetErr(OutErr, Err);
             return -1;
         }
         if (N == 0)
@@ -831,12 +853,13 @@ int32_t __ink_fs_copy(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* DstPt
             {
                 __ink_fs_close(InH, NULL);
                 __ink_fs_close(OutH, NULL);
-                setFsErr(OutErr, Err != 0 ? Err : EIO);
+                palSetErr(OutErr, Err != 0 ? Err : EIO);
                 return -1;
             }
             Off += (size_t)W;
         }
     }
+    (void)fchmod((int)OutH, SrcSt.st_mode & 0777);
     __ink_fs_close(InH, NULL);
     return __ink_fs_close(OutH, OutErr);
 #endif
@@ -844,7 +867,12 @@ int32_t __ink_fs_copy(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* DstPt
 
 int32_t __ink_fs_symlink(const uint8_t* TargetPtr, size_t TargetLen, const uint8_t* LinkPtr, size_t LinkLen, uint8_t IsDir, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
+    if (TargetPtr == NULL || TargetLen == 0U || LinkPtr == NULL || LinkLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
 #if defined(_WIN32)
     wchar_t* TargetW = palUtf8ToWideAlloc(TargetPtr, TargetLen);
     wchar_t* LinkW = palUtf8ToWideAlloc(LinkPtr, LinkLen);
@@ -852,7 +880,7 @@ int32_t __ink_fs_symlink(const uint8_t* TargetPtr, size_t TargetLen, const uint8
     {
         free(TargetW);
         free(LinkW);
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE == 0x2
@@ -867,178 +895,251 @@ int32_t __ink_fs_symlink(const uint8_t* TargetPtr, size_t TargetLen, const uint8
     free(LinkW);
     if (!Ok)
     {
-        setFsErr(OutErr, (int32_t)Err);
+        palSetErr(OutErr, (int32_t)Err);
         return -1;
     }
     return 0;
 #else
     (void)IsDir;
-    char* TargetP = palUtf8ToCStrAlloc(TargetPtr, TargetLen);
-    char* LinkP = palUtf8ToCStrAlloc(LinkPtr, LinkLen);
-    if (TargetP == NULL || LinkP == NULL)
-    {
-        free(TargetP);
-        free(LinkP);
-        setFsErr(OutErr, EINVAL);
-        return -1;
-    }
-    const int Res = symlink(TargetP, LinkP);
-    const int SavedErr = Res != 0 ? errno : 0;
-    free(TargetP);
-    free(LinkP);
-    if (Res != 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return -1;
-    }
-    return 0;
+    return posixTwoPathOp(TargetPtr, TargetLen, LinkPtr, LinkLen, symlink, OutErr);
 #endif
 }
 
 int32_t __ink_fs_hard_link(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* DstPtr, size_t DstLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
 #if defined(_WIN32)
-    wchar_t* SrcW = palUtf8ToWideAlloc(SrcPtr, SrcLen);
-    wchar_t* DstW = palUtf8ToWideAlloc(DstPtr, DstLen);
-    if (SrcW == NULL || DstW == NULL)
-    {
-        free(SrcW);
-        free(DstW);
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return -1;
-    }
-    const BOOL Ok = CreateHardLinkW(DstW, SrcW, NULL);
-    const DWORD Err = Ok ? 0U : GetLastError();
-    free(SrcW);
-    free(DstW);
-    if (!Ok)
-    {
-        setFsErr(OutErr, (int32_t)Err);
-        return -1;
-    }
-    return 0;
+    return winTwoPathOp(SrcPtr, SrcLen, DstPtr, DstLen, winHardLinkOp, OutErr);
 #else
-    char* SrcP = palUtf8ToCStrAlloc(SrcPtr, SrcLen);
-    char* DstP = palUtf8ToCStrAlloc(DstPtr, DstLen);
-    if (SrcP == NULL || DstP == NULL)
-    {
-        free(SrcP);
-        free(DstP);
-        setFsErr(OutErr, EINVAL);
-        return -1;
-    }
-    const int Res = link(SrcP, DstP);
-    const int SavedErr = Res != 0 ? errno : 0;
-    free(SrcP);
-    free(DstP);
-    if (Res != 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return -1;
-    }
-    return 0;
+    return posixTwoPathOp(SrcPtr, SrcLen, DstPtr, DstLen, link, OutErr);
 #endif
 }
+
+#if defined(_WIN32)
+static int32_t winEmitStrippedNtPath(const wchar_t* Raw, size_t RawWChars, uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32_t* OutErr)
+{
+    // Strip Windows extended/NT prefixes (\\?\UNC\ or \??\UNC\ -> \\, and \\?\C:\ or \??\C:\ -> C:\).
+    const bool IsExtPrefix = RawWChars >= 4U && Raw[0] == L'\\' && (Raw[1] == L'\\' || Raw[1] == L'?') && Raw[2] == L'?' && Raw[3] == L'\\';
+    if (IsExtPrefix)
+    {
+        if (RawWChars >= 8U && (Raw[4] == L'U' || Raw[4] == L'u') && (Raw[5] == L'N' || Raw[5] == L'n') && (Raw[6] == L'C' || Raw[6] == L'c') && Raw[7] == L'\\')
+        {
+            const size_t TailLen = RawWChars - 8U;
+            wchar_t* Unc = (wchar_t*)malloc((TailLen + 2U) * sizeof(wchar_t));
+            if (Unc == NULL)
+            {
+                palSetErr(OutErr, INK_OS_ENOMEM);
+                return INK_PAL_BUF_ERR;
+            }
+            Unc[0] = L'\\';
+            Unc[1] = L'\\';
+            if (TailLen > 0U)
+            {
+                memcpy(Unc + 2, Raw + 8, TailLen * sizeof(wchar_t));
+            }
+            const int32_t Status = palWideToUtf8Buf(Unc, (int)(TailLen + 2U), OutBuf, OutCap, OutLen);
+            free(Unc);
+            return Status;
+        }
+        if (RawWChars >= 6U && Raw[4] != L'\\' && Raw[5] == L':')
+        {
+            return palWideToUtf8Buf(Raw + 4, (int)(RawWChars - 4U), OutBuf, OutCap, OutLen);
+        }
+    }
+    return palWideToUtf8Buf(Raw, (int)RawWChars, OutBuf, OutCap, OutLen);
+}
+#endif
 
 int32_t __ink_fs_read_link(const uint8_t* PathPtr, size_t PathLen, uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (OutLen != NULL)
     {
         *OutLen = 0U;
     }
-#if defined(_WIN32)
-    return __ink_fs_canonicalize(PathPtr, PathLen, OutBuf, OutCap, OutLen, OutErr);
-#else
-    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
-    if (Path == NULL)
+    if (PathPtr == NULL || PathLen == 0U)
     {
-        setFsErr(OutErr, EINVAL);
-        return 0;
-    }
-    char Tmp[4096];
-    const ssize_t N = readlink(Path, Tmp, sizeof(Tmp));
-    const int SavedErr = N < 0 ? errno : 0;
-    free(Path);
-    if (N < 0)
-    {
-        setFsErr(OutErr, SavedErr);
-        return 0;
-    }
-    return palCopyBytesToOut((const uint8_t*)Tmp, (size_t)N, OutBuf, OutCap, OutLen);
-#endif
-}
-
-int32_t __ink_fs_canonicalize(const uint8_t* PathPtr, size_t PathLen, uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32_t* OutErr)
-{
-    setFsErr(OutErr, 0);
-    if (OutLen != NULL)
-    {
-        *OutLen = 0U;
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return INK_PAL_BUF_ERR;
     }
 #if defined(_WIN32)
     wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
     if (Wide == NULL)
     {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-        return 0;
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return INK_PAL_BUF_ERR;
+    }
+    HANDLE H = CreateFileW(Wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    const DWORD OpenErr = H == INVALID_HANDLE_VALUE ? GetLastError() : 0U;
+    free(Wide);
+    if (H == INVALID_HANDLE_VALUE)
+    {
+        palSetErr(OutErr, (int32_t)OpenErr);
+        return INK_PAL_BUF_ERR;
+    }
+    uint8_t* RawBuf = (uint8_t*)malloc(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    if (RawBuf == NULL)
+    {
+        CloseHandle(H);
+        palSetErr(OutErr, INK_OS_ENOMEM);
+        return INK_PAL_BUF_ERR;
+    }
+    DWORD Returned = 0U;
+    const BOOL Ok = DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, NULL, 0, RawBuf, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &Returned, NULL);
+    const DWORD IoErr = Ok ? 0U : GetLastError();
+    CloseHandle(H);
+    if (!Ok)
+    {
+        free(RawBuf);
+        palSetErr(OutErr, (int32_t)IoErr);
+        return INK_PAL_BUF_ERR;
+    }
+    const InkWinReparseDataBuffer* Reparse = (const InkWinReparseDataBuffer*)RawBuf;
+    const wchar_t* Target = NULL;
+    size_t TargetWChars = 0U;
+    if (Reparse->ReparseTag == IO_REPARSE_TAG_SYMLINK)
+    {
+        const USHORT Offset = Reparse->Data.SymbolicLinkReparseBuffer.PrintNameLength > 0U ? Reparse->Data.SymbolicLinkReparseBuffer.PrintNameOffset : Reparse->Data.SymbolicLinkReparseBuffer.SubstituteNameOffset;
+        const USHORT ByteLen = Reparse->Data.SymbolicLinkReparseBuffer.PrintNameLength > 0U ? Reparse->Data.SymbolicLinkReparseBuffer.PrintNameLength : Reparse->Data.SymbolicLinkReparseBuffer.SubstituteNameLength;
+        Target = (const wchar_t*)((const uint8_t*)Reparse->Data.SymbolicLinkReparseBuffer.PathBuffer + Offset);
+        TargetWChars = (size_t)ByteLen / sizeof(wchar_t);
+    }
+    else if (Reparse->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+    {
+        const USHORT Offset = Reparse->Data.MountPointReparseBuffer.PrintNameLength > 0U ? Reparse->Data.MountPointReparseBuffer.PrintNameOffset : Reparse->Data.MountPointReparseBuffer.SubstituteNameOffset;
+        const USHORT ByteLen = Reparse->Data.MountPointReparseBuffer.PrintNameLength > 0U ? Reparse->Data.MountPointReparseBuffer.PrintNameLength : Reparse->Data.MountPointReparseBuffer.SubstituteNameLength;
+        Target = (const wchar_t*)((const uint8_t*)Reparse->Data.MountPointReparseBuffer.PathBuffer + Offset);
+        TargetWChars = (size_t)ByteLen / sizeof(wchar_t);
+    }
+    else
+    {
+        free(RawBuf);
+        palSetErr(OutErr, (int32_t)ERROR_NOT_A_REPARSE_POINT);
+        return INK_PAL_BUF_ERR;
+    }
+    const int32_t Status = winEmitStrippedNtPath(Target, TargetWChars, OutBuf, OutCap, OutLen, OutErr);
+    free(RawBuf);
+    return Status;
+#else
+    char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
+    if (Path == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return INK_PAL_BUF_ERR;
+    }
+    size_t Cap = 256U;
+    char* Buf = NULL;
+    ssize_t N = -1;
+    for (;;)
+    {
+        Buf = (char*)malloc(Cap);
+        if (Buf == NULL)
+        {
+            free(Path);
+            palSetErr(OutErr, ENOMEM);
+            return INK_PAL_BUF_ERR;
+        }
+        N = readlink(Path, Buf, Cap);
+        if (N < 0)
+        {
+            const int SavedErr = errno;
+            free(Buf);
+            free(Path);
+            palSetErr(OutErr, SavedErr);
+            return INK_PAL_BUF_ERR;
+        }
+        if ((size_t)N < Cap)
+        {
+            break;
+        }
+        free(Buf);
+        if (Cap >= (size_t)64U * 1024U * 1024U)
+        {
+            free(Path);
+            palSetErr(OutErr, ENAMETOOLONG);
+            return INK_PAL_BUF_ERR;
+        }
+        Cap *= 2U;
+    }
+    free(Path);
+    const int32_t Status = palCopyBytesToOut((const uint8_t*)Buf, (size_t)N, OutBuf, OutCap, OutLen);
+    free(Buf);
+    return Status;
+#endif
+}
+
+int32_t __ink_fs_canonicalize(const uint8_t* PathPtr, size_t PathLen, uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (OutLen != NULL)
+    {
+        *OutLen = 0U;
+    }
+    if (PathPtr == NULL || PathLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return INK_PAL_BUF_ERR;
+    }
+#if defined(_WIN32)
+    wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
+    if (Wide == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return INK_PAL_BUF_ERR;
     }
     HANDLE H = CreateFileW(Wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     const DWORD OpenErr = H == INVALID_HANDLE_VALUE ? GetLastError() : 0U;
     free(Wide);
     if (H == INVALID_HANDLE_VALUE)
     {
-        setFsErr(OutErr, (int32_t)OpenErr);
-        return 0;
+        palSetErr(OutErr, (int32_t)OpenErr);
+        return INK_PAL_BUF_ERR;
     }
-    const DWORD Needed = GetFinalPathNameByHandleW(H, NULL, 0, FILE_NAME_NORMALIZED);
-    if (Needed == 0U)
+    DWORD Cap = 260U;
+    wchar_t* ResW = NULL;
+    DWORD Written = 0U;
+    for (;;)
     {
-        setFsErr(OutErr, (int32_t)GetLastError());
-        CloseHandle(H);
-        return 0;
-    }
-    wchar_t* ResW = (wchar_t*)malloc(((size_t)Needed + 1U) * sizeof(wchar_t));
-    if (ResW == NULL)
-    {
-        CloseHandle(H);
-        setFsErr(OutErr, (int32_t)ERROR_OUTOFMEMORY);
-        return 0;
-    }
-    const DWORD Written = GetFinalPathNameByHandleW(H, ResW, Needed, FILE_NAME_NORMALIZED);
-    const DWORD Err = Written == 0U ? GetLastError() : 0U;
-    CloseHandle(H);
-    if (Written == 0U)
-    {
+        ResW = (wchar_t*)malloc(((size_t)Cap + 1U) * sizeof(wchar_t));
+        if (ResW == NULL)
+        {
+            CloseHandle(H);
+            palSetErr(OutErr, INK_OS_ENOMEM);
+            return INK_PAL_BUF_ERR;
+        }
+        Written = GetFinalPathNameByHandleW(H, ResW, Cap, FILE_NAME_NORMALIZED);
+        if (Written == 0U)
+        {
+            const DWORD Err = GetLastError();
+            free(ResW);
+            CloseHandle(H);
+            palSetErr(OutErr, (int32_t)Err);
+            return INK_PAL_BUF_ERR;
+        }
+        if (Written < Cap)
+        {
+            break;
+        }
         free(ResW);
-        setFsErr(OutErr, (int32_t)Err);
-        return 0;
+        Cap = Written + 1U;
     }
-    const wchar_t* Clean = ResW;
-    int CleanLen = (int)Written;
-    if (CleanLen >= 4 && Clean[0] == L'\\' && Clean[1] == L'\\' && Clean[2] == L'?' && Clean[3] == L'\\')
-    {
-        Clean += 4;
-        CleanLen -= 4;
-    }
-    const int32_t Status = palWideToUtf8Buf(Clean, CleanLen, OutBuf, OutCap, OutLen);
+    CloseHandle(H);
+    const int32_t Status = winEmitStrippedNtPath(ResW, (size_t)Written, OutBuf, OutCap, OutLen, OutErr);
     free(ResW);
     return Status;
 #else
     char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
     if (Path == NULL)
     {
-        setFsErr(OutErr, EINVAL);
-        return 0;
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return INK_PAL_BUF_ERR;
     }
     char* Resolved = realpath(Path, NULL);
     const int SavedErr = Resolved == NULL ? errno : 0;
     free(Path);
     if (Resolved == NULL)
     {
-        setFsErr(OutErr, SavedErr);
-        return 0;
+        palSetErr(OutErr, SavedErr);
+        return INK_PAL_BUF_ERR;
     }
     const int32_t Status = palCopyBytesToOut((const uint8_t*)Resolved, strlen(Resolved), OutBuf, OutCap, OutLen);
     free(Resolved);
@@ -1055,26 +1156,26 @@ typedef struct InkDirIter
         bool Done;
 #else
         DIR* Dir;
+        char* PendingName;
+        size_t PendingLen;
+        uint32_t PendingType;
+        bool HasPending;
 #endif
 } InkDirIter;
 
 void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (PathPtr == NULL || PathLen == 0U)
     {
-#if defined(_WIN32)
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
-#else
-        setFsErr(OutErr, EINVAL);
-#endif
+        palSetErr(OutErr, INK_OS_EINVAL);
         return NULL;
     }
 #if defined(_WIN32)
     wchar_t* Wide = palUtf8ToWideAlloc(PathPtr, PathLen);
     if (Wide == NULL)
     {
-        setFsErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return NULL;
     }
     const size_t WLen = wcslen(Wide);
@@ -1082,7 +1183,7 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
     if (Pattern == NULL)
     {
         free(Wide);
-        setFsErr(OutErr, (int32_t)ERROR_OUTOFMEMORY);
+        palSetErr(OutErr, INK_OS_ENOMEM);
         return NULL;
     }
     memcpy(Pattern, Wide, WLen * sizeof(wchar_t));
@@ -1099,7 +1200,7 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
     if (Iter == NULL)
     {
         free(Pattern);
-        setFsErr(OutErr, (int32_t)ERROR_OUTOFMEMORY);
+        palSetErr(OutErr, INK_OS_ENOMEM);
         return NULL;
     }
     Iter->FindHandle = FindFirstFileW(Pattern, &Iter->FindData);
@@ -1108,7 +1209,7 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
     if (Iter->FindHandle == INVALID_HANDLE_VALUE)
     {
         free(Iter);
-        setFsErr(OutErr, (int32_t)Err);
+        palSetErr(OutErr, (int32_t)Err);
         return NULL;
     }
     Iter->HasBuffered = true;
@@ -1118,7 +1219,7 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
     char* Path = palUtf8ToCStrAlloc(PathPtr, PathLen);
     if (Path == NULL)
     {
-        setFsErr(OutErr, EINVAL);
+        palSetErr(OutErr, INK_OS_EINVAL);
         return NULL;
     }
     DIR* Dir = opendir(Path);
@@ -1126,14 +1227,14 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
     free(Path);
     if (Dir == NULL)
     {
-        setFsErr(OutErr, SavedErr);
+        palSetErr(OutErr, SavedErr);
         return NULL;
     }
     InkDirIter* Iter = (InkDirIter*)calloc(1U, sizeof(InkDirIter));
     if (Iter == NULL)
     {
         closedir(Dir);
-        setFsErr(OutErr, ENOMEM);
+        palSetErr(OutErr, ENOMEM);
         return NULL;
     }
     Iter->Dir = Dir;
@@ -1143,7 +1244,7 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
 
 int32_t __ink_fs_dir_next(void* IterRaw, uint8_t* OutNameBuf, size_t NameCap, size_t* OutNameLen, uint32_t* OutFileType, int32_t* OutErr)
 {
-    setFsErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (OutNameLen != NULL)
     {
         *OutNameLen = 0U;
@@ -1170,7 +1271,7 @@ int32_t __ink_fs_dir_next(void* IterRaw, uint8_t* OutNameBuf, size_t NameCap, si
                 {
                     return 0;
                 }
-                setFsErr(OutErr, (int32_t)Err);
+                palSetErr(OutErr, (int32_t)Err);
                 return -1;
             }
             Iter->HasBuffered = true;
@@ -1183,70 +1284,123 @@ int32_t __ink_fs_dir_next(void* IterRaw, uint8_t* OutNameBuf, size_t NameCap, si
         }
         if (OutFileType != NULL)
         {
-            *OutFileType = winAttrToFileType(Iter->FindData.dwFileAttributes);
+            *OutFileType = winAttrTagToFileType(Iter->FindData.dwFileAttributes, Iter->FindData.dwReserved0);
         }
         const int32_t Status = palWideToUtf8Buf(Name, -1, OutNameBuf, NameCap, OutNameLen);
-        if (Status == -1)
+        if (Status == INK_PAL_BUF_TOO_SMALL)
         {
-            return -2; // Buffer too small; caller retries without advancing.
+            return INK_PAL_BUF_DIR_TOO_SMALL;
         }
         Iter->HasBuffered = false;
-        return Status == 1 ? 1 : -1;
+        return Status == INK_PAL_BUF_OK ? 1 : -1;
     }
     return 0;
 #else
-    for (;;)
+    if (!Iter->HasPending)
     {
-        errno = 0;
-        struct dirent* Ent = readdir(Iter->Dir);
-        if (Ent == NULL)
+        for (;;)
         {
-            if (errno != 0)
+            errno = 0;
+            struct dirent* Ent = readdir(Iter->Dir);
+            if (Ent == NULL)
             {
-                setFsErr(OutErr, errno);
-                return -1;
+                if (errno != 0)
+                {
+                    palSetErr(OutErr, errno);
+                    return -1;
+                }
+                return 0;
             }
-            return 0;
-        }
-        const char* Name = Ent->d_name;
-        if ((Name[0] == '.' && Name[1] == '\0') || (Name[0] == '.' && Name[1] == '.' && Name[2] == '\0'))
-        {
-            continue;
-        }
-        if (OutFileType != NULL)
-        {
+            const char* Name = Ent->d_name;
+            if ((Name[0] == '.' && Name[1] == '\0') || (Name[0] == '.' && Name[1] == '.' && Name[2] == '\0'))
+            {
+                continue;
+            }
+            uint32_t Type = INK_FS_TYPE_OTHER;
 #if defined(DT_REG)
             switch (Ent->d_type)
             {
             case DT_REG:
-                *OutFileType = INK_FS_TYPE_FILE;
+                Type = INK_FS_TYPE_FILE;
                 break;
             case DT_DIR:
-                *OutFileType = INK_FS_TYPE_DIR;
+                Type = INK_FS_TYPE_DIR;
                 break;
             case DT_LNK:
-                *OutFileType = INK_FS_TYPE_SYMLINK;
+                Type = INK_FS_TYPE_SYMLINK;
                 break;
+            case DT_UNKNOWN:
+                {
+                    struct stat St;
+                    if (fstatat(dirfd(Iter->Dir), Name, &St, AT_SYMLINK_NOFOLLOW) == 0)
+                    {
+                        Type = posixModeToFileType(St.st_mode);
+                    }
+                    break;
+                }
             default:
-                *OutFileType = INK_FS_TYPE_OTHER;
+                Type = INK_FS_TYPE_OTHER;
                 break;
             }
 #else
-            *OutFileType = INK_FS_TYPE_OTHER;
+            struct stat St;
+            if (fstatat(dirfd(Iter->Dir), Name, &St, AT_SYMLINK_NOFOLLOW) == 0)
+            {
+                Type = posixModeToFileType(St.st_mode);
+            }
 #endif
+            const size_t NLen = strlen(Name);
+            if (OutFileType != NULL)
+            {
+                *OutFileType = Type;
+            }
+            if (OutNameLen != NULL)
+            {
+                *OutNameLen = NLen;
+            }
+            if (OutNameBuf == NULL || NameCap < NLen)
+            {
+                Iter->PendingName = (char*)malloc(NLen + 1U);
+                if (Iter->PendingName == NULL)
+                {
+                    palSetErr(OutErr, ENOMEM);
+                    return -1;
+                }
+                memcpy(Iter->PendingName, Name, NLen + 1U);
+                Iter->PendingLen = NLen;
+                Iter->PendingType = Type;
+                Iter->HasPending = true;
+                return INK_PAL_BUF_DIR_TOO_SMALL;
+            }
+            if (NLen > 0U)
+            {
+                memcpy(OutNameBuf, Name, NLen);
+            }
+            return 1;
         }
-        const size_t NLen = strlen(Name);
-        if (OutNameLen != NULL)
-        {
-            *OutNameLen = NLen;
-        }
-        if (OutNameBuf != NULL && NameCap > 0U)
-        {
-            const size_t Copy = NLen < NameCap ? NLen : NameCap;
-            memcpy(OutNameBuf, Name, Copy);
-        }
-        return 1;
     }
+
+    if (OutFileType != NULL)
+    {
+        *OutFileType = Iter->PendingType;
+    }
+    if (OutNameLen != NULL)
+    {
+        *OutNameLen = Iter->PendingLen;
+    }
+    if (OutNameBuf == NULL || NameCap < Iter->PendingLen)
+    {
+        return INK_PAL_BUF_DIR_TOO_SMALL;
+    }
+    if (Iter->PendingLen > 0U)
+    {
+        memcpy(OutNameBuf, Iter->PendingName, Iter->PendingLen);
+    }
+    free(Iter->PendingName);
+    Iter->PendingName = NULL;
+    Iter->PendingLen = 0U;
+    Iter->HasPending = false;
+    return 1;
 #endif
 }
 
@@ -1263,6 +1417,7 @@ void __ink_fs_dir_close(void* IterRaw)
         FindClose(Iter->FindHandle);
     }
 #else
+    free(Iter->PendingName);
     if (Iter->Dir != NULL)
     {
         closedir(Iter->Dir);

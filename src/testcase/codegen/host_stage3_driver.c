@@ -1,9 +1,44 @@
 #include "host_status.h"
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+void __ink_mem_copy(void* Dst, const void* Src, size_t Count)
+{
+    if (Count > 0U)
+    {
+        memcpy(Dst, Src, Count);
+    }
+}
+
+void __ink_mem_move(void* Dst, const void* Src, size_t Count)
+{
+    if (Count > 0U)
+    {
+        memmove(Dst, Src, Count);
+    }
+}
+
+void __ink_mem_set(void* Dst, uint8_t Value, size_t Count)
+{
+    if (Count > 0U)
+    {
+        memset(Dst, (int)Value, Count);
+    }
+}
+
+int32_t __ink_mem_cmp(const void* A, const void* B, size_t Count)
+{
+    if (Count == 0U)
+    {
+        return 0;
+    }
+    const int Diff = memcmp(A, B, Count);
+    return Diff < 0 ? -1 : (Diff > 0 ? 1 : 0);
+}
 
 extern int32_t ink_sub(int32_t A, int32_t B);
 

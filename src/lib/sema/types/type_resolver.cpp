@@ -540,6 +540,17 @@ namespace ink::sema
                     return;
                 }
 
+                if (const auto Existing = Session.unwrapModuleLoad(Session.getTypeAliasDetail(Def, Instance)); Existing && *Existing != nullptr && (*Existing)->ResolvedTargetType.valid())
+                {
+                    Result = (*Existing)->ResolvedTargetType;
+                    if (Frame.Guard.finish(QueryOutcome::Success) != QueryStatus::Completed)
+                    {
+                        Result = Error;
+                    }
+                    Frames.pop_back();
+                    return;
+                }
+
                 const SemDeclHeader* Header = Session.findLoadedDeclHeader(Def);
                 INK_RETURN_IF(Header == nullptr || Header->AstDecl == nullptr || Header->AstDecl->getKind() != ast::DeclKind::TypeAlias);
                 Frame.Lint.emplace(Session.lintScopes(), Header->InheritedAllowLintMask);

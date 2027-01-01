@@ -1,20 +1,23 @@
 #include "ink/runtime/runtime.h"
 #include "ink/runtime/trap_event.h"
+#include "os_sync.h"
+#include "pal_internal.h"
 
 #include <errno.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 #else
 #include <unistd.h>
 #endif
 
+#ifndef INK_ENABLE_TRAP_TEST_EVENT
+#define INK_ENABLE_TRAP_TEST_EVENT 1
+#endif
+
+#if INK_ENABLE_TRAP_TEST_EVENT
 static bool parseUnsignedDecimal(const char* Text, uint64_t* OutValue)
 {
     if (Text == NULL || Text[0] == '\0')
@@ -55,7 +58,7 @@ static void emitTrapTestEvent(uint32_t KindCode)
     char EnvBuf[64];
     const DWORD Len = GetEnvironmentVariableA(INK_TEST_EVENT_ENV_WIN, EnvBuf, (DWORD)sizeof(EnvBuf));
     uint64_t RawHandle = 0U;
-    if (Len > 0U && Len < sizeof(EnvBuf) && parseUnsignedDecimal(EnvBuf, &RawHandle) && RawHandle != 0U)
+    if (Len > 0U && Len < sizeof(EnvBuf) && parseUnsignedDecimal(EnvBuf, &RawHandle) && RawHandle != 0U && RawHandle <= (uint64_t)UINTPTR_MAX)
     {
         HANDLE Pipe = (HANDLE)(uintptr_t)RawHandle;
         size_t WrittenTotal = 0U;
@@ -70,9 +73,23 @@ static void emitTrapTestEvent(uint32_t KindCode)
         }
     }
 #else
+    palEnvLock();
     const char* EnvFd = getenv(INK_TEST_EVENT_ENV_POSIX);
+    char LocalBuf[64];
+    bool HasEnv = false;
+    if (EnvFd != NULL)
+    {
+        const size_t EnvLen = strlen(EnvFd);
+        if (EnvLen > 0U && EnvLen < sizeof(LocalBuf))
+        {
+            memcpy(LocalBuf, EnvFd, EnvLen + 1U);
+            HasEnv = true;
+        }
+    }
+    palEnvUnlock();
+
     uint64_t RawFd = 0U;
-    if (EnvFd != NULL && parseUnsignedDecimal(EnvFd, &RawFd) && RawFd <= (uint64_t)INT32_MAX)
+    if (HasEnv && parseUnsignedDecimal(LocalBuf, &RawFd) && RawFd > 0U && RawFd <= (uint64_t)INT32_MAX)
     {
         const int Fd = (int)RawFd;
         size_t WrittenTotal = 0U;
@@ -96,17 +113,14 @@ static void emitTrapTestEvent(uint32_t KindCode)
     }
 #endif
 }
+#endif
 
 INK_RUNTIME_NORETURN void __ink_trap(uint32_t KindCode)
 {
+#if INK_ENABLE_TRAP_TEST_EVENT
     emitTrapTestEvent(KindCode);
+#endif
     // Use an unmistakable non-zero trap exit code (200 + code) via _Exit so normal atexit handlers do NOT run.
     const int Code = KindCode < (uint32_t)INK_TRAP_EXIT_CODE_SPAN ? (INK_TRAP_EXIT_CODE_BASE + (int)KindCode) : INK_TRAP_EXIT_CODE_CAP;
     _Exit(Code);
-}
-
-void __ink_report_invalid_argv(size_t Index)
-{
-    fprintf(stderr, "ink: invalid command-line argument at index %zu\n", Index);
-    fflush(stderr);
 }

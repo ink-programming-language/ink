@@ -1,17 +1,23 @@
-#include "ink/runtime/runtime.h"
-#include "os_sync.h"
-
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#endif
+
+#include "ink/runtime/runtime.h"
+#include "os_sync.h"
+#include "pal_internal.h"
+#include "pal_utf.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
 
 typedef int(WSAAPI* FnWSAStartup)(WORD, LPWSADATA);
 typedef int(WSAAPI* FnWSAGetLastError)(void);
@@ -61,62 +67,179 @@ typedef struct InkWinsockTable
         FnWSAPoll WsaPoll;
 } InkWinsockTable;
 
-static InkOsLock WinsockLock = INK_OS_LOCK_INIT;
-static bool WinsockInitAttempted = false;
+static InkOsOnce WinsockOnce = INK_OS_ONCE_INIT;
 static InkWinsockTable Ws;
+
+static void initWinsockOnce(void)
+{
+    HMODULE Mod = palLoadSystemLibrary(L"ws2_32.dll");
+    if (Mod == NULL)
+    {
+        return;
+    }
+    Ws.WsaStartup = (FnWSAStartup)(void*)GetProcAddress(Mod, "WSAStartup");
+    Ws.WsaGetLastError = (FnWSAGetLastError)(void*)GetProcAddress(Mod, "WSAGetLastError");
+    Ws.Socket = (FnSocket)(void*)GetProcAddress(Mod, "socket");
+    Ws.Bind = (FnBind)(void*)GetProcAddress(Mod, "bind");
+    Ws.Listen = (FnListen)(void*)GetProcAddress(Mod, "listen");
+    Ws.Accept = (FnAccept)(void*)GetProcAddress(Mod, "accept");
+    Ws.Connect = (FnConnect)(void*)GetProcAddress(Mod, "connect");
+    Ws.Recv = (FnRecv)(void*)GetProcAddress(Mod, "recv");
+    Ws.Send = (FnSend)(void*)GetProcAddress(Mod, "send");
+    Ws.RecvFrom = (FnRecvFrom)(void*)GetProcAddress(Mod, "recvfrom");
+    Ws.SendTo = (FnSendTo)(void*)GetProcAddress(Mod, "sendto");
+    Ws.Shutdown = (FnShutdown)(void*)GetProcAddress(Mod, "shutdown");
+    Ws.Closesocket = (FnClosesocket)(void*)GetProcAddress(Mod, "closesocket");
+    Ws.Getsockname = (FnGetsockname)(void*)GetProcAddress(Mod, "getsockname");
+    Ws.Getpeername = (FnGetpeername)(void*)GetProcAddress(Mod, "getpeername");
+    Ws.Setsockopt = (FnSetsockopt)(void*)GetProcAddress(Mod, "setsockopt");
+    Ws.Getsockopt = (FnGetsockopt)(void*)GetProcAddress(Mod, "getsockopt");
+    Ws.Ioctlsocket = (FnIoctlsocket)(void*)GetProcAddress(Mod, "ioctlsocket");
+    Ws.Getaddrinfo = (FnGetaddrinfo)(void*)GetProcAddress(Mod, "getaddrinfo");
+    Ws.Freeaddrinfo = (FnFreeaddrinfo)(void*)GetProcAddress(Mod, "freeaddrinfo");
+    Ws.WsaPoll = (FnWSAPoll)(void*)GetProcAddress(Mod, "WSAPoll");
+
+    const bool AllLoaded = Ws.WsaStartup != NULL && Ws.WsaGetLastError != NULL && Ws.Socket != NULL && Ws.Bind != NULL && Ws.Listen != NULL && Ws.Accept != NULL && Ws.Connect != NULL && Ws.Recv != NULL && Ws.Send != NULL && Ws.RecvFrom != NULL && Ws.SendTo != NULL && Ws.Shutdown != NULL && Ws.Closesocket != NULL && Ws.Getsockname != NULL && Ws.Getpeername != NULL && Ws.Setsockopt != NULL && Ws.Getsockopt != NULL && Ws.Ioctlsocket != NULL && Ws.Getaddrinfo != NULL && Ws.Freeaddrinfo != NULL && Ws.WsaPoll != NULL;
+    if (!AllLoaded)
+    {
+        FreeLibrary(Mod);
+        return;
+    }
+    WSADATA Data;
+    if (Ws.WsaStartup(MAKEWORD(2, 2), &Data) != 0)
+    {
+        FreeLibrary(Mod);
+        return;
+    }
+    Ws.Ready = true;
+}
+
+bool palNetEnsureReady(void)
+{
+    osCallOnce(&WinsockOnce, initWinsockOnce);
+    return Ws.Ready;
+}
 
 static bool ensureNetInit(int32_t* OutErr)
 {
-    osLockAcquire(&WinsockLock);
-    if (!WinsockInitAttempted)
+    if (!palNetEnsureReady())
     {
-        WinsockInitAttempted = true;
-        HMODULE Mod = LoadLibraryW(L"ws2_32.dll");
-        if (Mod != NULL)
-        {
-            Ws.WsaStartup = (FnWSAStartup)(void*)GetProcAddress(Mod, "WSAStartup");
-            Ws.WsaGetLastError = (FnWSAGetLastError)(void*)GetProcAddress(Mod, "WSAGetLastError");
-            Ws.Socket = (FnSocket)(void*)GetProcAddress(Mod, "socket");
-            Ws.Bind = (FnBind)(void*)GetProcAddress(Mod, "bind");
-            Ws.Listen = (FnListen)(void*)GetProcAddress(Mod, "listen");
-            Ws.Accept = (FnAccept)(void*)GetProcAddress(Mod, "accept");
-            Ws.Connect = (FnConnect)(void*)GetProcAddress(Mod, "connect");
-            Ws.Recv = (FnRecv)(void*)GetProcAddress(Mod, "recv");
-            Ws.Send = (FnSend)(void*)GetProcAddress(Mod, "send");
-            Ws.RecvFrom = (FnRecvFrom)(void*)GetProcAddress(Mod, "recvfrom");
-            Ws.SendTo = (FnSendTo)(void*)GetProcAddress(Mod, "sendto");
-            Ws.Shutdown = (FnShutdown)(void*)GetProcAddress(Mod, "shutdown");
-            Ws.Closesocket = (FnClosesocket)(void*)GetProcAddress(Mod, "closesocket");
-            Ws.Getsockname = (FnGetsockname)(void*)GetProcAddress(Mod, "getsockname");
-            Ws.Getpeername = (FnGetpeername)(void*)GetProcAddress(Mod, "getpeername");
-            Ws.Setsockopt = (FnSetsockopt)(void*)GetProcAddress(Mod, "setsockopt");
-            Ws.Getsockopt = (FnGetsockopt)(void*)GetProcAddress(Mod, "getsockopt");
-            Ws.Ioctlsocket = (FnIoctlsocket)(void*)GetProcAddress(Mod, "ioctlsocket");
-            Ws.Getaddrinfo = (FnGetaddrinfo)(void*)GetProcAddress(Mod, "getaddrinfo");
-            Ws.Freeaddrinfo = (FnFreeaddrinfo)(void*)GetProcAddress(Mod, "freeaddrinfo");
-            Ws.WsaPoll = (FnWSAPoll)(void*)GetProcAddress(Mod, "WSAPoll");
-            if (Ws.WsaStartup != NULL && Ws.Socket != NULL && Ws.Bind != NULL && Ws.Listen != NULL && Ws.Accept != NULL && Ws.Connect != NULL && Ws.Recv != NULL && Ws.Send != NULL && Ws.Closesocket != NULL)
-            {
-                WSADATA Data;
-                if (Ws.WsaStartup(MAKEWORD(2, 2), &Data) == 0)
-                {
-                    Ws.Ready = true;
-                }
-            }
-        }
+        palSetErr(OutErr, (int32_t)ERROR_NOT_SUPPORTED);
+        return false;
     }
-    const bool Ready = Ws.Ready;
-    osLockRelease(&WinsockLock);
-    if (!Ready && OutErr != NULL)
-    {
-        *OutErr = (int32_t)ERROR_NOT_SUPPORTED;
-    }
-    return Ready;
+    return true;
 }
 
 static int32_t netLastError(void)
 {
     return Ws.WsaGetLastError != NULL ? (int32_t)Ws.WsaGetLastError() : (int32_t)GetLastError();
+}
+
+bool palNetCreateLoopbackPair(int64_t* OutReadSock, int64_t* OutWriteSock)
+{
+    if (OutReadSock == NULL || OutWriteSock == NULL || !palNetEnsureReady())
+    {
+        return false;
+    }
+    *OutReadSock = -1;
+    *OutWriteSock = -1;
+
+    SOCKET Listener = Ws.Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (Listener == INVALID_SOCKET)
+    {
+        return false;
+    }
+    struct sockaddr_in LoopAddr;
+    memset(&LoopAddr, 0, sizeof(LoopAddr));
+    LoopAddr.sin_family = AF_INET;
+    LoopAddr.sin_addr.s_addr = 0x0100007FUL; // 127.0.0.1 in network byte order (little-endian Windows)
+    LoopAddr.sin_port = 0;
+    if (Ws.Bind(Listener, (const struct sockaddr*)&LoopAddr, (int)sizeof(LoopAddr)) != 0 || Ws.Listen(Listener, 1) != 0)
+    {
+        Ws.Closesocket(Listener);
+        return false;
+    }
+    int AddrLen = (int)sizeof(LoopAddr);
+    if (Ws.Getsockname(Listener, (struct sockaddr*)&LoopAddr, &AddrLen) != 0)
+    {
+        Ws.Closesocket(Listener);
+        return false;
+    }
+
+    SOCKET Writer = Ws.Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (Writer == INVALID_SOCKET)
+    {
+        Ws.Closesocket(Listener);
+        return false;
+    }
+    if (Ws.Connect(Writer, (const struct sockaddr*)&LoopAddr, AddrLen) != 0)
+    {
+        Ws.Closesocket(Writer);
+        Ws.Closesocket(Listener);
+        return false;
+    }
+    SOCKET Reader = Ws.Accept(Listener, NULL, NULL);
+    Ws.Closesocket(Listener);
+    if (Reader == INVALID_SOCKET)
+    {
+        Ws.Closesocket(Writer);
+        return false;
+    }
+    int One = 1;
+    (void)Ws.Setsockopt(Writer, IPPROTO_TCP, TCP_NODELAY, (const char*)&One, (int)sizeof(One));
+    u_long NonBlock = 1UL;
+    if (Ws.Ioctlsocket(Reader, FIONBIO, &NonBlock) != 0 || Ws.Ioctlsocket(Writer, FIONBIO, &NonBlock) != 0)
+    {
+        Ws.Closesocket(Reader);
+        Ws.Closesocket(Writer);
+        return false;
+    }
+    *OutReadSock = (int64_t)Reader;
+    *OutWriteSock = (int64_t)Writer;
+    return true;
+}
+
+void palNetWakeLoopback(int64_t WriteSock)
+{
+    if (WriteSock < 0 || !palNetEnsureReady())
+    {
+        return;
+    }
+    const char Byte = 1;
+    (void)Ws.Send((SOCKET)WriteSock, &Byte, 1, 0);
+}
+
+void palNetDrainLoopback(int64_t ReadSock)
+{
+    if (ReadSock < 0 || !palNetEnsureReady())
+    {
+        return;
+    }
+    char Sink[64];
+    for (;;)
+    {
+        const int N = Ws.Recv((SOCKET)ReadSock, Sink, (int)sizeof(Sink), 0);
+        if (N <= 0)
+        {
+            break;
+        }
+    }
+}
+
+int32_t palNetWsaPollMany(void* Pfds, uint32_t Count, int32_t TimeoutMs, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
+    {
+        return -1;
+    }
+    const int Rc = Ws.WsaPoll((LPWSAPOLLFD)Pfds, (ULONG)Count, (INT)TimeoutMs);
+    if (Rc < 0)
+    {
+        palSetErr(OutErr, netLastError());
+        return -1;
+    }
+    return (int32_t)Rc;
 }
 
 static uint16_t netHtons(uint16_t Host)
@@ -143,6 +266,11 @@ typedef int InkSockLen;
 #include <sys/time.h>
 #include <unistd.h>
 
+bool palNetEnsureReady(void)
+{
+    return true;
+}
+
 static bool ensureNetInit(int32_t* OutErr)
 {
     (void)OutErr;
@@ -167,14 +295,42 @@ static uint16_t netNtohs(uint16_t Net)
 typedef int InkSock;
 #define INK_INVALID_SOCK (-1)
 typedef socklen_t InkSockLen;
+
+static int posixSendFlags(void)
+{
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    return 0;
+#endif
+}
+
+static void posixConfigureNewSocket(InkSock S)
+{
+    palSetCloexec(S);
+#ifdef SO_NOSIGPIPE
+    int One = 1;
+    (void)setsockopt(S, SOL_SOCKET, SO_NOSIGPIPE, &One, (socklen_t)sizeof(One));
+#endif
+}
 #endif
 
-static void setNetErr(int32_t* OutErr, int32_t Code)
+static InkSock openSocket(int Family, int Type, int Proto)
 {
-    if (OutErr != NULL)
+#if defined(_WIN32)
+    return Ws.Socket(Family, Type, Proto);
+#else
+    int SockType = Type;
+#ifdef SOCK_CLOEXEC
+    SockType |= SOCK_CLOEXEC;
+#endif
+    InkSock S = socket(Family, SockType, Proto);
+    if (S != INK_INVALID_SOCK)
     {
-        *OutErr = Code;
+        posixConfigureNewSocket(S);
     }
+    return S;
+#endif
 }
 
 static InkSockLen fillSockAddr(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, struct sockaddr_storage* Storage)
@@ -246,27 +402,27 @@ static void closeSockRaw(InkSock S)
 
 int64_t __ink_net_tcp_listen(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, int32_t Backlog, uint16_t* OutBoundPort, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || IpBytes == NULL)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (IpBytes == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
     const int Family = IsV6 != 0U ? AF_INET6 : AF_INET;
-#if defined(_WIN32)
-    InkSock S = Ws.Socket(Family, SOCK_STREAM, IPPROTO_TCP);
-#else
-    InkSock S = socket(Family, SOCK_STREAM, IPPROTO_TCP);
-#endif
+    InkSock S = openSocket(Family, SOCK_STREAM, IPPROTO_TCP);
     if (S == INK_INVALID_SOCK)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
+#if !defined(_WIN32)
+    // On POSIX, SO_REUSEADDR permits rebinding TIME_WAIT sockets without hijacking active listeners.
     int One = 1;
-#if defined(_WIN32)
-    Ws.Setsockopt(S, SOL_SOCKET, SO_REUSEADDR, (const char*)&One, (int)sizeof(One));
-#else
-    setsockopt(S, SOL_SOCKET, SO_REUSEADDR, &One, (socklen_t)sizeof(One));
+    (void)setsockopt(S, SOL_SOCKET, SO_REUSEADDR, &One, (socklen_t)sizeof(One));
 #endif
     struct sockaddr_storage Addr;
     const InkSockLen AddrLen = fillSockAddr(IpBytes, IsV6, Port, &Addr);
@@ -276,7 +432,7 @@ int64_t __ink_net_tcp_listen(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port
     if (bind(S, (const struct sockaddr*)&Addr, AddrLen) != 0 || listen(S, Backlog > 0 ? Backlog : 128) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         closeSockRaw(S);
         return -1;
     }
@@ -298,9 +454,14 @@ int64_t __ink_net_tcp_listen(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port
 
 int64_t __ink_net_tcp_accept(int64_t Listener, uint8_t* OutPeerIp, uint8_t* OutPeerIsV6, uint16_t* OutPeerPort, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Listener < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Listener < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
     struct sockaddr_storage Peer;
@@ -311,42 +472,56 @@ int64_t __ink_net_tcp_accept(int64_t Listener, uint8_t* OutPeerIp, uint8_t* OutP
     InkSock Client = -1;
     do
     {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        Client = accept4((InkSock)Listener, (struct sockaddr*)&Peer, &PeerLen, SOCK_CLOEXEC);
+#else
         Client = accept((InkSock)Listener, (struct sockaddr*)&Peer, &PeerLen);
+#endif
     } while (Client < 0 && errno == EINTR);
+    if (Client >= 0)
+    {
+        posixConfigureNewSocket(Client);
+    }
 #endif
     if (Client == INK_INVALID_SOCK)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     extractSockAddr(&Peer, OutPeerIp, OutPeerIsV6, OutPeerPort);
     return (int64_t)Client;
 }
 
-int64_t __ink_net_tcp_connect(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, uint64_t TimeoutMs, int32_t* OutErr)
+int64_t __ink_net_tcp_connect_start(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, uint8_t* OutConnected, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || IpBytes == NULL)
+    palSetErr(OutErr, 0);
+    if (OutConnected != NULL)
+    {
+        *OutConnected = 0U;
+    }
+    if (!ensureNetInit(OutErr))
     {
         return -1;
     }
+    if (IpBytes == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
     const int Family = IsV6 != 0U ? AF_INET6 : AF_INET;
-#if defined(_WIN32)
-    InkSock S = Ws.Socket(Family, SOCK_STREAM, IPPROTO_TCP);
-#else
-    InkSock S = socket(Family, SOCK_STREAM, IPPROTO_TCP);
-#endif
+    InkSock S = openSocket(Family, SOCK_STREAM, IPPROTO_TCP);
     if (S == INK_INVALID_SOCK)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
+        return -1;
+    }
+    if (__ink_net_sock_set_nonblocking((int64_t)S, 1U, OutErr) != 0)
+    {
+        closeSockRaw(S);
         return -1;
     }
     struct sockaddr_storage Addr;
     const InkSockLen AddrLen = fillSockAddr(IpBytes, IsV6, Port, &Addr);
-    if (TimeoutMs > 0U)
-    {
-        (void)__ink_net_sock_set_nonblocking((int64_t)S, 1U, NULL);
-    }
 #if defined(_WIN32)
     const int Rc = Ws.Connect(S, (const struct sockaddr*)&Addr, AddrLen);
     const int32_t Err = Rc != 0 ? netLastError() : 0;
@@ -354,60 +529,166 @@ int64_t __ink_net_tcp_connect(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Por
 #else
     const int Rc = connect(S, (const struct sockaddr*)&Addr, AddrLen);
     const int32_t Err = Rc != 0 ? netLastError() : 0;
-    const bool InProgress = (Rc != 0 && Err == EINPROGRESS);
+    const bool InProgress = (Rc != 0 && (Err == EINPROGRESS || Err == EINTR));
 #endif
-    if (Rc != 0 && !InProgress)
+    if (Rc == 0)
     {
-        setNetErr(OutErr, Err);
-        closeSockRaw(S);
-        return -1;
+        if (OutConnected != NULL)
+        {
+            *OutConnected = 1U;
+        }
+        return (int64_t)S;
     }
     if (InProgress)
     {
-        uint32_t Revents = 0U;
-        int32_t PollErr = 0;
-        const int32_t TimeoutI32 = TimeoutMs > 0x7FFFFFFFULL ? 0x7FFFFFFF : (int32_t)TimeoutMs;
-        const int32_t Ready = __ink_net_poll_once((int64_t)S, 2U, TimeoutI32, &Revents, &PollErr);
-        if (Ready <= 0)
-        {
+        return (int64_t)S;
+    }
+    palSetErr(OutErr, Err);
+    closeSockRaw(S);
+    return -1;
+}
+
+int32_t __ink_net_tcp_connect_finish(int64_t Sock, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
+    {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+    int SoErr = 0;
+    InkSockLen SoLen = (InkSockLen)sizeof(SoErr);
 #if defined(_WIN32)
-            setNetErr(OutErr, Ready == 0 ? WSAETIMEDOUT : PollErr);
+    if (Ws.Getsockopt((InkSock)Sock, SOL_SOCKET, SO_ERROR, (char*)&SoErr, &SoLen) != 0)
 #else
-            setNetErr(OutErr, Ready == 0 ? ETIMEDOUT : PollErr);
+    if (getsockopt((InkSock)Sock, SOL_SOCKET, SO_ERROR, &SoErr, &SoLen) != 0)
 #endif
-            closeSockRaw(S);
-            return -1;
-        }
-        int SoErr = 0;
-        InkSockLen SoLen = (InkSockLen)sizeof(SoErr);
-#if defined(_WIN32)
-        Ws.Getsockopt(S, SOL_SOCKET, SO_ERROR, (char*)&SoErr, &SoLen);
-#else
-        getsockopt(S, SOL_SOCKET, SO_ERROR, &SoErr, &SoLen);
-#endif
-        if (SoErr != 0)
-        {
-            setNetErr(OutErr, SoErr);
-            closeSockRaw(S);
-            return -1;
-        }
+    {
+        palSetErr(OutErr, netLastError());
+        return -1;
+    }
+    if (SoErr != 0)
+    {
+        palSetErr(OutErr, SoErr);
+        return -1;
+    }
+    return 0;
+}
+
+int64_t __ink_net_tcp_connect(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, uint64_t TimeoutMs, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
+    {
+        return -1;
+    }
+    if (IpBytes == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
     }
     if (TimeoutMs > 0U)
     {
-        (void)__ink_net_sock_set_nonblocking((int64_t)S, 0U, NULL);
+        uint8_t Connected = 0U;
+        const int64_t S = __ink_net_tcp_connect_start(IpBytes, IsV6, Port, &Connected, OutErr);
+        if (S < 0)
+        {
+            return -1;
+        }
+        if (Connected == 0U)
+        {
+            uint32_t Revents = 0U;
+            int32_t PollErr = 0;
+            const int32_t TimeoutI32 = TimeoutMs > 0x7FFFFFFFULL ? 0x7FFFFFFF : (int32_t)TimeoutMs;
+            const int32_t Ready = __ink_net_poll_once(S, INK_POLL_EVENT_WRITE, TimeoutI32, &Revents, &PollErr);
+            if (Ready <= 0)
+            {
+#if defined(_WIN32)
+                palSetErr(OutErr, Ready == 0 ? WSAETIMEDOUT : PollErr);
+#else
+                palSetErr(OutErr, Ready == 0 ? ETIMEDOUT : PollErr);
+#endif
+                closeSockRaw((InkSock)S);
+                return -1;
+            }
+            if (__ink_net_tcp_connect_finish(S, OutErr) != 0)
+            {
+                closeSockRaw((InkSock)S);
+                return -1;
+            }
+        }
+        if (__ink_net_sock_set_nonblocking(S, 0U, OutErr) != 0)
+        {
+            closeSockRaw((InkSock)S);
+            return -1;
+        }
+        return S;
     }
+
+    const int Family = IsV6 != 0U ? AF_INET6 : AF_INET;
+    InkSock S = openSocket(Family, SOCK_STREAM, IPPROTO_TCP);
+    if (S == INK_INVALID_SOCK)
+    {
+        palSetErr(OutErr, netLastError());
+        return -1;
+    }
+    struct sockaddr_storage Addr;
+    const InkSockLen AddrLen = fillSockAddr(IpBytes, IsV6, Port, &Addr);
+#if defined(_WIN32)
+    if (Ws.Connect(S, (const struct sockaddr*)&Addr, AddrLen) != 0)
+    {
+        palSetErr(OutErr, netLastError());
+        closeSockRaw(S);
+        return -1;
+    }
+#else
+    if (connect(S, (const struct sockaddr*)&Addr, AddrLen) != 0)
+    {
+        const int Err = errno;
+        if (Err == EINTR)
+        {
+            uint32_t Revents = 0U;
+            int32_t PollErr = 0;
+            const int32_t Ready = __ink_net_poll_once((int64_t)S, INK_POLL_EVENT_WRITE, -1, &Revents, &PollErr);
+            if (Ready <= 0)
+            {
+                palSetErr(OutErr, PollErr != 0 ? PollErr : EINTR);
+                closeSockRaw(S);
+                return -1;
+            }
+            if (__ink_net_tcp_connect_finish((int64_t)S, OutErr) != 0)
+            {
+                closeSockRaw(S);
+                return -1;
+            }
+            return (int64_t)S;
+        }
+        palSetErr(OutErr, Err);
+        closeSockRaw(S);
+        return -1;
+    }
+#endif
     return (int64_t)S;
 }
 
 ptrdiff_t __ink_net_sock_read(int64_t Sock, uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Len == 0U)
     {
         return 0;
     }
-    if (!ensureNetInit(OutErr) || Sock < 0 || Buf == NULL)
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0 || Buf == NULL)
+    {
+        palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
 #if defined(_WIN32)
@@ -415,7 +696,7 @@ ptrdiff_t __ink_net_sock_read(int64_t Sock, uint8_t* Buf, size_t Len, int32_t* O
     const int N = Ws.Recv((InkSock)Sock, (char*)Buf, Chunk, 0);
     if (N < 0)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return (ptrdiff_t)N;
@@ -429,7 +710,7 @@ ptrdiff_t __ink_net_sock_read(int64_t Sock, uint8_t* Buf, size_t Len, int32_t* O
             {
                 continue;
             }
-            setNetErr(OutErr, errno);
+            palSetErr(OutErr, errno);
             return -1;
         }
         return (ptrdiff_t)N;
@@ -439,13 +720,18 @@ ptrdiff_t __ink_net_sock_read(int64_t Sock, uint8_t* Buf, size_t Len, int32_t* O
 
 ptrdiff_t __ink_net_sock_write(int64_t Sock, const uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (Len == 0U)
     {
         return 0;
     }
-    if (!ensureNetInit(OutErr) || Sock < 0 || Buf == NULL)
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0 || Buf == NULL)
+    {
+        palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
 #if defined(_WIN32)
@@ -453,21 +739,21 @@ ptrdiff_t __ink_net_sock_write(int64_t Sock, const uint8_t* Buf, size_t Len, int
     const int N = Ws.Send((InkSock)Sock, (const char*)Buf, Chunk, 0);
     if (N < 0)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return (ptrdiff_t)N;
 #else
     for (;;)
     {
-        const ssize_t N = send((InkSock)Sock, Buf, Len, 0);
+        const ssize_t N = send((InkSock)Sock, Buf, Len, posixSendFlags());
         if (N < 0)
         {
             if (errno == EINTR)
             {
                 continue;
             }
-            setNetErr(OutErr, errno);
+            palSetErr(OutErr, errno);
             return -1;
         }
         return (ptrdiff_t)N;
@@ -477,9 +763,14 @@ ptrdiff_t __ink_net_sock_write(int64_t Sock, const uint8_t* Buf, size_t Len, int
 
 int32_t __ink_net_sock_shutdown(int64_t Sock, uint32_t How, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0 || How > 2U)
+    {
+        palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
 #if defined(_WIN32)
@@ -490,7 +781,7 @@ int32_t __ink_net_sock_shutdown(int64_t Sock, uint32_t How, int32_t* OutErr)
     if (shutdown((InkSock)Sock, Mode) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return 0;
@@ -498,7 +789,7 @@ int32_t __ink_net_sock_shutdown(int64_t Sock, uint32_t How, int32_t* OutErr)
 
 void __ink_net_sock_close(int64_t Sock)
 {
-    if (Sock < 0 || !ensureNetInit(NULL))
+    if (Sock < 0 || !palNetEnsureReady())
     {
         return;
     }
@@ -507,9 +798,14 @@ void __ink_net_sock_close(int64_t Sock)
 
 int32_t __ink_net_sock_local_addr(int64_t Sock, uint8_t* OutIp, uint8_t* OutIsV6, uint16_t* OutPort, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
     struct sockaddr_storage Addr;
@@ -520,17 +816,27 @@ int32_t __ink_net_sock_local_addr(int64_t Sock, uint8_t* OutIp, uint8_t* OutIsV6
     if (getsockname((InkSock)Sock, (struct sockaddr*)&Addr, &Len) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
-    return extractSockAddr(&Addr, OutIp, OutIsV6, OutPort) ? 0 : -1;
+    if (!extractSockAddr(&Addr, OutIp, OutIsV6, OutPort))
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __ink_net_sock_peer_addr(int64_t Sock, uint8_t* OutIp, uint8_t* OutIsV6, uint16_t* OutPort, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
     struct sockaddr_storage Addr;
@@ -541,17 +847,27 @@ int32_t __ink_net_sock_peer_addr(int64_t Sock, uint8_t* OutIp, uint8_t* OutIsV6,
     if (getpeername((InkSock)Sock, (struct sockaddr*)&Addr, &Len) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
-    return extractSockAddr(&Addr, OutIp, OutIsV6, OutPort) ? 0 : -1;
+    if (!extractSockAddr(&Addr, OutIp, OutIsV6, OutPort))
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    return 0;
 }
 
 int32_t __ink_net_sock_set_nodelay(int64_t Sock, uint8_t On, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
     int Val = On != 0U ? 1 : 0;
@@ -561,7 +877,7 @@ int32_t __ink_net_sock_set_nodelay(int64_t Sock, uint8_t On, int32_t* OutErr)
     if (setsockopt((InkSock)Sock, IPPROTO_TCP, TCP_NODELAY, &Val, (socklen_t)sizeof(Val)) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return 0;
@@ -569,16 +885,21 @@ int32_t __ink_net_sock_set_nodelay(int64_t Sock, uint8_t On, int32_t* OutErr)
 
 int32_t __ink_net_sock_set_nonblocking(int64_t Sock, uint8_t On, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
 #if defined(_WIN32)
     u_long Mode = On != 0U ? 1UL : 0UL;
     if (Ws.Ioctlsocket((InkSock)Sock, FIONBIO, &Mode) != 0)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return 0;
@@ -586,13 +907,13 @@ int32_t __ink_net_sock_set_nonblocking(int64_t Sock, uint8_t On, int32_t* OutErr
     const int Flags = fcntl((InkSock)Sock, F_GETFL, 0);
     if (Flags < 0)
     {
-        setNetErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     const int Next = On != 0U ? (Flags | O_NONBLOCK) : (Flags & ~O_NONBLOCK);
     if (fcntl((InkSock)Sock, F_SETFL, Next) != 0)
     {
-        setNetErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     return 0;
@@ -601,9 +922,14 @@ int32_t __ink_net_sock_set_nonblocking(int64_t Sock, uint8_t On, int32_t* OutErr
 
 int32_t __ink_net_sock_set_timeout(int64_t Sock, uint8_t IsRead, uint64_t Millis, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
     const int Opt = IsRead != 0U ? SO_RCVTIMEO : SO_SNDTIMEO;
@@ -611,13 +937,22 @@ int32_t __ink_net_sock_set_timeout(int64_t Sock, uint8_t IsRead, uint64_t Millis
     DWORD Val = Millis > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (DWORD)Millis;
     if (Ws.Setsockopt((InkSock)Sock, SOL_SOCKET, Opt, (const char*)&Val, (int)sizeof(Val)) != 0)
 #else
+    const uint64_t RawSecs = Millis / INK_MS_PER_SEC;
     struct timeval Tv;
-    Tv.tv_sec = (time_t)(Millis / 1000ULL);
-    Tv.tv_usec = (suseconds_t)((Millis % 1000ULL) * 1000ULL);
+    if (RawSecs > (uint64_t)INT32_MAX)
+    {
+        Tv.tv_sec = (time_t)INT32_MAX;
+        Tv.tv_usec = 0;
+    }
+    else
+    {
+        Tv.tv_sec = (time_t)RawSecs;
+        Tv.tv_usec = (suseconds_t)((Millis % INK_MS_PER_SEC) * 1000ULL);
+    }
     if (setsockopt((InkSock)Sock, SOL_SOCKET, Opt, &Tv, (socklen_t)sizeof(Tv)) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return 0;
@@ -625,20 +960,21 @@ int32_t __ink_net_sock_set_timeout(int64_t Sock, uint8_t IsRead, uint64_t Millis
 
 int64_t __ink_net_udp_bind(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, uint16_t* OutBoundPort, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || IpBytes == NULL)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
         return -1;
     }
+    if (IpBytes == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
     const int Family = IsV6 != 0U ? AF_INET6 : AF_INET;
-#if defined(_WIN32)
-    InkSock S = Ws.Socket(Family, SOCK_DGRAM, IPPROTO_UDP);
-#else
-    InkSock S = socket(Family, SOCK_DGRAM, IPPROTO_UDP);
-#endif
+    InkSock S = openSocket(Family, SOCK_DGRAM, IPPROTO_UDP);
     if (S == INK_INVALID_SOCK)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     struct sockaddr_storage Addr;
@@ -649,7 +985,7 @@ int64_t __ink_net_udp_bind(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, 
     if (bind(S, (const struct sockaddr*)&Addr, AddrLen) != 0)
 #endif
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         closeSockRaw(S);
         return -1;
     }
@@ -671,9 +1007,14 @@ int64_t __ink_net_udp_bind(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, 
 
 ptrdiff_t __ink_net_udp_send_to(int64_t Sock, const uint8_t* Buf, size_t Len, const uint8_t* IpBytes, uint8_t IsV6, uint16_t Port, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0 || IpBytes == NULL)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0 || IpBytes == NULL || (Len > 0U && Buf == NULL))
+    {
+        palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
     struct sockaddr_storage Addr;
@@ -683,21 +1024,21 @@ ptrdiff_t __ink_net_udp_send_to(int64_t Sock, const uint8_t* Buf, size_t Len, co
     const int N = Ws.SendTo((InkSock)Sock, (const char*)Buf, Chunk, 0, (const struct sockaddr*)&Addr, AddrLen);
     if (N < 0)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     return (ptrdiff_t)N;
 #else
     for (;;)
     {
-        const ssize_t N = sendto((InkSock)Sock, Buf, Len, 0, (const struct sockaddr*)&Addr, AddrLen);
+        const ssize_t N = sendto((InkSock)Sock, Buf, Len, posixSendFlags(), (const struct sockaddr*)&Addr, AddrLen);
         if (N < 0)
         {
             if (errno == EINTR)
             {
                 continue;
             }
-            setNetErr(OutErr, errno);
+            palSetErr(OutErr, errno);
             return -1;
         }
         return (ptrdiff_t)N;
@@ -707,9 +1048,14 @@ ptrdiff_t __ink_net_udp_send_to(int64_t Sock, const uint8_t* Buf, size_t Len, co
 
 ptrdiff_t __ink_net_udp_recv_from(int64_t Sock, uint8_t* Buf, size_t Len, uint8_t* OutIp, uint8_t* OutIsV6, uint16_t* OutPort, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
-    if (!ensureNetInit(OutErr) || Sock < 0 || Buf == NULL)
+    palSetErr(OutErr, 0);
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0 || (Len > 0U && Buf == NULL))
+    {
+        palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
     struct sockaddr_storage Peer;
@@ -719,7 +1065,7 @@ ptrdiff_t __ink_net_udp_recv_from(int64_t Sock, uint8_t* Buf, size_t Len, uint8_
     const int N = Ws.RecvFrom((InkSock)Sock, (char*)Buf, Chunk, 0, (struct sockaddr*)&Peer, &PeerLen);
     if (N < 0)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     extractSockAddr(&Peer, OutIp, OutIsV6, OutPort);
@@ -734,7 +1080,7 @@ ptrdiff_t __ink_net_udp_recv_from(int64_t Sock, uint8_t* Buf, size_t Len, uint8_
             {
                 continue;
             }
-            setNetErr(OutErr, errno);
+            palSetErr(OutErr, errno);
             return -1;
         }
         extractSockAddr(&Peer, OutIp, OutIsV6, OutPort);
@@ -745,22 +1091,26 @@ ptrdiff_t __ink_net_udp_recv_from(int64_t Sock, uint8_t* Buf, size_t Len, uint8_
 
 int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t Port, uint8_t* OutIps, uint8_t* OutIsV6s, uint16_t* OutPorts, size_t MaxAddrs, size_t* OutCount, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (OutCount != NULL)
     {
         *OutCount = 0U;
     }
-    if (!ensureNetInit(OutErr) || HostPtr == NULL || HostLen == 0U)
+    if (!ensureNetInit(OutErr))
     {
         return -1;
     }
-    char* Host = (char*)malloc(HostLen + 1U);
+    if (HostPtr == NULL || HostLen == 0U || (MaxAddrs > 0U && (OutIps == NULL || OutIsV6s == NULL || OutPorts == NULL)))
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    char* Host = palUtf8ToCStrAlloc(HostPtr, HostLen);
     if (Host == NULL)
     {
+        palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
-    memcpy(Host, HostPtr, HostLen);
-    Host[HostLen] = '\0';
     char PortStr[16];
     snprintf(PortStr, sizeof(PortStr), "%u", (unsigned)Port);
 
@@ -774,7 +1124,7 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
     free(Host);
     if (Rc != 0)
     {
-        setNetErr(OutErr, Rc);
+        palSetErr(OutErr, Rc);
         return -1;
     }
     size_t Count = 0U;
@@ -807,7 +1157,20 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
     free(Host);
     if (Rc != 0)
     {
-        setNetErr(OutErr, Rc);
+        int Mapped = ENOENT;
+        if (Rc == EAI_SYSTEM && errno != 0)
+        {
+            Mapped = errno;
+        }
+        else if (Rc == EAI_MEMORY)
+        {
+            Mapped = ENOMEM;
+        }
+        else if (Rc == EAI_AGAIN)
+        {
+            Mapped = EAGAIN;
+        }
+        palSetErr(OutErr, Mapped);
         return -1;
     }
     size_t Count = 0U;
@@ -835,24 +1198,29 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
 
 int32_t __ink_net_poll_once(int64_t Sock, uint32_t Events, int32_t TimeoutMs, uint32_t* OutRevents, int32_t* OutErr)
 {
-    setNetErr(OutErr, 0);
+    palSetErr(OutErr, 0);
     if (OutRevents != NULL)
     {
         *OutRevents = 0U;
     }
-    if (!ensureNetInit(OutErr) || Sock < 0)
+    if (!ensureNetInit(OutErr))
     {
+        return -1;
+    }
+    if (Sock < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
         return -1;
     }
 #if defined(_WIN32)
     WSAPOLLFD Pfd;
     Pfd.fd = (InkSock)Sock;
     Pfd.events = 0;
-    if ((Events & 1U) != 0U)
+    if ((Events & INK_POLL_EVENT_READ) != 0U)
     {
         Pfd.events |= POLLRDNORM;
     }
-    if ((Events & 2U) != 0U)
+    if ((Events & INK_POLL_EVENT_WRITE) != 0U)
     {
         Pfd.events |= POLLWRNORM;
     }
@@ -860,21 +1228,21 @@ int32_t __ink_net_poll_once(int64_t Sock, uint32_t Events, int32_t TimeoutMs, ui
     const int Rc = Ws.WsaPoll(&Pfd, 1U, TimeoutMs);
     if (Rc < 0)
     {
-        setNetErr(OutErr, netLastError());
+        palSetErr(OutErr, netLastError());
         return -1;
     }
     uint32_t Out = 0U;
     if ((Pfd.revents & (POLLRDNORM | POLLHUP)) != 0)
     {
-        Out |= 1U;
+        Out |= INK_POLL_EVENT_READ;
     }
     if ((Pfd.revents & POLLWRNORM) != 0)
     {
-        Out |= 2U;
+        Out |= INK_POLL_EVENT_WRITE;
     }
     if ((Pfd.revents & (POLLERR | POLLNVAL)) != 0)
     {
-        Out |= 4U;
+        Out |= INK_POLL_EVENT_ERR;
     }
     if (OutRevents != NULL)
     {
@@ -885,37 +1253,55 @@ int32_t __ink_net_poll_once(int64_t Sock, uint32_t Events, int32_t TimeoutMs, ui
     struct pollfd Pfd;
     Pfd.fd = (InkSock)Sock;
     Pfd.events = 0;
-    if ((Events & 1U) != 0U)
+    if ((Events & INK_POLL_EVENT_READ) != 0U)
     {
         Pfd.events |= POLLIN;
     }
-    if ((Events & 2U) != 0U)
+    if ((Events & INK_POLL_EVENT_WRITE) != 0U)
     {
         Pfd.events |= POLLOUT;
     }
-    Pfd.revents = 0;
+    const uint64_t DeadlineNs = TimeoutMs > 0 ? osMonotonicNowNs() + (uint64_t)TimeoutMs * INK_NS_PER_MS : 0ULL;
+    int RemMs = TimeoutMs;
     int Rc = 0;
-    do
+    for (;;)
     {
-        Rc = poll(&Pfd, 1U, TimeoutMs);
-    } while (Rc < 0 && errno == EINTR);
+        Pfd.revents = 0;
+        Rc = poll(&Pfd, 1U, RemMs);
+        if (Rc >= 0 || errno != EINTR)
+        {
+            break;
+        }
+        if (TimeoutMs > 0)
+        {
+            const uint64_t NowNs = osMonotonicNowNs();
+            if (NowNs >= DeadlineNs)
+            {
+                Rc = 0;
+                break;
+            }
+            const uint64_t RemNs = DeadlineNs - NowNs;
+            const uint64_t NextMs = (RemNs + (INK_NS_PER_MS - 1ULL)) / INK_NS_PER_MS;
+            RemMs = NextMs > (uint64_t)INT32_MAX ? INT32_MAX : (int)NextMs;
+        }
+    }
     if (Rc < 0)
     {
-        setNetErr(OutErr, errno);
+        palSetErr(OutErr, errno);
         return -1;
     }
     uint32_t Out = 0U;
     if ((Pfd.revents & (POLLIN | POLLHUP)) != 0)
     {
-        Out |= 1U;
+        Out |= INK_POLL_EVENT_READ;
     }
     if ((Pfd.revents & POLLOUT) != 0)
     {
-        Out |= 2U;
+        Out |= INK_POLL_EVENT_WRITE;
     }
     if ((Pfd.revents & (POLLERR | POLLNVAL)) != 0)
     {
-        Out |= 4U;
+        Out |= INK_POLL_EVENT_ERR;
     }
     if (OutRevents != NULL)
     {

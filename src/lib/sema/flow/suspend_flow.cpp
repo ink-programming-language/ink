@@ -501,6 +501,7 @@ namespace ink::sema
             Enclosing[Cursor.Index] = true;
             Snapshot.Cleanup.push_back({.Kind = hir::SuspendCleanupKind::Scope, .Scope = Cursor, .DeferEnd = DeferEnds[Cursor.Index]});
         }
+        const auto RawGuard = Session.wellKnownItems().tryGet(WellKnownItemKind::RawMutexGuardType);
         const auto Guard = Session.wellKnownItems().tryGet(WellKnownItemKind::MutexGuardType);
         std::vector<core::DiagnosticRelatedInformation> Related;
         for (std::uint32_t I = 0; I < State.LocalSlotStates.size(); ++I)
@@ -519,7 +520,8 @@ namespace ink::sema
             {
                 Snapshot.Initialized.push_back(IdOfSlot);
             }
-            if (Guard && Initialized && !Slot.IsReferenceBinding && Type.NominalDef == *Guard)
+            const bool IsMutexGuard = (RawGuard && Type.NominalDef == *RawGuard) || (Guard && Type.NominalDef == *Guard);
+            if (IsMutexGuard && Initialized && !Slot.IsReferenceBinding)
             {
                 Related.push_back({core::DiagnosticRelatedKind::PreviousDeclaration, Slot.Source, Slot.Span, {}});
             }

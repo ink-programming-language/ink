@@ -153,9 +153,19 @@ extend mut_slice[T] {
 
 ## 基础协议与结果类型
 
-`std.core` 定义上层标准库复用的基础接口、错误结果容器与低层生命周期封装。
+`std.core` 定义上层标准库复用的基础接口、布局与原始内存原语、错误结果容器与低层生命周期封装。
 
 ```ink
+template[T: type] public comptime func sizeOf() -> usize { /* ... */ }
+template[T: type] public comptime func alignOf() -> usize { /* ... */ }
+template[T: type] public func copyNonOverlapping(dst: *T, src: *const T, count: usize) -> void { /* ... */ }
+template[T: type] public func copyOverlapping(dst: *T, src: *const T, count: usize) -> void { /* ... */ }
+public func writeBytes(dst: *u8, value: u8, count: usize) -> void { /* ... */ }
+public func compareBytes(a: *const u8, b: *const u8, count: usize) -> i32 { /* ... */ }
+template[T: type] where (isUnmanaged(T)) public func zeroed() -> T { /* ... */ }
+template[T: type] where (isMovable(T)) public func replace(dst: &T, src: T) -> T { /* ... */ }
+template[T: type] where (isMovable(T)) public func forget(value: T) -> void { /* ... */ }
+
 public enum Ordering {
     case Less = -1, Equal = 0, Greater = 1;
 }
@@ -225,9 +235,25 @@ template[T: type]
 public struct ManuallyDrop {
     public func __construct__(&self, value: T) -> void { /* ... */ } // 当 isMovable(T)
     public func intoInner(self) -> T { /* ... */ }                   // 当 isMovable(T)
+    template[Args: type...]
+    public static func emplace(forward args: Args...) -> Self { /* ... */ }
+    public func asPtr(&const self) -> *const T { /* ... */ }
+    public func asMutPtr(&self) -> *T { /* ... */ }
     public func get(&const self) -> &const T { /* ... */ }
     public func getMut(&self) -> &T { /* ... */ }
     public func drop(&self) -> void { /* ... */ }
+}
+
+template[T: type] where (isMovable(T))
+#[noncopyable]
+public struct Cell {
+    public func __construct__(&self, value: T) -> void { /* ... */ }
+    public func get(&const self) -> T { /* ... */ }                  // 当 isCopyConstructible(T)
+    public func set(&const self, value: T) -> void { /* ... */ }
+    public func replace(&const self, value: T) -> T { /* ... */ }
+    public func getMut(&self) -> &T { /* ... */ }
+    public func asPtr(&const self) -> *T { /* ... */ }
+    public func intoInner(self) -> T { /* ... */ }
 }
 
 template[T: type, E: type]

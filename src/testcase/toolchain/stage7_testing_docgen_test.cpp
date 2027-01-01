@@ -55,7 +55,15 @@ namespace
             auto Lock = ink::core::ScopedFileLock::acquireExclusive(Root / ".build.lock");
             if (fs::is_regular_file(Marker, Ec) && !Ec)
             {
-                return Root;
+                std::error_code TimeEc;
+                const auto MarkerTime = fs::last_write_time(Marker, TimeEc);
+                const auto BuilderTime = fs::last_write_time(fs::path(INK_TEST_INK_STD_BUILD_EXE), TimeEc);
+                const auto ManifestTime = fs::last_write_time(fs::path(INK_TEST_STD_MANIFEST), TimeEc);
+                if (!TimeEc && MarkerTime >= BuilderTime && MarkerTime >= ManifestTime)
+                {
+                    return Root;
+                }
+                fs::remove_all(Root / HostTriple, Ec);
             }
             const auto Res = ink::test::runProcess(
                 fs::path(INK_TEST_INK_STD_BUILD_EXE),

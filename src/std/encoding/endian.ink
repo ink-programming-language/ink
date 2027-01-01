@@ -1,4 +1,4 @@
-// std.encoding.endian — Little-endian & big-endian primitive encoding/decoding and binary cursor helpers.
+// std.encoding.endian — Little-endian & big-endian primitive encoding/decoding and symmetric binary cursors.
 
 from std.core import Error, Result;
 from std.collections import List;
@@ -109,7 +109,7 @@ public func writeF32Be(dst: mut_slice[u8], v: f32) -> void { writeU32Be(dst, v.t
 public func writeF64Be(dst: mut_slice[u8], v: f64) -> void { writeU64Be(dst, v.toBits()); }
 
 // ============================================================================
-// ByteReader & ByteWriter — Bounds-checked sequential binary readers/writers
+// ByteReader & ByteWriter — Bounds-checked symmetric sequential binary cursors
 // ============================================================================
 
 public struct ByteReader {
@@ -123,60 +123,127 @@ public struct ByteReader {
 
     public func position(&const self) -> usize { return self.pos; }
     public func remaining(&const self) -> usize { return self.data.len() - self.pos; }
+    public func isEmpty(&const self) -> bool { return self.pos >= self.data.len(); }
+
+    private func takeSlice(&self, count: usize, what: &const string) -> Result[slice[u8], EndianError] {
+        if (count > self.data.len() - self.pos) {
+            return Result[slice[u8], EndianError].err(EndianError("unexpected EOF reading " + what));
+        }
+        const s = self.data[self.pos..(self.pos + count)];
+        self.pos += count;
+        return Result[slice[u8], EndianError].ok(s);
+    }
+
+    public func skip(&self, count: usize) -> Result[tuple[], EndianError] {
+        var r = self.takeSlice(count, "bytes");
+        if (r.isErr()) { return Result[tuple[], EndianError].err(r.takeError()); }
+        return Result[tuple[], EndianError].ok(());
+    }
+
+    public func readBytes(&self, count: usize) -> Result[slice[u8], EndianError] {
+        return self.takeSlice(count, "bytes");
+    }
 
     public func readU8(&self) -> Result[u8, EndianError] {
-        if (self.pos + 1 > self.data.len()) { return Result[u8, EndianError].err(EndianError("unexpected EOF reading u8")); }
-        const v = self.data[self.pos];
-        self.pos += 1;
-        return Result[u8, EndianError].ok(v);
+        var s = self.takeSlice(1, "u8");
+        if (s.isErr()) { return Result[u8, EndianError].err(s.takeError()); }
+        return Result[u8, EndianError].ok(s.value()[0]);
+    }
+
+    public func readI8(&self) -> Result[i8, EndianError] {
+        var r = self.readU8();
+        if (r.isErr()) { return Result[i8, EndianError].err(r.takeError()); }
+        return Result[i8, EndianError].ok(cast[i8](r.value()));
     }
 
     public func readU16Le(&self) -> Result[u16, EndianError] {
-        if (self.pos + 2 > self.data.len()) { return Result[u16, EndianError].err(EndianError("unexpected EOF reading u16")); }
-        const v = readU16Le(self.data[self.pos..(self.pos + 2)]);
-        self.pos += 2;
-        return Result[u16, EndianError].ok(v);
+        var s = self.takeSlice(2, "u16");
+        if (s.isErr()) { return Result[u16, EndianError].err(s.takeError()); }
+        return Result[u16, EndianError].ok(readU16Le(s.value()));
     }
 
     public func readU32Le(&self) -> Result[u32, EndianError] {
-        if (self.pos + 4 > self.data.len()) { return Result[u32, EndianError].err(EndianError("unexpected EOF reading u32")); }
-        const v = readU32Le(self.data[self.pos..(self.pos + 4)]);
-        self.pos += 4;
-        return Result[u32, EndianError].ok(v);
+        var s = self.takeSlice(4, "u32");
+        if (s.isErr()) { return Result[u32, EndianError].err(s.takeError()); }
+        return Result[u32, EndianError].ok(readU32Le(s.value()));
     }
 
     public func readU64Le(&self) -> Result[u64, EndianError] {
-        if (self.pos + 8 > self.data.len()) { return Result[u64, EndianError].err(EndianError("unexpected EOF reading u64")); }
-        const v = readU64Le(self.data[self.pos..(self.pos + 8)]);
-        self.pos += 8;
-        return Result[u64, EndianError].ok(v);
+        var s = self.takeSlice(8, "u64");
+        if (s.isErr()) { return Result[u64, EndianError].err(s.takeError()); }
+        return Result[u64, EndianError].ok(readU64Le(s.value()));
     }
 
-    public func readU16Be(&self) -> Result[u16, EndianError] {
-        if (self.pos + 2 > self.data.len()) { return Result[u16, EndianError].err(EndianError("unexpected EOF reading u16")); }
-        const v = readU16Be(self.data[self.pos..(self.pos + 2)]);
-        self.pos += 2;
-        return Result[u16, EndianError].ok(v);
+    public func readI16Le(&self) -> Result[i16, EndianError] {
+        var r = self.readU16Le();
+        if (r.isErr()) { return Result[i16, EndianError].err(r.takeError()); }
+        return Result[i16, EndianError].ok(cast[i16](r.value()));
     }
 
-    public func readU32Be(&self) -> Result[u32, EndianError] {
-        if (self.pos + 4 > self.data.len()) { return Result[u32, EndianError].err(EndianError("unexpected EOF reading u32")); }
-        const v = readU32Be(self.data[self.pos..(self.pos + 4)]);
-        self.pos += 4;
-        return Result[u32, EndianError].ok(v);
+    public func readI32Le(&self) -> Result[i32, EndianError] {
+        var r = self.readU32Le();
+        if (r.isErr()) { return Result[i32, EndianError].err(r.takeError()); }
+        return Result[i32, EndianError].ok(cast[i32](r.value()));
     }
 
-    public func readU64Be(&self) -> Result[u64, EndianError] {
-        if (self.pos + 8 > self.data.len()) { return Result[u64, EndianError].err(EndianError("unexpected EOF reading u64")); }
-        const v = readU64Be(self.data[self.pos..(self.pos + 8)]);
-        self.pos += 8;
-        return Result[u64, EndianError].ok(v);
+    public func readI64Le(&self) -> Result[i64, EndianError] {
+        var r = self.readU64Le();
+        if (r.isErr()) { return Result[i64, EndianError].err(r.takeError()); }
+        return Result[i64, EndianError].ok(cast[i64](r.value()));
+    }
+
+    public func readF32Le(&self) -> Result[f32, EndianError] {
+        var r = self.readU32Le();
+        if (r.isErr()) { return Result[f32, EndianError].err(r.takeError()); }
+        return Result[f32, EndianError].ok(f32.fromBits(r.value()));
     }
 
     public func readF64Le(&self) -> Result[f64, EndianError] {
         var r = self.readU64Le();
         if (r.isErr()) { return Result[f64, EndianError].err(r.takeError()); }
         return Result[f64, EndianError].ok(f64.fromBits(r.value()));
+    }
+
+    public func readU16Be(&self) -> Result[u16, EndianError] {
+        var s = self.takeSlice(2, "u16");
+        if (s.isErr()) { return Result[u16, EndianError].err(s.takeError()); }
+        return Result[u16, EndianError].ok(readU16Be(s.value()));
+    }
+
+    public func readU32Be(&self) -> Result[u32, EndianError] {
+        var s = self.takeSlice(4, "u32");
+        if (s.isErr()) { return Result[u32, EndianError].err(s.takeError()); }
+        return Result[u32, EndianError].ok(readU32Be(s.value()));
+    }
+
+    public func readU64Be(&self) -> Result[u64, EndianError] {
+        var s = self.takeSlice(8, "u64");
+        if (s.isErr()) { return Result[u64, EndianError].err(s.takeError()); }
+        return Result[u64, EndianError].ok(readU64Be(s.value()));
+    }
+
+    public func readI16Be(&self) -> Result[i16, EndianError] {
+        var r = self.readU16Be();
+        if (r.isErr()) { return Result[i16, EndianError].err(r.takeError()); }
+        return Result[i16, EndianError].ok(cast[i16](r.value()));
+    }
+
+    public func readI32Be(&self) -> Result[i32, EndianError] {
+        var r = self.readU32Be();
+        if (r.isErr()) { return Result[i32, EndianError].err(r.takeError()); }
+        return Result[i32, EndianError].ok(cast[i32](r.value()));
+    }
+
+    public func readI64Be(&self) -> Result[i64, EndianError] {
+        var r = self.readU64Be();
+        if (r.isErr()) { return Result[i64, EndianError].err(r.takeError()); }
+        return Result[i64, EndianError].ok(cast[i64](r.value()));
+    }
+
+    public func readF32Be(&self) -> Result[f32, EndianError] {
+        var r = self.readU32Be();
+        if (r.isErr()) { return Result[f32, EndianError].err(r.takeError()); }
+        return Result[f32, EndianError].ok(f32.fromBits(r.value()));
     }
 
     public func readF64Be(&self) -> Result[f64, EndianError] {
@@ -194,45 +261,88 @@ public struct ByteWriter {
         self.buf = List[u8]();
     }
 
+    public static func withCapacity(cap: usize) -> Self {
+        var out = Self();
+        out.buf = List[u8].withCapacity(cap);
+        return out;
+    }
+
     public func len(&const self) -> usize { return self.buf.len(); }
+    public func isEmpty(&const self) -> bool { return self.buf.isEmpty(); }
     public func asBytes(&const self) -> slice[u8] { return self.buf.asSlice(); }
+    public func clear(&self) -> void { self.buf.clear(); }
+
+    public func intoBytes(self) -> List[u8] {
+        var owned = move(self);
+        var out = List[u8]();
+        swap(out, owned.buf);
+        return out;
+    }
+
+    public func writeBytes(&self, bytes: slice[u8]) -> void {
+        self.buf.extendFromSlice(bytes);
+    }
 
     public func writeU8(&self, v: u8) -> void { self.buf.push(v); }
+    public func writeI8(&self, v: i8) -> void { self.buf.push(cast[u8](v)); }
 
     public func writeU16Le(&self, v: u16) -> void {
-        self.buf.push(cast[u8](v & 0xFF));
-        self.buf.push(cast[u8]((v >> 8) & 0xFF));
+        var tmp: array[u8, 2] = [0; 2];
+        const dst: mut_slice[u8] = tmp;
+        writeU16Le(dst, v);
+        const view: slice[u8] = tmp;
+        self.buf.extendFromSlice(view);
     }
 
     public func writeU32Le(&self, v: u32) -> void {
-        self.buf.push(cast[u8](v & 0xFF));
-        self.buf.push(cast[u8]((v >> 8) & 0xFF));
-        self.buf.push(cast[u8]((v >> 16) & 0xFF));
-        self.buf.push(cast[u8]((v >> 24) & 0xFF));
+        var tmp: array[u8, 4] = [0; 4];
+        const dst: mut_slice[u8] = tmp;
+        writeU32Le(dst, v);
+        const view: slice[u8] = tmp;
+        self.buf.extendFromSlice(view);
     }
 
     public func writeU64Le(&self, v: u64) -> void {
-        self.writeU32Le(cast[u32](v & 0xFFFFFFFF));
-        self.writeU32Le(cast[u32](v >> 32));
+        var tmp: array[u8, 8] = [0; 8];
+        const dst: mut_slice[u8] = tmp;
+        writeU64Le(dst, v);
+        const view: slice[u8] = tmp;
+        self.buf.extendFromSlice(view);
     }
 
+    public func writeI16Le(&self, v: i16) -> void { self.writeU16Le(cast[u16](v)); }
+    public func writeI32Le(&self, v: i32) -> void { self.writeU32Le(cast[u32](v)); }
+    public func writeI64Le(&self, v: i64) -> void { self.writeU64Le(cast[u64](v)); }
+    public func writeF32Le(&self, v: f32) -> void { self.writeU32Le(v.toBits()); }
+    public func writeF64Le(&self, v: f64) -> void { self.writeU64Le(v.toBits()); }
+
     public func writeU16Be(&self, v: u16) -> void {
-        self.buf.push(cast[u8]((v >> 8) & 0xFF));
-        self.buf.push(cast[u8](v & 0xFF));
+        var tmp: array[u8, 2] = [0; 2];
+        const dst: mut_slice[u8] = tmp;
+        writeU16Be(dst, v);
+        const view: slice[u8] = tmp;
+        self.buf.extendFromSlice(view);
     }
 
     public func writeU32Be(&self, v: u32) -> void {
-        self.buf.push(cast[u8]((v >> 24) & 0xFF));
-        self.buf.push(cast[u8]((v >> 16) & 0xFF));
-        self.buf.push(cast[u8]((v >> 8) & 0xFF));
-        self.buf.push(cast[u8](v & 0xFF));
+        var tmp: array[u8, 4] = [0; 4];
+        const dst: mut_slice[u8] = tmp;
+        writeU32Be(dst, v);
+        const view: slice[u8] = tmp;
+        self.buf.extendFromSlice(view);
     }
 
     public func writeU64Be(&self, v: u64) -> void {
-        self.writeU32Be(cast[u32](v >> 32));
-        self.writeU32Be(cast[u32](v & 0xFFFFFFFF));
+        var tmp: array[u8, 8] = [0; 8];
+        const dst: mut_slice[u8] = tmp;
+        writeU64Be(dst, v);
+        const view: slice[u8] = tmp;
+        self.buf.extendFromSlice(view);
     }
 
-    public func writeF64Le(&self, v: f64) -> void { self.writeU64Le(v.toBits()); }
+    public func writeI16Be(&self, v: i16) -> void { self.writeU16Be(cast[u16](v)); }
+    public func writeI32Be(&self, v: i32) -> void { self.writeU32Be(cast[u32](v)); }
+    public func writeI64Be(&self, v: i64) -> void { self.writeU64Be(cast[u64](v)); }
+    public func writeF32Be(&self, v: f32) -> void { self.writeU32Be(v.toBits()); }
     public func writeF64Be(&self, v: f64) -> void { self.writeU64Be(v.toBits()); }
 }

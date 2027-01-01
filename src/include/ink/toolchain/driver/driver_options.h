@@ -32,7 +32,6 @@ namespace ink::toolchain::driver
         NoCore = 1,
         BuildingBuiltin = 2,
         BuildingCore = 3,
-        BuildingStdConcurrency = 4,
     };
 
     std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept;

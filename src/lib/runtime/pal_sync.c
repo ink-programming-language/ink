@@ -1,95 +1,13 @@
 #include "ink/runtime/runtime.h"
 #include "os_sync.h"
+#include "pal_internal.h"
 
-#include <errno.h>
 #include <stdlib.h>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
+#if !defined(_WIN32)
 #include <pthread.h>
 #include <sched.h>
 #endif
-
-// Internal mutex-condvar hook implemented in mutex.c.
-extern bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t Millis);
-
-size_t __ink_arc_inc(size_t* Counter)
-{
-#if defined(_WIN32)
-#if defined(_WIN64)
-    return (size_t)InterlockedIncrement64((volatile LONG64*)Counter) - 1U;
-#else
-    return (size_t)InterlockedIncrement((volatile LONG*)Counter) - 1U;
-#endif
-#else
-    return __atomic_fetch_add(Counter, 1U, __ATOMIC_RELAXED);
-#endif
-}
-
-size_t __ink_arc_dec(size_t* Counter)
-{
-#if defined(_WIN32)
-#if defined(_WIN64)
-    return (size_t)InterlockedDecrement64((volatile LONG64*)Counter) + 1U;
-#else
-    return (size_t)InterlockedDecrement((volatile LONG*)Counter) + 1U;
-#endif
-#else
-    return __atomic_fetch_sub(Counter, 1U, __ATOMIC_ACQ_REL);
-#endif
-}
-
-size_t __ink_arc_load(const size_t* Counter)
-{
-#if defined(_WIN32)
-#if defined(_WIN64)
-    return (size_t)InterlockedCompareExchange64((volatile LONG64*)Counter, 0, 0);
-#else
-    return (size_t)InterlockedCompareExchange((volatile LONG*)Counter, 0, 0);
-#endif
-#else
-    return __atomic_load_n(Counter, __ATOMIC_ACQUIRE);
-#endif
-}
-
-bool __ink_arc_try_inc_nonzero(size_t* Counter)
-{
-#if defined(_WIN32)
-    for (;;)
-    {
-        const size_t Cur = __ink_arc_load(Counter);
-        if (Cur == 0U)
-        {
-            return false;
-        }
-#if defined(_WIN64)
-        if ((size_t)InterlockedCompareExchange64((volatile LONG64*)Counter, (LONG64)(Cur + 1U), (LONG64)Cur) == Cur)
-        {
-            return true;
-        }
-#else
-        if ((size_t)InterlockedCompareExchange((volatile LONG*)Counter, (LONG)(Cur + 1U), (LONG)Cur) == Cur)
-        {
-            return true;
-        }
-#endif
-    }
-#else
-    size_t Cur = __atomic_load_n(Counter, __ATOMIC_RELAXED);
-    while (Cur != 0U)
-    {
-        if (__atomic_compare_exchange_n(Counter, &Cur, Cur + 1U, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        {
-            return true;
-        }
-    }
-    return false;
-#endif
-}
 
 typedef struct InkThreadStart
 {
@@ -100,7 +18,7 @@ typedef struct InkThreadStart
 typedef struct InkThreadHandle
 {
         InkOsThread OsHandle;
-        bool Active;
+        InkOsThreadId ThreadId;
 } InkThreadHandle;
 
 static INK_OS_THREAD_RETURN inkThreadTrampoline(INK_OS_THREAD_ARG Raw)
@@ -115,10 +33,7 @@ static INK_OS_THREAD_RETURN inkThreadTrampoline(INK_OS_THREAD_ARG Raw)
 
 void* __ink_thread_spawn(void (*Entry)(void*), void* Arg, int32_t* OutErr)
 {
-    if (OutErr != NULL)
-    {
-        *OutErr = 0;
-    }
+    palSetErr(OutErr, 0);
     if (Entry == NULL)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
@@ -129,33 +44,19 @@ void* __ink_thread_spawn(void (*Entry)(void*), void* Arg, int32_t* OutErr)
     {
         free(Start);
         free(Handle);
-        if (OutErr != NULL)
-        {
-#if defined(_WIN32)
-            *OutErr = (int32_t)ERROR_OUTOFMEMORY;
-#else
-            *OutErr = ENOMEM;
-#endif
-        }
+        palSetErr(OutErr, INK_OS_ENOMEM);
         return NULL;
     }
     Start->Entry = Entry;
     Start->Arg = Arg;
-    if (!osThreadCreate(&Handle->OsHandle, inkThreadTrampoline, Start))
+    const int32_t Err = osThreadCreate(&Handle->OsHandle, inkThreadTrampoline, Start);
+    if (Err != 0)
     {
         free(Start);
         free(Handle);
-        if (OutErr != NULL)
-        {
-#if defined(_WIN32)
-            *OutErr = (int32_t)GetLastError();
-#else
-            *OutErr = EAGAIN;
-#endif
-        }
+        palSetErr(OutErr, Err);
         return NULL;
     }
-    Handle->Active = true;
     return Handle;
 }
 
@@ -163,13 +64,13 @@ int32_t __ink_thread_join(void* HandleRaw)
 {
     if (HandleRaw == NULL)
     {
-        return -1;
+        return INK_OS_EINVAL;
     }
     InkThreadHandle* Handle = (InkThreadHandle*)HandleRaw;
-    if (Handle->Active)
+    const int32_t Err = osThreadJoin(Handle->OsHandle);
+    if (Err != 0)
     {
-        osThreadJoin(Handle->OsHandle);
-        Handle->Active = false;
+        return Err;
     }
     free(Handle);
     return 0;
@@ -182,25 +83,13 @@ void __ink_thread_detach(void* HandleRaw)
         return;
     }
     InkThreadHandle* Handle = (InkThreadHandle*)HandleRaw;
-    if (Handle->Active)
-    {
-#if defined(_WIN32)
-        CloseHandle(Handle->OsHandle);
-#else
-        pthread_detach(Handle->OsHandle);
-#endif
-        Handle->Active = false;
-    }
+    osThreadDetach(Handle->OsHandle);
     free(Handle);
 }
 
 uint64_t __ink_thread_current_id(void)
 {
-#if defined(_WIN32)
-    return (uint64_t)GetCurrentThreadId();
-#else
-    return (uint64_t)(uintptr_t)pthread_self();
-#endif
+    return osUniqueThreadId();
 }
 
 void __ink_thread_yield(void)
@@ -220,6 +109,15 @@ typedef struct InkRwLock
         pthread_rwlock_t Lock;
 #endif
 } InkRwLock;
+
+static InkRwLock* requireRwLock(void* RwRaw)
+{
+    if (RwRaw == NULL)
+    {
+        __ink_trap(INK_TRAP_NULL_DEREF);
+    }
+    return (InkRwLock*)RwRaw;
+}
 
 void* __ink_rwlock_create(void)
 {
@@ -248,68 +146,101 @@ void __ink_rwlock_destroy(void* RwRaw)
     }
     InkRwLock* Rw = (InkRwLock*)RwRaw;
 #if !defined(_WIN32)
-    pthread_rwlock_destroy(&Rw->Lock);
+    if (pthread_rwlock_destroy(&Rw->Lock) != 0)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #endif
     free(Rw);
 }
 
 void __ink_rwlock_read_lock(void* RwRaw)
 {
-    InkRwLock* Rw = (InkRwLock*)RwRaw;
+    InkRwLock* Rw = requireRwLock(RwRaw);
 #if defined(_WIN32)
     AcquireSRWLockShared(&Rw->Lock);
 #else
-    pthread_rwlock_rdlock(&Rw->Lock);
+    if (pthread_rwlock_rdlock(&Rw->Lock) != 0)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #endif
 }
 
 bool __ink_rwlock_try_read_lock(void* RwRaw)
 {
-    InkRwLock* Rw = (InkRwLock*)RwRaw;
+    InkRwLock* Rw = requireRwLock(RwRaw);
 #if defined(_WIN32)
     return TryAcquireSRWLockShared(&Rw->Lock) != 0;
 #else
-    return pthread_rwlock_tryrdlock(&Rw->Lock) == 0;
+    const int Rc = pthread_rwlock_tryrdlock(&Rw->Lock);
+    if (Rc == 0)
+    {
+        return true;
+    }
+    if (Rc == EBUSY || Rc == EAGAIN)
+    {
+        return false;
+    }
+    __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
 #endif
 }
 
 void __ink_rwlock_read_unlock(void* RwRaw)
 {
-    InkRwLock* Rw = (InkRwLock*)RwRaw;
+    InkRwLock* Rw = requireRwLock(RwRaw);
 #if defined(_WIN32)
     ReleaseSRWLockShared(&Rw->Lock);
 #else
-    pthread_rwlock_unlock(&Rw->Lock);
+    if (pthread_rwlock_unlock(&Rw->Lock) != 0)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #endif
 }
 
 void __ink_rwlock_write_lock(void* RwRaw)
 {
-    InkRwLock* Rw = (InkRwLock*)RwRaw;
+    InkRwLock* Rw = requireRwLock(RwRaw);
 #if defined(_WIN32)
     AcquireSRWLockExclusive(&Rw->Lock);
 #else
-    pthread_rwlock_wrlock(&Rw->Lock);
+    if (pthread_rwlock_wrlock(&Rw->Lock) != 0)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #endif
 }
 
 bool __ink_rwlock_try_write_lock(void* RwRaw)
 {
-    InkRwLock* Rw = (InkRwLock*)RwRaw;
+    InkRwLock* Rw = requireRwLock(RwRaw);
 #if defined(_WIN32)
     return TryAcquireSRWLockExclusive(&Rw->Lock) != 0;
 #else
-    return pthread_rwlock_trywrlock(&Rw->Lock) == 0;
+    const int Rc = pthread_rwlock_trywrlock(&Rw->Lock);
+    if (Rc == 0)
+    {
+        return true;
+    }
+    if (Rc == EBUSY)
+    {
+        return false;
+    }
+    __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
 #endif
 }
 
 void __ink_rwlock_write_unlock(void* RwRaw)
 {
-    InkRwLock* Rw = (InkRwLock*)RwRaw;
+    InkRwLock* Rw = requireRwLock(RwRaw);
 #if defined(_WIN32)
     ReleaseSRWLockExclusive(&Rw->Lock);
 #else
-    pthread_rwlock_unlock(&Rw->Lock);
+    if (pthread_rwlock_unlock(&Rw->Lock) != 0)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #endif
 }
 
@@ -317,6 +248,15 @@ typedef struct InkCondvar
 {
         InkOsCond Cond;
 } InkCondvar;
+
+static InkCondvar* requireCondvar(void* CvRaw)
+{
+    if (CvRaw == NULL)
+    {
+        __ink_trap(INK_TRAP_NULL_DEREF);
+    }
+    return (InkCondvar*)CvRaw;
+}
 
 void* __ink_condvar_create(void)
 {
@@ -336,34 +276,42 @@ void __ink_condvar_destroy(void* CvRaw)
         return;
     }
     InkCondvar* Cv = (InkCondvar*)CvRaw;
+#if !defined(_WIN32)
+    if (osCondDestroyChecked(&Cv->Cond) != 0)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
+#else
     osCondDestroy(&Cv->Cond);
+#endif
     free(Cv);
 }
 
 void __ink_condvar_wait(void* CvRaw, void* RawMutex)
 {
-    InkCondvar* Cv = (InkCondvar*)CvRaw;
+    InkCondvar* Cv = requireCondvar(CvRaw);
     (void)inkMutexCondWait(RawMutex, &Cv->Cond, false, 0ULL);
 }
 
 bool __ink_condvar_wait_ms(void* CvRaw, void* RawMutex, uint64_t Millis)
 {
-    InkCondvar* Cv = (InkCondvar*)CvRaw;
+    InkCondvar* Cv = requireCondvar(CvRaw);
     return inkMutexCondWait(RawMutex, &Cv->Cond, true, Millis);
 }
 
 void __ink_condvar_notify_one(void* CvRaw)
 {
-    InkCondvar* Cv = (InkCondvar*)CvRaw;
+    InkCondvar* Cv = requireCondvar(CvRaw);
     osCondSignalOne(&Cv->Cond);
 }
 
 void __ink_condvar_notify_all(void* CvRaw)
 {
-    InkCondvar* Cv = (InkCondvar*)CvRaw;
+    InkCondvar* Cv = requireCondvar(CvRaw);
     osCondSignalAll(&Cv->Cond);
 }
 
+// Encode OS TLS keys as (raw_key + 1) so 0 is strictly reserved as an invalid/empty sentinel.
 uint64_t __ink_tls_create(void)
 {
 #if defined(_WIN32)
@@ -372,40 +320,58 @@ uint64_t __ink_tls_create(void)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
-    return (uint64_t)Key;
+    return (uint64_t)Key + 1ULL;
 #else
     pthread_key_t Key;
     if (pthread_key_create(&Key, NULL) != 0)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
-    return (uint64_t)Key;
+    return (uint64_t)Key + 1ULL;
 #endif
 }
 
 void __ink_tls_destroy(uint64_t Key)
 {
+    if (Key == 0ULL)
+    {
+        return;
+    }
 #if defined(_WIN32)
-    TlsFree((DWORD)Key);
+    TlsFree((DWORD)(Key - 1ULL));
 #else
-    pthread_key_delete((pthread_key_t)Key);
+    pthread_key_delete((pthread_key_t)(Key - 1ULL));
 #endif
 }
 
 void* __ink_tls_get(uint64_t Key)
 {
+    if (Key == 0ULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #if defined(_WIN32)
-    return TlsGetValue((DWORD)Key);
+    return TlsGetValue((DWORD)(Key - 1ULL));
 #else
-    return pthread_getspecific((pthread_key_t)Key);
+    return pthread_getspecific((pthread_key_t)(Key - 1ULL));
 #endif
 }
 
 void __ink_tls_set(uint64_t Key, void* Value)
 {
+    if (Key == 0ULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #if defined(_WIN32)
-    TlsSetValue((DWORD)Key, Value);
+    if (!TlsSetValue((DWORD)(Key - 1ULL), Value))
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
 #else
-    pthread_setspecific((pthread_key_t)Key, Value);
+    if (pthread_setspecific((pthread_key_t)(Key - 1ULL), Value) != 0)
+    {
+        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+    }
 #endif
 }

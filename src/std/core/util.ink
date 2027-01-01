@@ -1,9 +1,43 @@
 // Internal helper utilities for std.core (multi-module std.core.util).
 
+// Shared ASCII hex nibble encoding and decoding helpers.
+public func hexDigit(nibble: u8, uppercase: bool) -> u8 {
+    const n = nibble & 0x0F;
+    if (n < 10) {
+        return cast[u8](48) + n;
+    }
+    const base: u8 = if (uppercase) cast[u8](65) else cast[u8](97);
+    return base + (n - 10);
+}
+
+public func decodeHexNibble(b: u8) -> i32 {
+    if (b >= 48 && b <= 57) {
+        return cast[i32](b - 48);
+    }
+    if (b >= 65 && b <= 70) {
+        return cast[i32](b - 55);
+    }
+    if (b >= 97 && b <= 102) {
+        return cast[i32](b - 87);
+    }
+    return -1;
+}
+
+// Shared SplitMix64 mixing step (used by std.hash and std.rand).
+public func splitMix64Mix(value: u64) -> u64 {
+    var x: u64 = value + 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
 // Write ASCII decimal digits for `value` into the tail of `out` (len >= 20)
 // and return the starting offset within `out`.
 public func formatUnsignedDecimalBytes(value: u64, out: mut_slice[u8]) -> usize {
     var pos: usize = out.len();
+    if (pos == 0) {
+        return 0;
+    }
     if (value == 0) {
         pos -= 1;
         out[pos] = 48;
@@ -24,8 +58,11 @@ public func formatSignedDecimalBytes(value: i64, out: mut_slice[u8]) -> usize {
     if (value >= 0) {
         return formatUnsignedDecimalBytes(cast[u64](value), out);
     }
-    // Avoid overflow on i64.MIN (-9223372036854775808) by peeling off the last digit first.
     var pos: usize = out.len();
+    if (pos == 0) {
+        return 0;
+    }
+    // Avoid overflow on i64.MIN (-9223372036854775808) by peeling off the last digit first.
     pos -= 1;
     out[pos] = cast[u8](48 + cast[u64](-(value % 10)));
     var cur: u64 = cast[u64](-(value / 10));
@@ -41,6 +78,9 @@ public func formatSignedDecimalBytes(value: i64, out: mut_slice[u8]) -> usize {
 
 // Format unsigned integer in radix 2..=36 into tail of `out` (len >= 65).
 public func formatUnsignedRadixBytes(value: u64, radix: u32, uppercase: bool, out: mut_slice[u8]) -> usize {
+    if (radix < 2 || radix > 36 || out.len() == 0) {
+        return out.len();
+    }
     const base: u64 = cast[u64](radix);
     var pos: usize = out.len();
     if (value == 0) {
@@ -65,6 +105,9 @@ public func formatUnsignedRadixBytes(value: u64, radix: u32, uppercase: bool, ou
 
 // Format signed integer in radix 2..=36 into tail of `out` (len >= 66).
 public func formatSignedRadixBytes(value: i64, radix: u32, uppercase: bool, out: mut_slice[u8]) -> usize {
+    if (radix < 2 || radix > 36 || out.len() == 0) {
+        return out.len();
+    }
     if (value >= 0) {
         return formatUnsignedRadixBytes(cast[u64](value), radix, uppercase, out);
     }
@@ -95,7 +138,7 @@ public func formatSignedRadixBytes(value: i64, radix: u32, uppercase: bool, out:
     return pos;
 }
 
-// Encode a Unicode scalar value as UTF-8 into `out` (len >= 4) and return byte length (1..=4).
+// Encode a Unicode scalar value as UTF-8 into `out` (len >= utf8ScalarByteLen(ch)) and return byte length (1..=4).
 public func encodeUtf8Scalar(ch: char, out: mut_slice[u8]) -> usize {
     const code: u32 = cast[u32](ch);
     if (code <= 0x7F) {
@@ -194,6 +237,46 @@ public func decodeUtf8Scalar(bytes: slice[u8], offset: usize) -> optional[tuple[
     return optional[tuple[u32, usize]]();
 }
 
+// Compute the length (1..=3) of the maximal subpart of an ill-formed UTF-8 subsequence
+// per Unicode Standard Chapter 3 (Best Practices for Using U+FFFD, Table 3-7).
+// Caller guarantees decodeUtf8Scalar(bytes, offset) returned empty and offset < bytes.len().
+public func utf8MaximalSubpartLen(bytes: slice[u8], offset: usize) -> usize {
+    const n = bytes.len();
+    const rem = n - offset;
+    if (rem == 0) {
+        return 0;
+    }
+    const b0 = bytes[offset];
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        // Valid lead byte, but truncated or followed by non-continuation -> 1 byte subpart.
+        return 1;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+        if (rem >= 2) {
+            const b1 = bytes[offset + 1];
+            const b1Valid = if (b0 == 0xE0) (b1 >= 0xA0 && b1 <= 0xBF) elif (b0 == 0xED) (b1 >= 0x80 && b1 <= 0x9F) else isUtf8Cont(b1);
+            if (b1Valid) {
+                return 2;
+            }
+        }
+        return 1;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+        if (rem >= 2) {
+            const b1 = bytes[offset + 1];
+            const b1Valid = if (b0 == 0xF0) (b1 >= 0x90 && b1 <= 0xBF) elif (b0 == 0xF4) (b1 >= 0x80 && b1 <= 0x8F) else isUtf8Cont(b1);
+            if (b1Valid) {
+                if (rem >= 3 && isUtf8Cont(bytes[offset + 2])) {
+                    return 3;
+                }
+                return 2;
+            }
+        }
+        return 1;
+    }
+    return 1;
+}
+
 // Validate a byte slice as strict RFC 3629 UTF-8. Returns empty optional on success,
 // or the first invalid byte index on failure.
 public func findInvalidUtf8Byte(bytes: slice[u8]) -> optional[usize] {
@@ -228,7 +311,7 @@ public func nextUnicodeScalarCode(code: u32) -> u32 {
     return code + 1;
 }
 
-// Bitwise helper routines (comptime & runtime portable).
+// Bitwise helper routines (O(1) / O(log W), comptime & runtime portable).
 public func countOnesU64(v: u64) -> u32 {
     var x: u64 = v;
     x = x - ((x >> 1) & 0x5555555555555555);
@@ -241,29 +324,31 @@ public func leadingZerosU64(v: u64, bitWidth: u32) -> u32 {
     if (v == 0) {
         return bitWidth;
     }
-    var count: u32 = 0;
-    var bit: u32 = bitWidth;
-    while (bit > 0) {
-        bit -= 1;
-        if (((v >> cast[u64](bit)) & 1) != 0) {
-            return count;
-        }
-        count += 1;
-    }
-    return count;
+    var x: u64 = v;
+    var n: u32 = 0;
+    if ((x & 0xFFFFFFFF00000000) == 0) { n += 32; x = x << 32; }
+    if ((x & 0xFFFF000000000000) == 0) { n += 16; x = x << 16; }
+    if ((x & 0xFF00000000000000) == 0) { n += 8; x = x << 8; }
+    if ((x & 0xF000000000000000) == 0) { n += 4; x = x << 4; }
+    if ((x & 0xC000000000000000) == 0) { n += 2; x = x << 2; }
+    if ((x & 0x8000000000000000) == 0) { n += 1; }
+    const pad: u32 = 64 - bitWidth;
+    return if (n >= pad) (n - pad) else cast[u32](0);
 }
 
 public func trailingZerosU64(v: u64, bitWidth: u32) -> u32 {
     if (v == 0) {
         return bitWidth;
     }
-    var count: u32 = 0;
-    var cur: u64 = v;
-    while ((cur & 1) == 0 && count < bitWidth) {
-        cur = cur >> 1;
-        count += 1;
-    }
-    return count;
+    var x: u64 = v;
+    var n: u32 = 0;
+    if ((x & 0x00000000FFFFFFFF) == 0) { n += 32; x = x >> 32; }
+    if ((x & 0x000000000000FFFF) == 0) { n += 16; x = x >> 16; }
+    if ((x & 0x00000000000000FF) == 0) { n += 8; x = x >> 8; }
+    if ((x & 0x000000000000000F) == 0) { n += 4; x = x >> 4; }
+    if ((x & 0x0000000000000003) == 0) { n += 2; x = x >> 2; }
+    if ((x & 0x0000000000000001) == 0) { n += 1; }
+    return if (n > bitWidth) bitWidth else n;
 }
 
 public func swapBytesU16(v: u16) -> u16 {

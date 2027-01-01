@@ -276,7 +276,7 @@ namespace ink::toolchain::driver
             if (Emits.stage() >= EmitStage::Sema)
             {
                 const bool NeedBuiltin = (Request.BootstrapMode != DriverBootstrapMode::BuildingBuiltin);
-                const bool NeedCore = (Request.BootstrapMode == DriverBootstrapMode::Normal || Request.BootstrapMode == DriverBootstrapMode::BuildingStdConcurrency);
+                const bool NeedCore = (Request.BootstrapMode == DriverBootstrapMode::Normal);
                 if (NeedBuiltin && !HasExplicitDep(core::BuiltinModulePath) && Sysroot && Sysroot->BuiltinInkMetaPath)
                 {
                     Dependencies.push_back({std::string(core::BuiltinModulePath), pathToUtf8(*Sysroot->BuiltinInkMetaPath), true});
@@ -383,8 +383,6 @@ namespace ink::toolchain::driver
                 return sema::BootstrapMode::BuildingBuiltin;
             case DriverBootstrapMode::BuildingCore:
                 return sema::BootstrapMode::BuildingCore;
-            case DriverBootstrapMode::BuildingStdConcurrency:
-                return sema::BootstrapMode::BuildingStdConcurrency;
             }
             return sema::BootstrapMode::Normal;
         }

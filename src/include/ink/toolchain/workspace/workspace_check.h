@@ -257,8 +257,6 @@ namespace ink::toolchain::workspace
             return sema::BootstrapMode::BuildingBuiltin;
         case driver::DriverBootstrapMode::BuildingCore:
             return sema::BootstrapMode::BuildingCore;
-        case driver::DriverBootstrapMode::BuildingStdConcurrency:
-            return sema::BootstrapMode::BuildingStdConcurrency;
         }
         return sema::BootstrapMode::Normal;
     }

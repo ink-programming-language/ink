@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32) && defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+extern "C" void __chkstk(void);
+#endif
 
 namespace ink::toolchain::loader
 {
@@ -138,6 +143,14 @@ namespace ink::toolchain::loader
             Reg("malloc", &std::malloc);
             Reg("free", &std::free);
             Reg("abort", &std::abort);
+#if defined(_WIN32)
+            // MSVC COFF objects reference _fltused when floating-point instructions are used and __chkstk for >4 KiB stack frames.
+            static int FltUsedMarker = 0;
+            Syms.emplace("_fltused", reinterpret_cast<std::uintptr_t>(&FltUsedMarker));
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+            Syms.emplace("__chkstk", reinterpret_cast<std::uintptr_t>(&__chkstk));
+#endif
+#endif
             return Syms;
         }
 
@@ -148,6 +161,8 @@ namespace ink::toolchain::loader
                 std::shared_ptr<inkmeta::PackageStoreRegistry> PinnedPackages;
                 std::shared_ptr<jl::InProcessMemoryManager> MemMgr;
                 std::vector<jl::JITLinkMemoryManager::FinalizedAlloc> Allocations;
+                // Persistent pointer slots for Windows COFF __imp_* indirect imports (deque guarantees stable element addresses).
+                std::deque<void*> ImportSlots;
                 std::unordered_map<std::string, std::uintptr_t> SymbolTable;
                 std::unordered_set<std::string> ExecutedInitHooks;
                 std::unordered_set<std::string> RegisteredStaticExits;
@@ -420,10 +435,10 @@ namespace ink::toolchain::loader
                                                         }
                                                         if (TargetOSValue == target::TargetOS::Windows)
                                                         {
-                                                            // Promote COFF external CALL/JMP rel32 edges to BranchPCRel32 so JITLink synthesizes 64-bit indirect jump stubs when host symbols reside >2 GiB away.
+                                                            // Promote COFF external CALL/JMP rel32 edges in executable sections to BranchPCRel32 so JITLink synthesizes 64-bit indirect jump stubs when host symbols reside >2 GiB away.
                                                             for (jl::Block* B : Graph.blocks())
                                                             {
-                                                                if (B->isZeroFill())
+                                                                if (B->isZeroFill() || (static_cast<unsigned>(B->getSection().getMemProt()) & static_cast<unsigned>(llvm::orc::MemProt::Exec)) == 0U)
                                                                 {
                                                                     continue;
                                                                 }
@@ -901,6 +916,8 @@ namespace ink::toolchain::loader
             }
 
             // Phase 3+4: resolve every graph's external symbols against the complete batch symbol table + committed + runtime + host libs.
+            std::deque<void*> StagedImportSlots;
+            std::unordered_map<std::string, std::uintptr_t> StagedImportSlotAddrs;
             auto ResolveSymbolAddr = [&](const std::string& Name) -> std::uintptr_t
             {
                 if (const auto It = CommittedSyms.find(Name); It != CommittedSyms.end())
@@ -922,12 +939,29 @@ namespace ink::toolchain::loader
                 {
                     return reinterpret_cast<std::uintptr_t>(HostPtr);
                 }
-                if (Name.starts_with("__imp_"))
+                if (Batch.Target.os() == target::TargetOS::Windows && Name.starts_with("__imp_"))
                 {
-                    const std::string Stripped = Name.substr(6U);
-                    if (void* ImpPtr = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(Stripped); ImpPtr != nullptr)
+                    if (const auto SlotIt = StagedImportSlotAddrs.find(Name); SlotIt != StagedImportSlotAddrs.end())
                     {
-                        return reinterpret_cast<std::uintptr_t>(ImpPtr);
+                        return SlotIt->second;
+                    }
+                    const std::string Stripped = Name.substr(6U);
+                    void* TargetPtr = nullptr;
+                    if (const auto ItR = RuntimeSyms.find(Stripped); ItR != RuntimeSyms.end())
+                    {
+                        TargetPtr = reinterpret_cast<void*>(ItR->second);
+                    }
+                    else
+                    {
+                        TargetPtr = llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(Stripped);
+                    }
+                    if (TargetPtr != nullptr)
+                    {
+                        // COFF __imp_* refers to an indirect pointer slot holding the target address (e.g. call qword ptr [rip + __imp_foo]).
+                        StagedImportSlots.push_back(TargetPtr);
+                        const std::uintptr_t SlotAddr = reinterpret_cast<std::uintptr_t>(&StagedImportSlots.back());
+                        StagedImportSlotAddrs.emplace(Name, SlotAddr);
+                        return SlotAddr;
                     }
                 }
                 return 0U;
@@ -1107,6 +1141,7 @@ namespace ink::toolchain::loader
 
             NextSnap->PreviousBatch = Baseline;
             NextSnap->Allocations = std::move(StagedAllocs);
+            NextSnap->ImportSlots = std::move(StagedImportSlots);
             {
                 std::unique_lock<std::shared_mutex> Lock(Cb.SnapshotMutex);
                 Cb.Snapshot = std::move(NextSnap);

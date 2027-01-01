@@ -54,6 +54,9 @@ extern "C"
 
 #define INK_STRING_STATIC_TAG ((size_t)1U << (sizeof(size_t) * 8U - 1U))
 
+// Non-null sentinel written to TimeoutResult.state when a void task completes before timeout.
+#define INK_TIMEOUT_VOID_READY_TOKEN ((void*)(uintptr_t)1U)
+
     typedef struct InkString
     {
             const uint8_t* ptr;
@@ -86,6 +89,12 @@ extern "C"
             void* state;
     } InkRaceResult;
 
+    typedef struct InkNetWaitResult
+    {
+            uint32_t revents;
+            int32_t os_err;
+    } InkNetWaitResult;
+
 #ifndef __cplusplus
     _Static_assert(offsetof(InkPollContext, wake_token) == 0U, "InkPollContext.wake_token offset");
     _Static_assert(offsetof(InkPollContext, owner) == sizeof(void*), "InkPollContext.owner offset");
@@ -95,6 +104,9 @@ extern "C"
     _Static_assert(offsetof(InkGeneratorDispatch, resume) == 0U, "InkGeneratorDispatch.resume offset");
     _Static_assert(offsetof(InkGeneratorDispatch, destroy) == sizeof(void*), "InkGeneratorDispatch.destroy offset");
     _Static_assert(offsetof(InkGeneratorDispatch, set_active) == sizeof(void*) * 2U, "InkGeneratorDispatch.set_active offset");
+    _Static_assert(offsetof(InkNetWaitResult, revents) == 0U, "InkNetWaitResult.revents offset");
+    _Static_assert(offsetof(InkNetWaitResult, os_err) == 4U, "InkNetWaitResult.os_err offset");
+    _Static_assert(sizeof(InkNetWaitResult) == 8U, "InkNetWaitResult size");
 #endif
 
     // Heap allocation bridge (defined in dedicated heap.c archive member for #[globalAllocator] override).
@@ -141,7 +153,9 @@ extern "C"
 #undef INK_TASK_API
 
 #define INK_PAL_API(ReturnType, Name, Params) ReturnType Name Params;
+#define INK_PAL_API_NORETURN(ReturnType, Name, Params) INK_RUNTIME_NORETURN ReturnType Name Params;
 #include "pal_api.def"
+#undef INK_PAL_API_NORETURN
 #undef INK_PAL_API
 
 #ifdef __cplusplus

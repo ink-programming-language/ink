@@ -1,47 +1,47 @@
 #include "ink/runtime/runtime.h"
 #include "os_sync.h"
+#include "pal_internal.h"
 
 #include <stdlib.h>
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+enum
+{
+    INK_BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002UL,
+};
 
 typedef LONG(WINAPI* InkBCryptGenRandomFn)(void*, PUCHAR, ULONG, ULONG);
 typedef BOOLEAN(WINAPI* InkRtlGenRandomFn)(PVOID, ULONG);
 
-static InkOsLock RandInitLock = INK_OS_LOCK_INIT;
-static bool RandInitDone = false;
+static InkOsOnce WinRngOnce = INK_OS_ONCE_INIT;
 static InkBCryptGenRandomFn BcryptGenRandom = NULL;
 static InkRtlGenRandomFn RtlGenRandomFn = NULL;
 
-static void ensureWinRngLoaded(void)
+static void initWinRng(void)
 {
-    osLockAcquire(&RandInitLock);
-    if (!RandInitDone)
+    HMODULE Bcrypt = palLoadSystemLibrary(L"bcrypt.dll");
+    if (Bcrypt != NULL)
     {
-        RandInitDone = true;
-        HMODULE Bcrypt = LoadLibraryW(L"bcrypt.dll");
-        if (Bcrypt != NULL)
-        {
-            BcryptGenRandom = (InkBCryptGenRandomFn)(void*)GetProcAddress(Bcrypt, "BCryptGenRandom");
-        }
+        BcryptGenRandom = (InkBCryptGenRandomFn)(void*)GetProcAddress(Bcrypt, "BCryptGenRandom");
         if (BcryptGenRandom == NULL)
         {
-            HMODULE Adv = LoadLibraryW(L"advapi32.dll");
-            if (Adv != NULL)
+            FreeLibrary(Bcrypt);
+        }
+    }
+    if (BcryptGenRandom == NULL)
+    {
+        HMODULE Adv = palLoadSystemLibrary(L"advapi32.dll");
+        if (Adv != NULL)
+        {
+            RtlGenRandomFn = (InkRtlGenRandomFn)(void*)GetProcAddress(Adv, "SystemFunction036");
+            if (RtlGenRandomFn == NULL)
             {
-                RtlGenRandomFn = (InkRtlGenRandomFn)(void*)GetProcAddress(Adv, "SystemFunction036");
+                FreeLibrary(Adv);
             }
         }
     }
-    osLockRelease(&RandInitLock);
 }
-#elif defined(__APPLE__)
-#include <stdlib.h>
-#else
+#elif !defined(__APPLE__)
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -61,15 +61,14 @@ bool __ink_rand_os_bytes(uint8_t* Buf, size_t Len)
         return false;
     }
 #if defined(_WIN32)
-    ensureWinRngLoaded();
+    osCallOnce(&WinRngOnce, initWinRng);
     size_t Off = 0U;
     while (Off < Len)
     {
         const ULONG Chunk = (Len - Off) > 0x7FFFFFFFU ? 0x7FFFFFFFU : (ULONG)(Len - Off);
         if (BcryptGenRandom != NULL)
         {
-            // BCRYPT_USE_SYSTEM_PREFERRED_RNG == 0x00000002
-            if (BcryptGenRandom(NULL, Buf + Off, Chunk, 0x00000002UL) != 0)
+            if (BcryptGenRandom(NULL, Buf + Off, Chunk, INK_BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
             {
                 return false;
             }
@@ -113,7 +112,15 @@ bool __ink_rand_os_bytes(uint8_t* Buf, size_t Len)
         return true;
     }
 #endif
+#if defined(O_CLOEXEC)
+    const int Fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+#else
     const int Fd = open("/dev/urandom", O_RDONLY);
+    if (Fd >= 0)
+    {
+        palSetCloexec(Fd);
+    }
+#endif
     if (Fd < 0)
     {
         return false;
@@ -142,24 +149,21 @@ bool __ink_rand_os_bytes(uint8_t* Buf, size_t Len)
 #endif
 }
 
-static InkOsLock SeedLock = INK_OS_LOCK_INIT;
-static bool SeedInitialized = false;
+static InkOsOnce SeedOnce = INK_OS_ONCE_INIT;
 static uint64_t ProcessSeed = 0ULL;
+
+static void initProcessSeed(void)
+{
+    uint64_t Value = 0ULL;
+    if (!__ink_rand_os_bytes((uint8_t*)&Value, sizeof(Value)))
+    {
+        Value = osMonotonicNowNs() ^ 0x9E3779B97F4A7C15ULL ^ (uint64_t)(uintptr_t)&SeedOnce;
+    }
+    ProcessSeed = Value;
+}
 
 uint64_t __ink_rand_seed_u64(void)
 {
-    osLockAcquire(&SeedLock);
-    if (!SeedInitialized)
-    {
-        uint64_t Value = 0ULL;
-        if (!__ink_rand_os_bytes((uint8_t*)&Value, sizeof(Value)) || Value == 0ULL)
-        {
-            Value = osMonotonicNowNs() ^ 0x9E3779B97F4A7C15ULL ^ (uintptr_t)&SeedLock;
-        }
-        ProcessSeed = Value;
-        SeedInitialized = true;
-    }
-    const uint64_t Out = ProcessSeed;
-    osLockRelease(&SeedLock);
-    return Out;
+    osCallOnce(&SeedOnce, initProcessSeed);
+    return ProcessSeed;
 }

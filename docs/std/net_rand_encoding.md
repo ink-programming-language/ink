@@ -4,9 +4,18 @@
 
 ## 网络通信（std.net）
 
-`std.net` 提供 IPv4/IPv6 与套接字地址解析、主机名解析、同步 TCP/UDP 套接字以及与 [`std.task`](task.md#任务) 集成的异步 TCP 监听与流。
+`std.net` 提供 IPv4/IPv6（含 RFC 5952 规范压缩格式化与 IPv4 映射地址解析）与套接字地址解析（严格端口十进制校验）、主机名解析、同步 TCP/UDP 套接字、异步读写接口 `AsyncReader`/`AsyncWriter`，以及基于 [`std.task.waitIoReady`](task.md#让出与定时等待) OS I/O Reactor 驱动的真非阻塞异步 TCP 与 UDP 套接字。
 
 ```ink
+public interface AsyncReader {
+    func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]];
+}
+
+public interface AsyncWriter {
+    func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]];
+    func flush(&self) -> Task[Result[tuple[], IoError]];
+}
+
 public struct Ipv4Addr : Display {
     public var octets: array[u8, 4];
     public static comptime const LOCALHOST: Ipv4Addr;
@@ -88,18 +97,32 @@ public struct UdpSocket : Closer {
 }
 
 #[noncopyable]
-public struct AsyncTcpStream : Closer {
-    public static func connect(addr: SocketAddr) -> Task[Result[AsyncTcpStream, IoError]] { /* ... */ }
-    public func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]] { /* ... */ }
-    public func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]] { /* ... */ }
-    public func writeAll(&self, data: slice[u8]) -> Task[Result[tuple[], IoError]] { /* ... */ }
+public struct AsyncTcpStream : AsyncReader, AsyncWriter, Closer {
+    public static async func connect(addr: SocketAddr) -> Task[Result[AsyncTcpStream, IoError]] { /* ... */ }
+    public static async func connectTimeout(addr: SocketAddr, dur: Duration) -> Task[Result[AsyncTcpStream, IoError]] { /* ... */ }
+    public async func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]] { /* ... */ }
+    public async func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]] { /* ... */ }
+    public async func flush(&self) -> Task[Result[tuple[], IoError]] { /* ... */ }
+    public async func writeAll(&self, data: slice[u8]) -> Task[Result[tuple[], IoError]] { /* ... */ }
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
+    public func setNodelay(&self, nodelay: bool) -> Result[tuple[], IoError] { /* ... */ }
+    public func shutdown(&self, how: Shutdown) -> Result[tuple[], IoError] { /* ... */ }
 }
 
 #[noncopyable]
 public struct AsyncTcpListener : Closer {
     public static func bind(addr: SocketAddr, backlog: i32 = 128) -> Result[AsyncTcpListener, IoError] { /* ... */ }
     public func localAddr(&const self) -> SocketAddr { /* ... */ }
-    public func accept(&self) -> Task[Result[tuple[AsyncTcpStream, SocketAddr], IoError]] { /* ... */ }
+    public async func accept(&self) -> Task[Result[tuple[AsyncTcpStream, SocketAddr], IoError]] { /* ... */ }
+}
+
+#[noncopyable]
+public struct AsyncUdpSocket : Closer {
+    public static func bind(addr: SocketAddr) -> Result[AsyncUdpSocket, IoError] { /* ... */ }
+    public func localAddr(&const self) -> SocketAddr { /* ... */ }
+    public async func sendTo(&self, data: slice[u8], target: SocketAddr) -> Task[Result[usize, IoError]] { /* ... */ }
+    public async func recvFrom(&self, buf: mut_slice[u8]) -> Task[Result[tuple[usize, SocketAddr], IoError]] { /* ... */ }
 }
 ```
 
@@ -147,7 +170,7 @@ template[T: type]
 public func choose(rng: &Rng, s: slice[T]) -> *const T { /* ... */ }
 ```
 
-`rangeU64`、`rangeI64` 与 `rangeUsize` 使用拒绝采样返回半开区间 `[low, high)` 内的无偏均匀整数。`shuffle` 执行原位 Fisher-Yates 洗牌。
+`rangeU64`、`rangeI64` 与 `rangeUsize` 使用拒绝采样返回半开区间 `[low, high)` 内的无偏均匀整数。`shuffle` 执行原位 Fisher-Yates 洗牌。`Pcg64` 采用 128 位状态推进（PCG-XSL-RR-128/64）。`OsRng.fillBytes` 在操作系统熵源不可用时调用 `std.debug.panic` 而非静默填充零字节；需要可恢复错误处理时使用 `OsRng.tryFillBytes` 或 `fillOsBytes`。
 
 ## Unicode 编解码与分类（std.unicode）
 
@@ -176,6 +199,8 @@ public func toUppercase(s: &const string) -> string { /* ... */ }
 public func trimWhitespace(s: &const string) -> string { /* ... */ }
 ```
 
+`toLowercase` 支持上下文敏感的希腊语词尾 Sigma（`Σ` 按 Unicode SpecialCasing `Final_Sigma` 规则映射为 `ς` 或 `σ`）；单字符与字符串大小写转换覆盖 ASCII、Latin-1/Latin Extended、希腊语与西里尔语（含 `Ё`/`ё`）。
+
 ## 二进制与文本编码（std.encoding）
 
 `std.encoding` 包含五个子模块并在包根提供常用类型别名：
@@ -184,9 +209,9 @@ public func trimWhitespace(s: &const string) -> string { /* ... */ }
 | --- | --- |
 | `std.encoding.endian` | 大小端读写（`readU16Le`/`Be`、`readU32Le`/`Be`、`readU64Le`/`Be`、有符号及 `f32`/`f64` 变体与对应 `write*`）及边界检查流 `ByteReader`、`ByteWriter` |
 | `std.encoding.hex` | `encode`、`encodeUpper`、`decode` 与 `HexError` |
-| `std.encoding.base64` | RFC 4648 标准与 URL 安全编解码：`encode`、`encodeNoPad`、`encodeUrl`、`encodeUrlNoPad`、`decode`、`decodeUrl` 与 `Base64Error` |
+| `std.encoding.base64` | RFC 4648 标准与 URL 安全编解码（严格校验非零尾部填充位）：`encode`、`encodeNoPad`、`encodeUrl`、`encodeUrlNoPad`、`decode`、`decodeUrl` 与 `Base64Error` |
 | `std.encoding.url` | RFC 3986 百分号编解码 `percentEncode`、`percentDecode`，表单组件编解码 `encodeFormComponent`、`decodeFormComponent`，查询串 `parseQuery`、`encodeQuery` 与 `UrlError` |
-| `std.encoding.json` | 严格 RFC 8259 JSON DOM `JsonValue`（`JsonKind`）、`parse`、`stringify`、`stringifyPretty`、`JsonError`，以及基于编译期反射的结构化编解码 `toJson[T]` 与 `fromJson[T]` |
+| `std.encoding.json` | 严格 RFC 8259 JSON DOM `JsonValue`（标签联合表示与 `JsonKind`）、`parse`、`stringify`、`stringifyPretty`、`JsonError`，以及基于编译期反射的结构化编解码 `toJson[T]` 与 `fromJson[T]`（支持整数范围校验、浮点、定长数组、`optional[T]`、`List[T]`、结构体与枚举） |
 
 ```ink
 // std.encoding.json 反射编解码接口

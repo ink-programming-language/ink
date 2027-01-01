@@ -11,7 +11,6 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -88,19 +87,6 @@ namespace ink::codegen
         return llvm::StructType::get(Ctx, Elements, false);
     }
 
-#define INK_DEFINE_RUNTIME_LAYOUT(NamespaceName, FieldListMacro)                     \
-    namespace NamespaceName                                                          \
-    {                                                                                \
-        enum Index : unsigned                                                        \
-        {                                                                            \
-            FieldListMacro(INK_LAYOUT_ENUM_ITEM) FieldCount                          \
-        };                                                                           \
-        inline constexpr std::array<RuntimeStructSlotType, FieldCount> SlotTypes = { \
-            FieldListMacro(INK_LAYOUT_SLOT_ITEM)};                                   \
-    }
-#define INK_LAYOUT_ENUM_ITEM(Name, SlotType) Name,
-#define INK_LAYOUT_SLOT_ITEM(Name, SlotType) RuntimeStructSlotType::SlotType,
-
     namespace StringField
     {
         inline constexpr unsigned Data = 0U;
@@ -117,24 +103,24 @@ namespace ink::codegen
     F(Invoke, Ptr)                        \
     F(Destroy, Ptr)                       \
     F(TakeInvoke, Ptr)
-    INK_DEFINE_RUNTIME_LAYOUT(FuncDispatchTableField, INK_FUNC_DISPATCH_TABLE_FIELDS)
+    INK_HIR_DEFINE_RUNTIME_LAYOUT(FuncDispatchTableField, INK_FUNC_DISPATCH_TABLE_FIELDS)
 
 #define INK_TYPE_DESC_FIELDS(F) \
     F(Kind, I32)                \
     F(Base, Ptr)                \
     F(Hash, I64)                \
     F(Key, ByteSlice)
-    INK_DEFINE_RUNTIME_LAYOUT(TypeDescField, INK_TYPE_DESC_FIELDS)
+    INK_HIR_DEFINE_RUNTIME_LAYOUT(TypeDescField, INK_TYPE_DESC_FIELDS)
 
 #define INK_IFACE_INDEX_HEADER_FIELDS(F) \
     F(Count, USize)                      \
     F(Entries, Ptr)
-    INK_DEFINE_RUNTIME_LAYOUT(IfaceIndexHeaderField, INK_IFACE_INDEX_HEADER_FIELDS)
+    INK_HIR_DEFINE_RUNTIME_LAYOUT(IfaceIndexHeaderField, INK_IFACE_INDEX_HEADER_FIELDS)
 
 #define INK_IFACE_INDEX_ENTRY_FIELDS(F) \
     F(IfaceDesc, Ptr)                   \
     F(ITable, Ptr)
-    INK_DEFINE_RUNTIME_LAYOUT(IfaceIndexEntryField, INK_IFACE_INDEX_ENTRY_FIELDS)
+    INK_HIR_DEFINE_RUNTIME_LAYOUT(IfaceIndexEntryField, INK_IFACE_INDEX_ENTRY_FIELDS)
 
 #define INK_VTABLE_HEADER_FIELDS(F) \
     F(TypeDesc, Ptr)                \
@@ -144,11 +130,7 @@ namespace ink::codegen
     F(Align, USize)                 \
     F(DropInPlace, Ptr)             \
     F(DeleteThunk, Ptr)
-    INK_DEFINE_RUNTIME_LAYOUT(VTableHeaderField, INK_VTABLE_HEADER_FIELDS)
-
-#undef INK_LAYOUT_SLOT_ITEM
-#undef INK_LAYOUT_ENUM_ITEM
-#undef INK_DEFINE_RUNTIME_LAYOUT
+    INK_HIR_DEFINE_RUNTIME_LAYOUT(VTableHeaderField, INK_VTABLE_HEADER_FIELDS)
 
     inline llvm::FunctionCallee getOrDeclareMemcmp(llvm::Module& Mod, const target::TargetContext& Target)
     {

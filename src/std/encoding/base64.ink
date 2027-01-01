@@ -1,4 +1,4 @@
-// std.encoding.base64 — RFC 4648 Standard and URL-safe Base64 encoding/decoding.
+// std.encoding.base64 — Strict RFC 4648 Standard and URL-safe Base64 encoding/decoding.
 
 from std.core import Error, Result;
 from std.collections import List;
@@ -114,6 +114,10 @@ private func decodeImpl(text: &const string, urlSafe: bool) -> Result[List[u8], 
         if (v0 < 0 || v1 < 0) {
             return Result[List[u8], Base64Error].err(Base64Error("invalid base64 character"));
         }
+        // RFC 4648 section 3.5: non-zero canonical trailing padding bits must be rejected.
+        if ((v1 & 0x0F) != 0) {
+            return Result[List[u8], Base64Error].err(Base64Error("non-zero trailing padding bits in base64"));
+        }
         out.push(cast[u8]((cast[u32](v0) << 2) | (cast[u32](v1) >> 4)));
     } elif (rem == 3) {
         const v0 = decodeSextet(raw[i], urlSafe);
@@ -121,6 +125,9 @@ private func decodeImpl(text: &const string, urlSafe: bool) -> Result[List[u8], 
         const v2 = decodeSextet(raw[i + 2], urlSafe);
         if (v0 < 0 || v1 < 0 || v2 < 0) {
             return Result[List[u8], Base64Error].err(Base64Error("invalid base64 character"));
+        }
+        if ((v2 & 0x03) != 0) {
+            return Result[List[u8], Base64Error].err(Base64Error("non-zero trailing padding bits in base64"));
         }
         out.push(cast[u8]((cast[u32](v0) << 2) | (cast[u32](v1) >> 4)));
         out.push(cast[u8](((cast[u32](v1) & 0x0F) << 4) | (cast[u32](v2) >> 2)));

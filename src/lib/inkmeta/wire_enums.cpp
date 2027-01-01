@@ -13,7 +13,6 @@ namespace ink::inkmeta::wire
             {sema::BootstrapMode::NoCore, "NoCore"},
             {sema::BootstrapMode::BuildingBuiltin, "BuildingBuiltin"},
             {sema::BootstrapMode::BuildingCore, "BuildingCore"},
-            {sema::BootstrapMode::BuildingStdConcurrency, "BuildingStdConcurrency"},
         };
 
         constexpr core::EnumEntry<sema::ModuleDepKind> ModuleDepKindTable[] = {

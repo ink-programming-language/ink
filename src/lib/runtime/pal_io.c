@@ -1,15 +1,14 @@
 #include "ink/runtime/runtime.h"
+#include "pal_internal.h"
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <io.h>
-#include <windows.h>
+#include <winerror.h>
 #else
 #include <unistd.h>
 #endif
@@ -53,7 +52,7 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION:
     case ERROR_LOCK_VIOLATION:
-    case 10013: // WSAEACCES
+    case WSAEACCES:
         return INK_IO_ERR_PERMISSION_DENIED;
     case ERROR_ALREADY_EXISTS:
     case ERROR_FILE_EXISTS:
@@ -62,10 +61,13 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
     case ERROR_NO_DATA:
         return INK_IO_ERR_BROKEN_PIPE;
     case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_HANDLE:
     case ERROR_INVALID_NAME:
     case ERROR_BAD_PATHNAME:
     case ERROR_DIRECTORY:
-    case 10022: // WSAEINVAL
+    case ERROR_DIR_NOT_EMPTY:
+    case WSAEINVAL:
+    case WSAENOTSOCK:
         return INK_IO_ERR_INVALID_INPUT;
     case ERROR_NOT_ENOUGH_MEMORY:
     case ERROR_OUTOFMEMORY:
@@ -75,23 +77,23 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
         return INK_IO_ERR_UNSUPPORTED;
     case ERROR_SEM_TIMEOUT:
     case WAIT_TIMEOUT:
-    case 10060: // WSAETIMEDOUT
+    case WSAETIMEDOUT:
         return INK_IO_ERR_TIMED_OUT;
-    case 10035: // WSAEWOULDBLOCK
+    case WSAEWOULDBLOCK:
         return INK_IO_ERR_WOULD_BLOCK;
-    case 10048: // WSAEADDRINUSE
+    case WSAEADDRINUSE:
         return INK_IO_ERR_ADDR_IN_USE;
-    case 10049: // WSAEADDRNOTAVAIL
+    case WSAEADDRNOTAVAIL:
         return INK_IO_ERR_ADDR_NOT_AVAILABLE;
-    case 10053: // WSAECONNABORTED
+    case WSAECONNABORTED:
         return INK_IO_ERR_CONNECTION_ABORTED;
-    case 10054: // WSAECONNRESET
+    case WSAECONNRESET:
         return INK_IO_ERR_CONNECTION_RESET;
-    case 10057: // WSAENOTCONN
+    case WSAENOTCONN:
         return INK_IO_ERR_NOT_CONNECTED;
-    case 10061: // WSAECONNREFUSED
+    case WSAECONNREFUSED:
         return INK_IO_ERR_CONNECTION_REFUSED;
-    case 10004: // WSAEINTR
+    case WSAEINTR:
         return INK_IO_ERR_INTERRUPTED;
     default:
         return INK_IO_ERR_OTHER;
@@ -126,9 +128,12 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
 #endif
         return INK_IO_ERR_WOULD_BLOCK;
     case EINVAL:
+    case EBADF:
+    case ENOTSOCK:
     case ENAMETOOLONG:
     case EISDIR:
     case ENOTDIR:
+    case ENOTEMPTY:
         return INK_IO_ERR_INVALID_INPUT;
     case ETIMEDOUT:
         return INK_IO_ERR_TIMED_OUT;
@@ -145,6 +150,26 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
 #endif
 }
 
+static size_t copyUtf8Truncated(const uint8_t* Src, size_t SrcLen, uint8_t* OutBuf, size_t OutCap)
+{
+    if (SrcLen <= OutCap)
+    {
+        memcpy(OutBuf, Src, SrcLen);
+        return SrcLen;
+    }
+    // Truncate cleanly on a UTF-8 codepoint boundary.
+    size_t Len = OutCap;
+    while (Len > 0U && (Src[Len] & 0xC0U) == 0x80U)
+    {
+        --Len;
+    }
+    if (Len > 0U)
+    {
+        memcpy(OutBuf, Src, Len);
+    }
+    return Len;
+}
+
 size_t __ink_os_err_message(int32_t OsErr, uint8_t* OutBuf, size_t OutCap)
 {
     if (OutBuf == NULL || OutCap == 0U)
@@ -152,10 +177,14 @@ size_t __ink_os_err_message(int32_t OsErr, uint8_t* OutBuf, size_t OutCap)
         return 0U;
     }
 #if defined(_WIN32)
-    wchar_t Wide[256];
-    const DWORD WLen = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)OsErr, 0, Wide, (DWORD)(sizeof(Wide) / sizeof(Wide[0])), NULL);
-    if (WLen == 0U)
+    LPWSTR Wide = NULL;
+    const DWORD WLen = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)OsErr, 0, (LPWSTR)&Wide, 0, NULL);
+    if (WLen == 0U || Wide == NULL)
     {
+        if (Wide != NULL)
+        {
+            LocalFree(Wide);
+        }
         const int N = snprintf((char*)OutBuf, OutCap, "os error %d", (int)OsErr);
         return N > 0 ? ((size_t)N < OutCap ? (size_t)N : OutCap - 1U) : 0U;
     }
@@ -164,27 +193,58 @@ size_t __ink_os_err_message(int32_t OsErr, uint8_t* OutBuf, size_t OutCap)
     {
         --Trim;
     }
-    const int Utf8Len = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, (char*)OutBuf, (int)OutCap, NULL, NULL);
-    return Utf8Len > 0 ? (size_t)Utf8Len : 0U;
-#else
-    const char* Msg = strerror(OsErr);
-    if (Msg == NULL)
+    size_t ResultLen = 0U;
+    if (Trim > 0U)
     {
-        return 0U;
+        const int Needed = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, NULL, 0, NULL, NULL);
+        if (Needed > 0)
+        {
+            if ((size_t)Needed <= OutCap)
+            {
+                const int Written = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, (char*)OutBuf, Needed, NULL, NULL);
+                ResultLen = Written > 0 ? (size_t)Written : 0U;
+            }
+            else
+            {
+                uint8_t* Tmp = (uint8_t*)malloc((size_t)Needed);
+                if (Tmp != NULL)
+                {
+                    const int Written = WideCharToMultiByte(CP_UTF8, 0, Wide, (int)Trim, (char*)Tmp, Needed, NULL, NULL);
+                    if (Written > 0)
+                    {
+                        ResultLen = copyUtf8Truncated(Tmp, (size_t)Written, OutBuf, OutCap);
+                    }
+                    free(Tmp);
+                }
+            }
+        }
     }
-    const size_t Len = strlen(Msg);
-    const size_t CopyLen = Len < OutCap ? Len : OutCap;
-    memcpy(OutBuf, Msg, CopyLen);
-    return CopyLen;
+    LocalFree(Wide);
+    return ResultLen;
+#else
+    char MsgBuf[256];
+    MsgBuf[0] = '\0';
+    const char* Msg = NULL;
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    Msg = strerror_r(OsErr, MsgBuf, sizeof(MsgBuf));
+#else
+    if (strerror_r(OsErr, MsgBuf, sizeof(MsgBuf)) == 0)
+    {
+        Msg = MsgBuf;
+    }
+#endif
+    if (Msg == NULL || Msg[0] == '\0')
+    {
+        const int N = snprintf((char*)OutBuf, OutCap, "os error %d", (int)OsErr);
+        return N > 0 ? ((size_t)N < OutCap ? (size_t)N : OutCap - 1U) : 0U;
+    }
+    return copyUtf8Truncated((const uint8_t*)Msg, strlen(Msg), OutBuf, OutCap);
 #endif
 }
 
 ptrdiff_t __ink_io_stdin_read(uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
-    if (OutErr != NULL)
-    {
-        *OutErr = 0;
-    }
+    palSetErr(OutErr, 0);
     if (Len == 0U)
     {
         return 0;
@@ -193,55 +253,19 @@ ptrdiff_t __ink_io_stdin_read(uint8_t* Buf, size_t Len, int32_t* OutErr)
     HANDLE Handle = GetStdHandle(STD_INPUT_HANDLE);
     if (Handle == NULL || Handle == INVALID_HANDLE_VALUE)
     {
-        if (OutErr != NULL)
-        {
-            *OutErr = (int32_t)GetLastError();
-        }
-        return -1;
-    }
-    const DWORD Chunk = Len > 0x7FFFFFFFU ? 0x7FFFFFFFU : (DWORD)Len;
-    DWORD ReadBytes = 0U;
-    if (!ReadFile(Handle, Buf, Chunk, &ReadBytes, NULL))
-    {
         const DWORD Err = GetLastError();
-        if (Err == ERROR_BROKEN_PIPE || Err == ERROR_HANDLE_EOF)
-        {
-            return 0;
-        }
-        if (OutErr != NULL)
-        {
-            *OutErr = (int32_t)Err;
-        }
+        palSetErr(OutErr, Err != 0U ? (int32_t)Err : INK_OS_EBADF);
         return -1;
     }
-    return (ptrdiff_t)ReadBytes;
+    return palReadWinHandle(Handle, Buf, Len, OutErr);
 #else
-    for (;;)
-    {
-        const ssize_t Res = read(STDIN_FILENO, Buf, Len);
-        if (Res < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            if (OutErr != NULL)
-            {
-                *OutErr = errno;
-            }
-            return -1;
-        }
-        return (ptrdiff_t)Res;
-    }
+    return palReadPosixFd(STDIN_FILENO, Buf, Len, OutErr);
 #endif
 }
 
 static ptrdiff_t writeStdStream(bool IsErr, const uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
-    if (OutErr != NULL)
-    {
-        *OutErr = 0;
-    }
+    palSetErr(OutErr, 0);
     if (Len == 0U)
     {
         return 0;
@@ -250,42 +274,13 @@ static ptrdiff_t writeStdStream(bool IsErr, const uint8_t* Buf, size_t Len, int3
     HANDLE Handle = GetStdHandle(IsErr ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
     if (Handle == NULL || Handle == INVALID_HANDLE_VALUE)
     {
-        if (OutErr != NULL)
-        {
-            *OutErr = (int32_t)GetLastError();
-        }
+        const DWORD Err = GetLastError();
+        palSetErr(OutErr, Err != 0U ? (int32_t)Err : INK_OS_EBADF);
         return -1;
     }
-    const DWORD Chunk = Len > 0x7FFFFFFFU ? 0x7FFFFFFFU : (DWORD)Len;
-    DWORD Written = 0U;
-    if (!WriteFile(Handle, Buf, Chunk, &Written, NULL))
-    {
-        if (OutErr != NULL)
-        {
-            *OutErr = (int32_t)GetLastError();
-        }
-        return -1;
-    }
-    return (ptrdiff_t)Written;
+    return palWriteWinHandle(Handle, Buf, Len, OutErr);
 #else
-    const int Fd = IsErr ? STDERR_FILENO : STDOUT_FILENO;
-    for (;;)
-    {
-        const ssize_t Res = write(Fd, Buf, Len);
-        if (Res < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            if (OutErr != NULL)
-            {
-                *OutErr = errno;
-            }
-            return -1;
-        }
-        return (ptrdiff_t)Res;
-    }
+    return palWritePosixFd(IsErr ? STDERR_FILENO : STDOUT_FILENO, Buf, Len, OutErr);
 #endif
 }
 
@@ -296,11 +291,12 @@ ptrdiff_t __ink_io_stdout_write(const uint8_t* Buf, size_t Len, int32_t* OutErr)
 
 int32_t __ink_io_stdout_flush(int32_t* OutErr)
 {
-    if (OutErr != NULL)
+    palSetErr(OutErr, 0);
+    if (fflush(stdout) != 0)
     {
-        *OutErr = 0;
+        palSetErr(OutErr, errno != 0 ? errno : INK_OS_EBADF);
+        return -1;
     }
-    fflush(stdout);
     return 0;
 }
 
@@ -311,25 +307,34 @@ ptrdiff_t __ink_io_stderr_write(const uint8_t* Buf, size_t Len, int32_t* OutErr)
 
 int32_t __ink_io_stderr_flush(int32_t* OutErr)
 {
-    if (OutErr != NULL)
+    palSetErr(OutErr, 0);
+    if (fflush(stderr) != 0)
     {
-        *OutErr = 0;
+        palSetErr(OutErr, errno != 0 ? errno : INK_OS_EBADF);
+        return -1;
     }
-    fflush(stderr);
     return 0;
 }
 
 bool __ink_io_is_tty(uint32_t StreamId)
 {
 #if defined(_WIN32)
-    DWORD StdId = STD_OUTPUT_HANDLE;
+    DWORD StdId = 0U;
     if (StreamId == 0U)
     {
         StdId = STD_INPUT_HANDLE;
     }
+    else if (StreamId == 1U)
+    {
+        StdId = STD_OUTPUT_HANDLE;
+    }
     else if (StreamId == 2U)
     {
         StdId = STD_ERROR_HANDLE;
+    }
+    else
+    {
+        return false;
     }
     HANDLE Handle = GetStdHandle(StdId);
     if (Handle == NULL || Handle == INVALID_HANDLE_VALUE)
@@ -339,7 +344,11 @@ bool __ink_io_is_tty(uint32_t StreamId)
     DWORD Mode = 0U;
     return GetConsoleMode(Handle, &Mode) != 0;
 #else
-    const int Fd = StreamId == 0U ? STDIN_FILENO : (StreamId == 2U ? STDERR_FILENO : STDOUT_FILENO);
+    if (StreamId > 2U)
+    {
+        return false;
+    }
+    const int Fd = StreamId == 0U ? STDIN_FILENO : (StreamId == 1U ? STDOUT_FILENO : STDERR_FILENO);
     return isatty(Fd) != 0;
 #endif
 }

@@ -13,6 +13,22 @@
 
 #include <gtest/gtest.h>
 
+#if defined(_WIN32)
+#include "ink/runtime/runtime.h"
+
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Module.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Object/ArchiveWriter.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/Target/TargetOptions.h>
+#include <llvm/TargetParser/Triple.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -305,6 +321,120 @@ namespace
             EXPECT_FALSE(Started);
             EXPECT_FALSE(Loader.lookup({"elf_pic_square"}).has_value());
         }
+        ASSERT_TRUE(Loader.shutdown().has_value());
+    }
+
+    // Verifies ProcessLoader resolves builtin runtime/PAL symbols directly and (on Windows) synthesizes persistent COFF __imp_* indirect import pointer slots backed by host runtime symbols.
+    TEST(ProcessLoaderTest, ResolvesRuntimePalSymbolsAndWindowsCoffIndirectImportSlots)
+    {
+        ScopedTempDir Tmp;
+        auto HostTargetRes = drv::TargetSpecResolver::resolve({});
+        ASSERT_TRUE(HostTargetRes.has_value());
+        const auto& HostTarget = *HostTargetRes;
+
+        const fs::path BuiltinSrcPath = fs::path(INK_REPO_SOURCE_DIR) / "src" / "std" / "builtin.ink";
+        std::ifstream BinIn(BuiltinSrcPath, std::ios::binary);
+        const std::string BuiltinText((std::istreambuf_iterator<char>(BinIn)), std::istreambuf_iterator<char>());
+        const auto BuiltinPkg = compileTestPackage(Tmp.Root / "builtin_pal", "std.builtin", BuiltinText, HostTarget, ink::sema::BootstrapMode::BuildingBuiltin, {});
+
+        std::vector<std::string> NativeLibs;
+#if defined(_WIN32)
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        llvm::InitializeNativeTargetAsmParser();
+
+        std::string LookupErr;
+        const llvm::Target* LlvmTarget = llvm::TargetRegistry::lookupTarget(HostTarget.NormalizedTriple, LookupErr);
+        ASSERT_NE(LlvmTarget, nullptr) << LookupErr;
+        llvm::TargetOptions TargetOpts;
+        std::unique_ptr<llvm::TargetMachine> TM(LlvmTarget->createTargetMachine(llvm::Triple(HostTarget.NormalizedTriple), "generic", "", TargetOpts, llvm::Reloc::PIC_));
+        ASSERT_NE(TM, nullptr);
+
+        llvm::LLVMContext Ctx;
+        llvm::Module Mod("coff_imp_slot_test", Ctx);
+        Mod.setDataLayout(TM->createDataLayout());
+        Mod.setTargetTriple(llvm::Triple(HostTarget.NormalizedTriple));
+
+        llvm::Type* SizeTy = llvm::Type::getInt64Ty(Ctx);
+        llvm::FunctionType* FnTy = llvm::FunctionType::get(SizeTy, false);
+        llvm::Function* ImpCallee = llvm::Function::Create(FnTy, llvm::Function::ExternalLinkage, "__ink_os_cpu_count", Mod);
+        ImpCallee->setDLLStorageClass(llvm::GlobalValue::DLLImportStorageClass);
+        ImpCallee->addFnAttr(llvm::Attribute::NoUnwind);
+
+        llvm::Function* Wrapper = llvm::Function::Create(FnTy, llvm::Function::ExternalLinkage, "ink_test_coff_imp_cpu_count", Mod);
+        Wrapper->addFnAttr(llvm::Attribute::NoUnwind);
+        llvm::BasicBlock* Entry = llvm::BasicBlock::Create(Ctx, "entry", Wrapper);
+        llvm::IRBuilder<> Builder(Entry);
+        llvm::CallInst* Call = Builder.CreateCall(ImpCallee);
+        Builder.CreateRet(Call);
+
+        const fs::path HelperObj = Tmp.Root / "coff_imp_helper.obj";
+        const fs::path HelperLib = Tmp.Root / "coff_imp_helper.lib";
+        {
+            std::error_code Ec;
+            llvm::raw_fd_ostream ObjOut(HelperObj.string(), Ec);
+            ASSERT_FALSE(Ec) << Ec.message();
+            llvm::legacy::PassManager PM;
+            ASSERT_FALSE(TM->addPassesToEmitFile(PM, ObjOut, nullptr, llvm::CodeGenFileType::ObjectFile));
+            PM.run(Mod);
+            ObjOut.flush();
+        }
+        auto MemberOrErr = llvm::NewArchiveMember::getFile(HelperObj.string(), true);
+        ASSERT_TRUE(static_cast<bool>(MemberOrErr));
+        std::vector<llvm::NewArchiveMember> Members;
+        Members.push_back(std::move(*MemberOrErr));
+        auto ArchiveErr = llvm::writeArchive(HelperLib.string(), Members, llvm::SymtabWritingMode::NormalSymtab, llvm::object::Archive::K_COFF, true, false);
+        ASSERT_FALSE(static_cast<bool>(ArchiveErr)) << llvm::toString(std::move(ArchiveErr));
+        NativeLibs.push_back(utf8Path(HelperLib));
+
+        const std::string ProbeSrc =
+            "#[abi(\"C\"), linkImport(\"__ink_os_cpu_count\")]\n"
+            "private func directCpuCount() -> usize;\n"
+            "#[abi(\"C\"), linkImport(\"ink_test_coff_imp_cpu_count\")]\n"
+            "private func impCpuCount() -> usize;\n"
+            "#[abi(\"C\"), linkExport(\"ink_loader_pal_probe\")]\n"
+            "public func probe() -> usize\n"
+            "{\n"
+            "    const a = directCpuCount();\n"
+            "    const b = impCpuCount();\n"
+            "    if (a == 0 || a != b) { return 0; }\n"
+            "    return b;\n"
+            "}\n";
+#else
+        const std::string ProbeSrc =
+            "#[abi(\"C\"), linkImport(\"__ink_os_cpu_count\")]\n"
+            "private func directCpuCount() -> usize;\n"
+            "#[abi(\"C\"), linkExport(\"ink_loader_pal_probe\")]\n"
+            "public func probe() -> usize\n"
+            "{\n"
+            "    return directCpuCount();\n"
+            "}\n";
+#endif
+        const std::vector<ink::codegen::DependencyInput> ProbeDeps{{"std.builtin", BuiltinPkg.MetaPath, true}};
+        const auto ProbePkg = compileTestPackage(Tmp.Root / "probe_pal", "probepal", ProbeSrc, HostTarget, ink::sema::BootstrapMode::NoCore, ProbeDeps);
+
+        ldr::ProcessLoader Loader;
+        static_cast<void>(Loader.shutdown());
+
+        auto Reg = std::make_unique<ink::inkmeta::PackageStoreRegistry>();
+        ASSERT_TRUE(Reg->loadAndRegisterPackage("std.builtin", BuiltinPkg.MetaPath, true).has_value());
+        ASSERT_TRUE(Reg->loadAndRegisterPackage("probepal", ProbePkg.MetaPath, true).has_value());
+
+        ldr::LoadBatch Batch;
+        Batch.Target = HostTarget.Target;
+        Batch.NewPackages = std::move(Reg);
+        Batch.NativeLibraries = std::move(NativeLibs);
+        auto Loaded = Loader.loadInitial(std::move(Batch));
+        ASSERT_TRUE(Loaded.has_value()) << (Loaded.has_value() ? std::string{} : ink::core::formatDiagnosticMessage(Loaded.error()).Message);
+
+        const auto ProbeAddr = Loader.lookup({"ink_loader_pal_probe"});
+        ASSERT_TRUE(ProbeAddr.has_value());
+        using ProbeFn = std::size_t (*)();
+        const std::size_t ReportedCpus = reinterpret_cast<ProbeFn>(*ProbeAddr)();
+        EXPECT_GE(ReportedCpus, 1U);
+#if defined(_WIN32)
+        EXPECT_EQ(ReportedCpus, __ink_os_cpu_count());
+#endif
         ASSERT_TRUE(Loader.shutdown().has_value());
     }
 } // namespace

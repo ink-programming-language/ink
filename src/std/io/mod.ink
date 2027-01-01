@@ -1,6 +1,6 @@
-// std.io — Reader, Writer, Seeker, Closer, BufReader, BufWriter, ByteBuffer, Cursor, standard streams, and print helpers.
+// std.io — Reader, Writer, Seeker, Closer, BufReader[R], BufWriter[W], LimitReader[R], ByteBuffer, Cursor, standard streams, PAL helpers, and print helpers.
 
-from std.core import Error, Result, TextSink, fromUtf8, fromUtf8Lossy;
+from std.core import Error, Result, TextSink, copyNonOverlapping, copyOverlapping, fromUtf8, fromUtf8Lossy;
 from std.collections import List;
 from std.fmt import StringBuilder, formatTo;
 
@@ -27,9 +27,6 @@ private func rtStderrFlush(outErr: *i32) -> i32;
 
 #[abi("C"), linkImport("__ink_io_is_tty")]
 private func rtIsTty(streamId: u32) -> bool;
-
-#[abi("C"), linkImport("__ink_mem_copy")]
-private func rtMemCopy(dst: *u8, src: *const u8, len: usize) -> void;
 
 // ============================================================================
 // IoErrorKind & IoError
@@ -81,9 +78,9 @@ public struct IoError : Error {
 
     public static func fromOsError(osErr: i32) -> Self {
         const kind = ioErrorKindFromCode(rtOsErrToIoKind(osErr));
-        var buf: array[u8, 256] = [0; 256];
+        var buf: array[u8, 512] = [0; 512];
         const out: mut_slice[u8] = buf;
-        const len = rtOsErrMessage(osErr, out.asMutPtr(), 256);
+        const len = rtOsErrMessage(osErr, out.asMutPtr(), 512);
         const view: slice[u8] = buf;
         var text = fromUtf8Lossy(view[0..len]);
         if (text.isEmpty()) {
@@ -92,19 +89,90 @@ public struct IoError : Error {
         return Self(kind, move(text), osErr);
     }
 
+    public func rawOsError(&const self) -> optional[i32] {
+        if (self.osCode != 0) {
+            return optional[i32](self.osCode);
+        }
+        return optional[i32]();
+    }
+
     public func message(&const self) -> string {
         return self.msg;
     }
 
+    // Positive codes are raw OS error numbers; negative codes identify synthetic IoErrorKind values without collision.
     public func code(&const self) -> i32 {
         if (self.osCode != 0) {
             return self.osCode;
         }
-        return cast[i32](self.kind) + 1;
+        return -(cast[i32](self.kind) + 1);
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.kind == other.kind && self.osCode == other.osCode && self.msg == other.msg;
+    }
+}
+
+// ============================================================================
+// Shared PAL result & probe-grow-retry helpers (reused by std.fs, std.env, etc.)
+// ============================================================================
+
+public func checkOsUnit(rc: i32, osErr: i32) -> Result[tuple[], IoError] {
+    if (rc != 0) {
+        return Result[tuple[], IoError].err(IoError.fromOsError(osErr));
+    }
+    return Result[tuple[], IoError].ok(());
+}
+
+public func checkOsSize(rc: isize, osErr: i32) -> Result[usize, IoError] {
+    if (rc < 0) {
+        return Result[usize, IoError].err(IoError.fromOsError(osErr));
+    }
+    return Result[usize, IoError].ok(cast[usize](rc));
+}
+
+public func queryPalString(probe: func(*u8, usize, *usize, *i32) -> i32, initialCap: usize = 512) -> Result[string, IoError] {
+    var cap = if (initialCap < 64) cast[usize](64) else initialCap;
+    while (true) {
+        const buf = allocBuffer[u8](cap);
+        var outLen: usize = 0;
+        var err: i32 = 0;
+        const status = probe(buf.asMutPtr(), cap, addrOf(outLen), addrOf(err));
+        if (status == -1 && outLen > cap) {
+            freeBuffer[u8](buf);
+            cap = outLen.saturatingAdd(16);
+            continue;
+        }
+        if (status != 1) {
+            freeBuffer[u8](buf);
+            return Result[string, IoError].err(IoError.fromOsError(err));
+        }
+        const view: slice[u8] = buf;
+        const s = fromUtf8Lossy(view[0..outLen]);
+        freeBuffer[u8](buf);
+        return Result[string, IoError].ok(move(s));
+    }
+}
+
+public func queryPalOptionalString(probe: func(*u8, usize, *usize) -> i32, initialCap: usize = 256) -> optional[string] {
+    var cap = if (initialCap < 64) cast[usize](64) else initialCap;
+    while (true) {
+        const buf = allocBuffer[u8](cap);
+        var outLen: usize = 0;
+        const status = probe(buf.asMutPtr(), cap, addrOf(outLen));
+        if (status == -1 && outLen > cap) {
+            freeBuffer[u8](buf);
+            cap = outLen.saturatingAdd(16);
+            continue;
+        }
+        if (status != 1) {
+            freeBuffer[u8](buf);
+            return optional[string]();
+        }
+        const view: slice[u8] = buf;
+        const s = fromUtf8Lossy(view[0..outLen]);
+        freeBuffer[u8](buf);
+        return optional[string](move(s));
     }
 }
 
@@ -119,17 +187,45 @@ public enum SeekOrigin {
 public struct SeekFrom {
     public var origin: SeekOrigin;
     public var offset: i64;
+    public var startPos: u64;
 
     public static func start(pos: u64) -> Self {
-        return Self(origin = SeekOrigin.Start, offset = cast[i64](pos));
+        return Self(origin = SeekOrigin.Start, offset = if (pos <= cast[u64](i64.MAX)) cast[i64](pos) else i64.MAX, startPos = pos);
     }
 
     public static func current(delta: i64) -> Self {
-        return Self(origin = SeekOrigin.Current, offset = delta);
+        return Self(origin = SeekOrigin.Current, offset = delta, startPos = 0);
     }
 
     public static func end(delta: i64) -> Self {
-        return Self(origin = SeekOrigin.End, offset = delta);
+        return Self(origin = SeekOrigin.End, offset = delta, startPos = 0);
+    }
+}
+
+private func computeSeekTarget(currentPos: usize, totalLen: usize, pos: SeekFrom) -> Result[usize, IoError] {
+    switch (pos.origin) {
+        case SeekOrigin.Start: {
+            if (pos.startPos > cast[u64](usize.MAX)) {
+                return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek position exceeds address space"));
+            }
+            return Result[usize, IoError].ok(cast[usize](pos.startPos));
+        }
+        case SeekOrigin.Current: {
+            const base = cast[i64](currentPos);
+            const nextOpt = base.checkedAdd(pos.offset);
+            if (!nextOpt.hasValue() || nextOpt.value() < 0) {
+                return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek before start or overflow"));
+            }
+            return Result[usize, IoError].ok(cast[usize](nextOpt.value()));
+        }
+        case SeekOrigin.End: {
+            const base = cast[i64](totalLen);
+            const nextOpt = base.checkedAdd(pos.offset);
+            if (!nextOpt.hasValue() || nextOpt.value() < 0) {
+                return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek before start or overflow"));
+            }
+            return Result[usize, IoError].ok(cast[usize](nextOpt.value()));
+        }
     }
 }
 
@@ -152,6 +248,35 @@ public interface Closer {
 
 public interface BufRead : Reader {
     func readLine(&self) -> Result[optional[string], IoError];
+}
+
+// Non-owning adapters allowing BufReader/BufWriter/LimitReader to wrap borrowed &Reader / &Writer.
+public struct BorrowedReader : Reader {
+    private var inner: *Reader;
+
+    public func __construct__(&self, inner: &Reader) -> void {
+        self.inner = &inner;
+    }
+
+    public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
+        return self.inner->read(buf);
+    }
+}
+
+public struct BorrowedWriter : Writer {
+    private var inner: *Writer;
+
+    public func __construct__(&self, inner: &Writer) -> void {
+        self.inner = &inner;
+    }
+
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
+        return self.inner->write(buf);
+    }
+
+    public func flush(&self) -> Result[tuple[], IoError] {
+        return self.inner->flush();
+    }
 }
 
 // ============================================================================
@@ -204,6 +329,7 @@ public func readAll(src: &Reader) -> Result[List[u8], IoError] {
     var out = List[u8]();
     var chunk: array[u8, 4096] = [0; 4096];
     const chunkMut: mut_slice[u8] = chunk;
+    const chunkView: slice[u8] = chunk;
     while (true) {
         var r = src.read(chunkMut);
         if (r.isErr()) {
@@ -217,10 +343,7 @@ public func readAll(src: &Reader) -> Result[List[u8], IoError] {
         if (n == 0) {
             break;
         }
-        out.reserve(out.len() + n);
-        for (var i: usize = 0; i < n; i += 1) {
-            out.push(chunk[i]);
-        }
+        out.extendFromSlice(chunkView[0..n]);
     }
     return Result[List[u8], IoError].ok(move(out));
 }
@@ -242,6 +365,7 @@ public func copy(dst: &Writer, src: &Reader) -> Result[u64, IoError] {
     var total: u64 = 0;
     var chunk: array[u8, 8192] = [0; 8192];
     const chunkMut: mut_slice[u8] = chunk;
+    const chunkView: slice[u8] = chunk;
     while (true) {
         var r = src.read(chunkMut);
         if (r.isErr()) {
@@ -255,7 +379,6 @@ public func copy(dst: &Writer, src: &Reader) -> Result[u64, IoError] {
         if (n == 0) {
             break;
         }
-        const chunkView: slice[u8] = chunk;
         var w = writeAll(dst, chunkView[0..n]);
         if (w.isErr()) {
             return Result[u64, IoError].err(w.takeError());
@@ -278,10 +401,7 @@ public struct Stdin : Reader {
         }
         var err: i32 = 0;
         const n = rtStdinRead(buf.asMutPtr(), buf.len(), addrOf(err));
-        if (n < 0) {
-            return Result[usize, IoError].err(IoError.fromOsError(err));
-        }
-        return Result[usize, IoError].ok(cast[usize](n));
+        return checkOsSize(n, err);
     }
 
     public func isTty(&const self) -> bool {
@@ -289,89 +409,42 @@ public struct Stdin : Reader {
     }
 }
 
+private func stdStreamWrite(isStderr: bool, buf: slice[u8]) -> Result[usize, IoError] {
+    if (buf.len() == 0) {
+        return Result[usize, IoError].ok(0);
+    }
+    var err: i32 = 0;
+    const n = if (isStderr) rtStderrWrite(buf.asPtr(), buf.len(), addrOf(err)) else rtStdoutWrite(buf.asPtr(), buf.len(), addrOf(err));
+    return checkOsSize(n, err);
+}
+
+private func stdStreamFlush(isStderr: bool) -> Result[tuple[], IoError] {
+    var err: i32 = 0;
+    const rc = if (isStderr) rtStderrFlush(addrOf(err)) else rtStdoutFlush(addrOf(err));
+    return checkOsUnit(rc, err);
+}
+
 public struct Stdout : Writer, TextSink {
     public func __construct__(&self) -> void {}
-
-    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
-        if (buf.len() == 0) {
-            return Result[usize, IoError].ok(0);
-        }
-        var err: i32 = 0;
-        const n = rtStdoutWrite(buf.asPtr(), buf.len(), addrOf(err));
-        if (n < 0) {
-            return Result[usize, IoError].err(IoError.fromOsError(err));
-        }
-        return Result[usize, IoError].ok(cast[usize](n));
-    }
-
-    public func flush(&self) -> Result[tuple[], IoError] {
-        var err: i32 = 0;
-        if (rtStdoutFlush(addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
-    }
-
-    public func writeBytes(&self, bytes: slice[u8]) -> void {
-        _ = writeAll(self, bytes);
-    }
-
-    public func writeStr(&self, s: &const string) -> void {
-        _ = writeAll(self, s.bytes());
-    }
-
-    public func isTty(&const self) -> bool {
-        return rtIsTty(1);
-    }
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] { return stdStreamWrite(false, buf); }
+    public func flush(&self) -> Result[tuple[], IoError] { return stdStreamFlush(false); }
+    public func writeBytes(&self, bytes: slice[u8]) -> void { _ = writeAll(self, bytes); }
+    public func writeStr(&self, s: &const string) -> void { _ = writeAll(self, s.bytes()); }
+    public func isTty(&const self) -> bool { return rtIsTty(1); }
 }
 
 public struct Stderr : Writer, TextSink {
     public func __construct__(&self) -> void {}
-
-    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
-        if (buf.len() == 0) {
-            return Result[usize, IoError].ok(0);
-        }
-        var err: i32 = 0;
-        const n = rtStderrWrite(buf.asPtr(), buf.len(), addrOf(err));
-        if (n < 0) {
-            return Result[usize, IoError].err(IoError.fromOsError(err));
-        }
-        return Result[usize, IoError].ok(cast[usize](n));
-    }
-
-    public func flush(&self) -> Result[tuple[], IoError] {
-        var err: i32 = 0;
-        if (rtStderrFlush(addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
-    }
-
-    public func writeBytes(&self, bytes: slice[u8]) -> void {
-        _ = writeAll(self, bytes);
-    }
-
-    public func writeStr(&self, s: &const string) -> void {
-        _ = writeAll(self, s.bytes());
-    }
-
-    public func isTty(&const self) -> bool {
-        return rtIsTty(2);
-    }
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] { return stdStreamWrite(true, buf); }
+    public func flush(&self) -> Result[tuple[], IoError] { return stdStreamFlush(true); }
+    public func writeBytes(&self, bytes: slice[u8]) -> void { _ = writeAll(self, bytes); }
+    public func writeStr(&self, s: &const string) -> void { _ = writeAll(self, s.bytes()); }
+    public func isTty(&const self) -> bool { return rtIsTty(2); }
 }
 
-public func stdin() -> Stdin {
-    return Stdin();
-}
-
-public func stdout() -> Stdout {
-    return Stdout();
-}
-
-public func stderr() -> Stderr {
-    return Stderr();
-}
+public func stdin() -> Stdin { return Stdin(); }
+public func stdout() -> Stdout { return Stdout(); }
+public func stderr() -> Stderr { return Stderr(); }
 
 public func print(s: &const string) -> void {
     var out = Stdout();
@@ -379,10 +452,11 @@ public func print(s: &const string) -> void {
 }
 
 public func println(s: &const string) -> void {
+    var sb = StringBuilder.withCapacity(s.len() + 1);
+    sb.writeStr(s);
+    sb.pushByte(10);
     var out = Stdout();
-    _ = writeAll(out, s.bytes());
-    const nl = "\n";
-    _ = writeAll(out, nl.bytes());
+    _ = writeAll(out, sb.asBytes());
     _ = out.flush();
 }
 
@@ -392,10 +466,11 @@ public func eprint(s: &const string) -> void {
 }
 
 public func eprintln(s: &const string) -> void {
+    var sb = StringBuilder.withCapacity(s.len() + 1);
+    sb.writeStr(s);
+    sb.pushByte(10);
     var err = Stderr();
-    _ = writeAll(err, s.bytes());
-    const nl = "\n";
-    _ = writeAll(err, nl.bytes());
+    _ = writeAll(err, sb.asBytes());
     _ = err.flush();
 }
 
@@ -403,7 +478,8 @@ template[Ts: type...]
 public func printFmt(fmtStr: &const string, args: &const Ts...) -> void {
     var sb = StringBuilder.withCapacity(fmtStr.len() + 32);
     formatTo[Ts...](sb, fmtStr, args...);
-    print(sb.toString());
+    var out = Stdout();
+    _ = writeAll(out, sb.asBytes());
 }
 
 template[Ts: type...]
@@ -417,6 +493,14 @@ public func printlnFmt(fmtStr: &const string, args: &const Ts...) -> void {
 }
 
 template[Ts: type...]
+public func eprintFmt(fmtStr: &const string, args: &const Ts...) -> void {
+    var sb = StringBuilder.withCapacity(fmtStr.len() + 32);
+    formatTo[Ts...](sb, fmtStr, args...);
+    var err = Stderr();
+    _ = writeAll(err, sb.asBytes());
+}
+
+template[Ts: type...]
 public func eprintlnFmt(fmtStr: &const string, args: &const Ts...) -> void {
     var sb = StringBuilder.withCapacity(fmtStr.len() + 32);
     formatTo[Ts...](sb, fmtStr, args...);
@@ -427,7 +511,7 @@ public func eprintlnFmt(fmtStr: &const string, args: &const Ts...) -> void {
 }
 
 // ============================================================================
-// In-memory streams & adapters: ByteBuffer, Cursor, BufReader, BufWriter, Discard, Empty
+// In-memory streams & owning/borrowed adapters
 // ============================================================================
 
 #[noncopyable]
@@ -448,31 +532,15 @@ public struct ByteBuffer : Reader, Writer, Seeker {
 
     public static func fromBytes(bytes: slice[u8]) -> Self {
         var b = Self.withCapacity(bytes.len());
-        for (var i: usize = 0; i < bytes.len(); i += 1) {
-            b.data.push(bytes.getUnchecked(i));
-        }
+        b.data.extendFromSlice(bytes);
         return b;
     }
 
-    public func len(&const self) -> usize {
-        return self.data.len();
-    }
-
-    public func isEmpty(&const self) -> bool {
-        return self.data.isEmpty();
-    }
-
-    public func position(&const self) -> usize {
-        return self.pos;
-    }
-
-    public func asBytes(&const self) -> slice[u8] {
-        return self.data.asSlice();
-    }
-
-    public func asSlice(&const self) -> slice[u8] {
-        return self.data.asSlice();
-    }
+    public func len(&const self) -> usize { return self.data.len(); }
+    public func isEmpty(&const self) -> bool { return self.data.isEmpty(); }
+    public func position(&const self) -> usize { return self.pos; }
+    public func asBytes(&const self) -> slice[u8] { return self.data.asSlice(); }
+    public func asSlice(&const self) -> slice[u8] { return self.data.asSlice(); }
 
     public func clear(&self) -> void {
         self.data.clear();
@@ -486,7 +554,7 @@ public struct ByteBuffer : Reader, Writer, Seeker {
         const avail = self.data.len() - self.pos;
         const n = if (buf.len() < avail) buf.len() else avail;
         const src = self.data.asSlice();
-        rtMemCopy(buf.asMutPtr(), src.asPtr().add(cast[isize](self.pos)), n);
+        copyNonOverlapping[u8](buf.asMutPtr(), src.asPtr().add(cast[isize](self.pos)), n);
         self.pos += n;
         return Result[usize, IoError].ok(n);
     }
@@ -496,11 +564,16 @@ public struct ByteBuffer : Reader, Writer, Seeker {
         if (n == 0) {
             return Result[usize, IoError].ok(0);
         }
-        if (self.pos == self.data.len()) {
-            self.data.reserve(self.data.len() + n);
-            for (var i: usize = 0; i < n; i += 1) {
-                self.data.push(buf.getUnchecked(i));
+        // Zero-fill any seek-past-EOF hole before writing.
+        if (self.pos > self.data.len()) {
+            const hole = self.pos - self.data.len();
+            self.data.reserve(hole);
+            for (var z: usize = 0; z < hole; z += 1) {
+                self.data.push(0);
             }
+        }
+        if (self.pos == self.data.len()) {
+            self.data.extendFromSlice(buf);
             self.pos += n;
             return Result[usize, IoError].ok(n);
         }
@@ -521,16 +594,11 @@ public struct ByteBuffer : Reader, Writer, Seeker {
     }
 
     public func seek(&self, pos: SeekFrom) -> Result[u64, IoError] {
-        var next: i64 = 0;
-        switch (pos.origin) {
-            case SeekOrigin.Start: { next = pos.offset; }
-            case SeekOrigin.Current: { next = cast[i64](self.pos) + pos.offset; }
-            case SeekOrigin.End: { next = cast[i64](self.data.len()) + pos.offset; }
+        var next = computeSeekTarget(self.pos, self.data.len(), pos);
+        if (next.isErr()) {
+            return Result[u64, IoError].err(next.takeError());
         }
-        if (next < 0) {
-            return Result[u64, IoError].err(IoError(IoErrorKind.InvalidInput, "seek before start of ByteBuffer"));
-        }
-        self.pos = cast[usize](next);
+        self.pos = next.value();
         return Result[u64, IoError].ok(cast[u64](self.pos));
     }
 }
@@ -544,9 +612,7 @@ public struct Cursor : Reader, Seeker {
         self.pos = 0;
     }
 
-    public func position(&const self) -> usize {
-        return self.pos;
-    }
+    public func position(&const self) -> usize { return self.pos; }
 
     public func remaining(&const self) -> slice[u8] {
         if (self.pos >= self.view.len()) {
@@ -561,45 +627,68 @@ public struct Cursor : Reader, Seeker {
         }
         const avail = self.view.len() - self.pos;
         const n = if (buf.len() < avail) buf.len() else avail;
-        rtMemCopy(buf.asMutPtr(), self.view.asPtr().add(cast[isize](self.pos)), n);
+        copyNonOverlapping[u8](buf.asMutPtr(), self.view.asPtr().add(cast[isize](self.pos)), n);
         self.pos += n;
         return Result[usize, IoError].ok(n);
     }
 
     public func seek(&self, pos: SeekFrom) -> Result[u64, IoError] {
-        var next: i64 = 0;
-        switch (pos.origin) {
-            case SeekOrigin.Start: { next = pos.offset; }
-            case SeekOrigin.Current: { next = cast[i64](self.pos) + pos.offset; }
-            case SeekOrigin.End: { next = cast[i64](self.view.len()) + pos.offset; }
+        var next = computeSeekTarget(self.pos, self.view.len(), pos);
+        if (next.isErr()) {
+            return Result[u64, IoError].err(next.takeError());
         }
-        if (next < 0) {
-            return Result[u64, IoError].err(IoError(IoErrorKind.InvalidInput, "seek before start of Cursor"));
-        }
-        self.pos = cast[usize](next);
+        self.pos = next.value();
         return Result[u64, IoError].ok(cast[u64](self.pos));
     }
 }
 
+template[R: type] where (isMovable(R))
 #[noncopyable]
 public struct BufReader : BufRead {
-    private var inner: *Reader;
+    private var inner: optional[R];
     private var buf: mut_slice[u8];
     private var pos: usize;
     private var filled: usize;
 
-    public func __construct__(&self, inner: &Reader, capacity: usize = 8192) -> void {
-        self.inner = &inner;
+    public func __construct__(&self, inner: R, capacity: usize = 8192) -> void {
+        comptime if (!(R is Reader)) ${
+            compileError("BufReader[R] requires R to implement std.io.Reader");
+        }
+        self.inner = optional[R](move(inner));
         const cap = if (capacity == 0) cast[usize](8192) else capacity;
         self.buf = allocBuffer[u8](cap);
         self.pos = 0;
         self.filled = 0;
     }
 
+    public func getRef(&const self) -> &const R { return self.inner.value(); }
+    public func getMut(&self) -> &R { return self.inner.valueMut(); }
+
+    public func intoInner(self) -> R {
+        var owned = move(self);
+        if (owned.buf.len() > 0) {
+            freeBuffer[u8](owned.buf);
+            owned.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+        }
+        owned.pos = 0;
+        owned.filled = 0;
+        return owned.inner.take();
+    }
+
+    private func readInnerRetry(&self, dst: mut_slice[u8]) -> Result[usize, IoError] {
+        while (true) {
+            var r = self.inner.valueMut().read(dst);
+            if (r.isErr() && r.error().kind == IoErrorKind.Interrupted) {
+                continue;
+            }
+            return r;
+        }
+    }
+
     private func refill(&self) -> Result[usize, IoError] {
         self.pos = 0;
         self.filled = 0;
-        var r = self.inner->read(self.buf);
+        var r = self.readInnerRetry(self.buf);
         if (r.isErr()) {
             return Result[usize, IoError].err(r.takeError());
         }
@@ -613,7 +702,7 @@ public struct BufReader : BufRead {
         }
         if (self.pos >= self.filled) {
             if (buf.len() >= self.buf.len()) {
-                return self.inner->read(buf);
+                return self.readInnerRetry(buf);
             }
             var filledRes = self.refill();
             if (filledRes.isErr()) {
@@ -625,7 +714,7 @@ public struct BufReader : BufRead {
         }
         const avail = self.filled - self.pos;
         const n = if (buf.len() < avail) buf.len() else avail;
-        rtMemCopy(buf.asMutPtr(), self.buf.asPtr().add(cast[isize](self.pos)), n);
+        copyNonOverlapping[u8](buf.asMutPtr(), self.buf.asPtr().add(cast[isize](self.pos)), n);
         self.pos += n;
         return Result[usize, IoError].ok(n);
     }
@@ -669,35 +758,104 @@ public struct BufReader : BufRead {
         return Result[optional[string], IoError].ok(optional[string](parsed.take()));
     }
 
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.buf.len() > 0) {
+            freeBuffer[u8](self.buf);
+        }
+        self.inner = optional[R]();
+        swap(self.inner, other.inner);
+        self.buf = other.buf;
+        self.pos = other.pos;
+        self.filled = other.filled;
+        other.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+        other.pos = 0;
+        other.filled = 0;
+    }
+
     public func __deinit__(&self) -> void {
         if (self.buf.len() > 0) {
             freeBuffer[u8](self.buf);
-            self.buf = allocBuffer[u8](0);
+            self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         }
     }
 }
 
+public func bufReaderRef(inner: &Reader, capacity: usize = 8192) -> BufReader[BorrowedReader] {
+    return BufReader[BorrowedReader](BorrowedReader(inner), capacity);
+}
+
+template[W: type] where (isMovable(W))
 #[noncopyable]
 public struct BufWriter : Writer {
-    private var inner: *Writer;
+    private var inner: optional[W];
     private var buf: mut_slice[u8];
     private var len: usize;
 
-    public func __construct__(&self, inner: &Writer, capacity: usize = 8192) -> void {
-        self.inner = &inner;
+    public func __construct__(&self, inner: W, capacity: usize = 8192) -> void {
+        comptime if (!(W is Writer)) ${
+            compileError("BufWriter[W] requires W to implement std.io.Writer");
+        }
+        self.inner = optional[W](move(inner));
         const cap = if (capacity == 0) cast[usize](8192) else capacity;
         self.buf = allocBuffer[u8](cap);
         self.len = 0;
+    }
+
+    public func getRef(&const self) -> &const W { return self.inner.value(); }
+    public func getMut(&self) -> &W { return self.inner.valueMut(); }
+
+    public func intoInner(self) -> Result[W, IoError] {
+        var owned = move(self);
+        var fl = owned.flush();
+        if (owned.buf.len() > 0) {
+            freeBuffer[u8](owned.buf);
+            owned.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+            owned.len = 0;
+        }
+        if (fl.isErr()) {
+            return Result[W, IoError].err(fl.takeError());
+        }
+        return Result[W, IoError].ok(owned.inner.take());
     }
 
     private func flushBuffer(&self) -> Result[tuple[], IoError] {
         if (self.len == 0) {
             return Result[tuple[], IoError].ok(());
         }
+        var written: usize = 0;
+        const total = self.len;
         const view: slice[u8] = self.buf;
-        var res = writeAll(*self.inner, view[0..self.len]);
+        while (written < total) {
+            var r = self.inner.valueMut().write(view[written..total]);
+            if (r.isErr()) {
+                const err = r.takeError();
+                if (err.kind == IoErrorKind.Interrupted) {
+                    continue;
+                }
+                // Retain unwritten tail bytes instead of silently losing buffered data.
+                const rem = total - written;
+                if (written > 0 && rem > 0) {
+                    copyOverlapping[u8](self.buf.asMutPtr(), self.buf.asPtr().add(cast[isize](written)), rem);
+                }
+                self.len = rem;
+                return Result[tuple[], IoError].err(move(err));
+            }
+            const n = r.value();
+            if (n == 0) {
+                const rem = total - written;
+                if (written > 0 && rem > 0) {
+                    copyOverlapping[u8](self.buf.asMutPtr(), self.buf.asPtr().add(cast[isize](written)), rem);
+                }
+                self.len = rem;
+                return Result[tuple[], IoError].err(IoError(IoErrorKind.WriteZero, "failed to write buffered data"));
+            }
+            written += n;
+        }
         self.len = 0;
-        return res;
+        return Result[tuple[], IoError].ok(());
     }
 
     public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
@@ -705,20 +863,20 @@ public struct BufWriter : Writer {
         if (n == 0) {
             return Result[usize, IoError].ok(0);
         }
-        if (self.len + n > self.buf.len()) {
+        if (n > self.buf.len() - self.len) {
             var fl = self.flushBuffer();
             if (fl.isErr()) {
                 return Result[usize, IoError].err(fl.takeError());
             }
             if (n >= self.buf.len()) {
-                var direct = writeAll(*self.inner, buf);
+                var direct = writeAll(self.inner.valueMut(), buf);
                 if (direct.isErr()) {
                     return Result[usize, IoError].err(direct.takeError());
                 }
                 return Result[usize, IoError].ok(n);
             }
         }
-        rtMemCopy(self.buf.asMutPtr().add(cast[isize](self.len)), buf.asPtr(), n);
+        copyNonOverlapping[u8](self.buf.asMutPtr().add(cast[isize](self.len)), buf.asPtr(), n);
         self.len += n;
         return Result[usize, IoError].ok(n);
     }
@@ -728,29 +886,62 @@ public struct BufWriter : Writer {
         if (fl.isErr()) {
             return fl;
         }
-        return self.inner->flush();
+        return self.inner.valueMut().flush();
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.buf.len() > 0) {
+            if (self.inner.hasValue()) {
+                _ = self.flushBuffer();
+            }
+            freeBuffer[u8](self.buf);
+        }
+        self.inner = optional[W]();
+        swap(self.inner, other.inner);
+        self.buf = other.buf;
+        self.len = other.len;
+        other.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+        other.len = 0;
     }
 
     public func __deinit__(&self) -> void {
         if (self.buf.len() > 0) {
-            _ = self.flushBuffer();
+            if (self.inner.hasValue()) {
+                _ = self.flushBuffer();
+            }
             freeBuffer[u8](self.buf);
-            self.buf = allocBuffer[u8](0);
+            self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+            self.len = 0;
         }
     }
 }
 
+public func bufWriterRef(inner: &Writer, capacity: usize = 8192) -> BufWriter[BorrowedWriter] {
+    return BufWriter[BorrowedWriter](BorrowedWriter(inner), capacity);
+}
+
+template[R: type] where (isMovable(R))
 public struct LimitReader : Reader {
-    private var inner: *Reader;
+    private var inner: R;
     private var remaining: u64;
 
-    public func __construct__(&self, inner: &Reader, limit: u64) -> void {
-        self.inner = &inner;
+    public func __construct__(&self, inner: R, limit: u64) -> void {
+        comptime if (!(R is Reader)) ${
+            compileError("LimitReader[R] requires R to implement std.io.Reader");
+        }
+        self.inner = move(inner);
         self.remaining = limit;
     }
 
-    public func limit(&const self) -> u64 {
-        return self.remaining;
+    public func limit(&const self) -> u64 { return self.remaining; }
+    public func getRef(&const self) -> &const R { return self.inner; }
+    public func getMut(&self) -> &R { return self.inner; }
+
+    public func intoInner(self) -> R {
+        return move(self).inner;
     }
 
     public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
@@ -758,7 +949,7 @@ public struct LimitReader : Reader {
             return Result[usize, IoError].ok(0);
         }
         const maxLen = if (cast[u64](buf.len()) > self.remaining) cast[usize](self.remaining) else buf.len();
-        var r = self.inner->read(buf[0..maxLen]);
+        var r = self.inner.read(buf[0..maxLen]);
         if (r.isOk()) {
             self.remaining -= cast[u64](r.value());
         }
@@ -766,21 +957,18 @@ public struct LimitReader : Reader {
     }
 }
 
+public func limitReaderRef(inner: &Reader, limit: u64) -> LimitReader[BorrowedReader] {
+    return LimitReader[BorrowedReader](BorrowedReader(inner), limit);
+}
+
 public struct Discard : Writer {
     public func __construct__(&self) -> void {}
-
-    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
-        return Result[usize, IoError].ok(buf.len());
-    }
-
-    public func flush(&self) -> Result[tuple[], IoError] {
-        return Result[tuple[], IoError].ok(());
-    }
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] { return Result[usize, IoError].ok(buf.len()); }
+    public func flush(&self) -> Result[tuple[], IoError] { return Result[tuple[], IoError].ok(()); }
 }
 
 public struct Empty : Reader {
     public func __construct__(&self) -> void {}
-
     public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
         _ = buf;
         return Result[usize, IoError].ok(0);

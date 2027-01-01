@@ -291,6 +291,7 @@ namespace ink::sema
             bool verifyBuiltinModuleBindings(SemaSession& Session, ModuleId BuiltinModule) const;
             static bool matchesBootstrapSignature(const SemDeclHeader& Header, BootstrapSignature Signature, bool Placeholder);
             bool verifyCoreModuleBindings(SemaSession& Session, std::span<const ModuleId> CoreModules) const;
+            static void syncTypeTableBindings(SemaSession& Session);
     };
 } // namespace ink::sema
 

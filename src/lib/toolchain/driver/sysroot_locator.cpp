@@ -645,8 +645,8 @@ namespace ink::toolchain::driver
         if (Options.BootstrapMode.has_value() && (TargetLibExists || *Options.BootstrapMode != DriverBootstrapMode::Normal))
         {
             const DriverBootstrapMode Mode = *Options.BootstrapMode;
-            const bool NeedBuiltin = !Options.HasExplicitBuiltin && (Mode == DriverBootstrapMode::NoCore || Mode == DriverBootstrapMode::BuildingCore || Mode == DriverBootstrapMode::Normal || Mode == DriverBootstrapMode::BuildingStdConcurrency);
-            const bool NeedCore = !Options.HasExplicitCore && (Mode == DriverBootstrapMode::Normal || Mode == DriverBootstrapMode::BuildingStdConcurrency);
+            const bool NeedBuiltin = !Options.HasExplicitBuiltin && (Mode == DriverBootstrapMode::NoCore || Mode == DriverBootstrapMode::BuildingCore || Mode == DriverBootstrapMode::Normal);
+            const bool NeedCore = !Options.HasExplicitCore && (Mode == DriverBootstrapMode::Normal);
             if (NeedBuiltin && !Result.BuiltinInkMetaPath.has_value())
             {
                 return NotFound(pathToUtf8(MetaDir / "std.builtin.inkmeta"), "required bootstrap package 'std.builtin.inkmeta' not found in sysroot");

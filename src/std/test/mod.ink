@@ -3,7 +3,17 @@
 from std.core import Result;
 from std.debug import panic;
 from std.fmt import format;
+from std.math import approxEq;
 
+#[noreturn]
+private func failDetail(detail: &const string, msg: &const string) -> void {
+    if (msg.isEmpty()) {
+        panic(detail);
+    }
+    panic(detail + " (" + msg + ")");
+}
+
+#[noreturn]
 public func fail(msg: &const string) -> void {
     panic("test failed: " + msg);
 }
@@ -17,76 +27,48 @@ public func assert(cond: bool, msg: &const string = "assertion failed") -> void 
 template[T: type] where (hasEq(T))
 public func assertEq(left: &const T, right: &const T, msg: &const string = "") -> void {
     if (left != right) {
-        const detail = format("assertEq failed: left = {:?}, right = {:?}", left, right);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertEq failed: left = {:?}, right = {:?}", left, right), msg);
     }
 }
 
 template[T: type] where (hasEq(T))
 public func assertNe(left: &const T, right: &const T, msg: &const string = "") -> void {
     if (left == right) {
-        const detail = format("assertNe failed: both sides equal {:?}", left);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertNe failed: both sides equal {:?}", left), msg);
     }
 }
 
 template[T: type] where (hasLt(T))
 public func assertLt(left: &const T, right: &const T, msg: &const string = "") -> void {
     if (!(left < right)) {
-        const detail = format("assertLt failed: expected {:?} < {:?}", left, right);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertLt failed: expected {:?} < {:?}", left, right), msg);
     }
 }
 
 template[T: type] where (hasLe(T))
 public func assertLe(left: &const T, right: &const T, msg: &const string = "") -> void {
     if (!(left <= right)) {
-        const detail = format("assertLe failed: expected {:?} <= {:?}", left, right);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertLe failed: expected {:?} <= {:?}", left, right), msg);
     }
 }
 
 template[T: type] where (hasGt(T))
 public func assertGt(left: &const T, right: &const T, msg: &const string = "") -> void {
     if (!(left > right)) {
-        const detail = format("assertGt failed: expected {:?} > {:?}", left, right);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertGt failed: expected {:?} > {:?}", left, right), msg);
     }
 }
 
 template[T: type] where (hasGe(T))
 public func assertGe(left: &const T, right: &const T, msg: &const string = "") -> void {
     if (!(left >= right)) {
-        const detail = format("assertGe failed: expected {:?} >= {:?}", left, right);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertGe failed: expected {:?} >= {:?}", left, right), msg);
     }
 }
 
 public func assertApproxEq(left: f64, right: f64, epsilon: f64 = 1e-9, msg: &const string = "") -> void {
-    if (left.isNan() || right.isNan() || (left - right).abs() > epsilon) {
-        const detail = format("assertApproxEq failed: left = {}, right = {}, eps = {}", left, right, epsilon);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+    if (!approxEq(left, right, epsilon)) {
+        failDetail(format("assertApproxEq failed: left = {}, right = {}, eps = {}", left, right, epsilon), msg);
     }
 }
 
@@ -120,10 +102,6 @@ public func assertErr(res: &const Result[T, E], msg: &const string = "expected R
 
 public func assertContains(haystack: &const string, needle: &const string, msg: &const string = "") -> void {
     if (!(needle in haystack)) {
-        const detail = format("assertContains failed: {:?} does not contain {:?}", haystack, needle);
-        if (msg.isEmpty()) {
-            panic(detail);
-        }
-        panic(detail + " (" + msg + ")");
+        failDetail(format("assertContains failed: {:?} does not contain {:?}", haystack, needle), msg);
     }
 }

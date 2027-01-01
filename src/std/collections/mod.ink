@@ -1,15 +1,12 @@
 // std.collections — List[T], Map[K, V], Set[T], Deque[T], BinaryHeap[T], BTreeMap[K, V], BTreeSet[T], BitSet.
+// Unified reserve(additional) semantics across all growable containers.
 
-from std.core import Ordering;
-from std.hash import hashValue, isHashable;
+from std.core import ManuallyDrop, MaybeUninit, Ordering, trapBoundsCheck, trapCapacityOverflow;
+from std.hash import hashValueWithKeys, isHashable, randomHashKeys;
+from std.algo import sort as algoSort, sortBy as algoSortBy;
 
 template[T: type]
 private func __ink_take_buffer_element(buf: mut_slice[T], index: usize) -> T {}
-
-private func trapBoundsCheck() -> void {
-    const empty = slice[u8].fromRawParts(nullptr, 0);
-    _ = empty[0];
-}
 
 template[K: type]
 private func keysEqual(stored: &const K, query: &const K) -> bool {
@@ -24,6 +21,9 @@ private func keysEqual(stored: &const K, query: &const K) -> bool {
 }
 
 private func nextGrowCapacity(current: usize, required: usize) -> usize {
+    if (required > cast[usize](isize.MAX)) {
+        trapCapacityOverflow();
+    }
     var cap: usize = current;
     if (cap == 0) {
         cap = 4;
@@ -35,6 +35,14 @@ private func nextGrowCapacity(current: usize, required: usize) -> usize {
         cap = cap * 2;
     }
     return cap;
+}
+
+private func checkedRequiredCap(currentLen: usize, additional: usize) -> usize {
+    const reqOpt = currentLen.checkedAdd(additional);
+    if (!reqOpt.hasValue() || reqOpt.value() > cast[usize](isize.MAX)) {
+        trapCapacityOverflow();
+    }
+    return reqOpt.value();
 }
 
 private comptime const BucketEmpty: usize = 0;
@@ -54,7 +62,7 @@ private func bucketCountForEntries(entryCap: usize) -> usize {
     return cap;
 }
 
-// Open-addressing bucket table mapping hashes to (entrySlotIndex + 1).
+// Open-addressing bucket table mapping hashes to (denseEntryIndex + 1).
 // Invariant: whenever buckets.len() > 0, at least one bucket is BucketEmpty.
 #[noncopyable]
 private struct HashIndex {
@@ -96,6 +104,27 @@ private struct HashIndex {
 
     public func markTombstone(&self, pos: usize) -> void {
         self.buckets[pos] = BucketTombstone;
+    }
+
+    public func replaceSlotIndex(&self, hash: u64, oldSlot: usize, newSlot: usize) -> void {
+        const n = self.buckets.len();
+        if (n == 0) {
+            return;
+        }
+        const mask = n - 1;
+        const target = oldSlot + 1;
+        var pos = cast[usize](hash) & mask;
+        while (true) {
+            const raw = self.buckets[pos];
+            if (raw == BucketEmpty) {
+                return;
+            }
+            if (raw == target) {
+                self.buckets[pos] = newSlot + 1;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     public func clear(&self) -> void {
@@ -169,16 +198,17 @@ private struct BufferPrefix {
         self.count = 0;
     }
 
+    private func __construct__(&self, capacity: usize) -> void {
+        self.buf = allocBuffer[T](capacity);
+        self.count = 0;
+    }
+
     public func __move_assign__(&self, other: &Self) -> void {
         self.takeFrom(other);
     }
 
     public static func withCapacity(capacity: usize) -> Self {
-        var out = Self();
-        if (capacity > 0) {
-            out.buf = allocBuffer[T](capacity);
-        }
-        return out;
+        return Self(capacity);
     }
 
     public func len(&const self) -> usize {
@@ -221,45 +251,48 @@ private struct BufferPrefix {
             return;
         }
         self.clear();
-        freeBuffer[T](self.buf);
+        if (self.buf.len() > 0) {
+            freeBuffer[T](self.buf);
+        }
         self.buf = other.buf;
         self.count = other.count;
         other.buf = allocBuffer[T](0);
         other.count = 0;
     }
 
-    public func reserve(&self, capacity: usize) -> void {
-        if (capacity <= self.buf.len()) {
+    private func reallocateTo(&self, newCap: usize) -> void {
+        if (newCap == 0) {
+            if (self.buf.len() > 0) {
+                freeBuffer[T](self.buf);
+            }
+            self.buf = allocBuffer[T](0);
             return;
         }
-        const newCap = nextGrowCapacity(self.buf.len(), capacity);
         const newBuf = allocBuffer[T](newCap);
         const dstBase = newBuf.asMutPtr();
         for (var i: usize = 0; i < self.count; i += 1) {
             var moved = __ink_take_buffer_element[T](self.buf, i);
             _ = new[dstBase.add(cast[isize](i))] T(move(moved));
         }
-        freeBuffer[T](self.buf);
+        if (self.buf.len() > 0) {
+            freeBuffer[T](self.buf);
+        }
         self.buf = newBuf;
+    }
+
+    public func reserveAdditional(&self, additional: usize) -> void {
+        const required = checkedRequiredCap(self.count, additional);
+        if (required <= self.buf.len()) {
+            return;
+        }
+        self.reallocateTo(nextGrowCapacity(self.buf.len(), required));
     }
 
     public func shrinkToFit(&self) -> void {
         if (self.buf.len() == self.count) {
             return;
         }
-        if (self.count == 0) {
-            freeBuffer[T](self.buf);
-            self.buf = allocBuffer[T](0);
-            return;
-        }
-        const newBuf = allocBuffer[T](self.count);
-        const dstBase = newBuf.asMutPtr();
-        for (var i: usize = 0; i < self.count; i += 1) {
-            var moved = __ink_take_buffer_element[T](self.buf, i);
-            _ = new[dstBase.add(cast[isize](i))] T(move(moved));
-        }
-        freeBuffer[T](self.buf);
-        self.buf = newBuf;
+        self.reallocateTo(self.count);
     }
 
     public func clear(&self) -> void {
@@ -291,17 +324,34 @@ private struct BufferPrefix {
 
     public func __deinit__(&self) -> void {
         self.clear();
-        freeBuffer[T](self.buf);
-        self.buf = allocBuffer[T](0);
+        if (self.buf.len() > 0) {
+            freeBuffer[T](self.buf);
+            self.buf = allocBuffer[T](0);
+        }
     }
 
     public func push(&self, value: T) -> void {
         if (self.count == self.buf.len()) {
-            self.reserve(self.count + 1);
+            self.reserveAdditional(1);
         }
         const slot = self.buf.asMutPtr().add(cast[isize](self.count));
         _ = new[slot] T(move(value));
         self.count += 1;
+    }
+
+    public func drainFrom(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other) || other.count == 0) {
+            return;
+        }
+        const n = other.count;
+        self.reserveAdditional(n);
+        const dstBase = self.buf.asMutPtr().add(cast[isize](self.count));
+        for (var i: usize = 0; i < n; i += 1) {
+            var moved = __ink_take_buffer_element[T](other.buf, i);
+            _ = new[dstBase.add(cast[isize](i))] T(move(moved));
+        }
+        self.count += n;
+        other.count = 0;
     }
 
     public func insert(&self, i: usize, value: T) -> void {
@@ -309,7 +359,7 @@ private struct BufferPrefix {
             trapBoundsCheck();
         }
         if (self.count == self.buf.len()) {
-            self.reserve(self.count + 1);
+            self.reserveAdditional(1);
         }
         const base = self.buf.asMutPtr();
         var k = self.count;
@@ -381,82 +431,6 @@ private struct BufferPrefix {
 }
 
 // ============================================================================
-// Internal quicksort / insertion sort helpers for List.sort & List.sortBy
-// ============================================================================
-
-template[T: type] where (isMovable(T) && hasLt(T))
-private func listInsertionSort(s: mut_slice[T], lo: usize, hi: usize) -> void {
-    var i = lo + 1;
-    while (i < hi) {
-        var j = i;
-        while (j > lo && s.getUnchecked(j) < s.getUnchecked(j - 1)) {
-            swap(s.getUnchecked(j), s.getUnchecked(j - 1));
-            j -= 1;
-        }
-        i += 1;
-    }
-}
-
-template[T: type] where (isMovable(T) && hasLt(T))
-private func listSortRange(s: mut_slice[T], lo: usize, hi: usize) -> void {
-    if (hi <= lo + 1) {
-        return;
-    }
-    if (hi - lo <= 16) {
-        listInsertionSort[T](s, lo, hi);
-        return;
-    }
-    const mid = lo + (hi - lo) / 2;
-    const last = hi - 1;
-    if (s.getUnchecked(mid) < s.getUnchecked(lo)) { swap(s.getUnchecked(mid), s.getUnchecked(lo)); }
-    if (s.getUnchecked(last) < s.getUnchecked(lo)) { swap(s.getUnchecked(last), s.getUnchecked(lo)); }
-    if (s.getUnchecked(last) < s.getUnchecked(mid)) { swap(s.getUnchecked(last), s.getUnchecked(mid)); }
-    swap(s.getUnchecked(mid), s.getUnchecked(last));
-    var store = lo;
-    for (var i = lo; i < last; i += 1) {
-        if (s.getUnchecked(i) < s.getUnchecked(last)) {
-            swap(s.getUnchecked(i), s.getUnchecked(store));
-            store += 1;
-        }
-    }
-    swap(s.getUnchecked(store), s.getUnchecked(last));
-    listSortRange[T](s, lo, store);
-    listSortRange[T](s, store + 1, hi);
-}
-
-template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-private func listSortByRange(s: mut_slice[T], lo: usize, hi: usize, cmp: func(&const T, &const T) -> Ordering) -> void {
-    if (hi <= lo + 1) {
-        return;
-    }
-    if (hi - lo <= 16) {
-        var i = lo + 1;
-        while (i < hi) {
-            var j = i;
-            while (j > lo && cmp(s.getUnchecked(j), s.getUnchecked(j - 1)) == Ordering.Less) {
-                swap(s.getUnchecked(j), s.getUnchecked(j - 1));
-                j -= 1;
-            }
-            i += 1;
-        }
-        return;
-    }
-    const mid = lo + (hi - lo) / 2;
-    const last = hi - 1;
-    swap(s.getUnchecked(mid), s.getUnchecked(last));
-    var store = lo;
-    for (var i = lo; i < last; i += 1) {
-        if (cmp(s.getUnchecked(i), s.getUnchecked(last)) == Ordering.Less) {
-            swap(s.getUnchecked(i), s.getUnchecked(store));
-            store += 1;
-        }
-    }
-    swap(s.getUnchecked(store), s.getUnchecked(last));
-    listSortByRange[T](s, lo, store, cmp);
-    listSortByRange[T](s, store + 1, hi, cmp);
-}
-
-// ============================================================================
 // List[T]
 // ============================================================================
 
@@ -471,10 +445,6 @@ public struct List {
 
     public func __move_assign__(&self, other: &Self) -> void {
         self.storage.takeFrom(other.storage);
-    }
-
-    public func __deinit__(&self) -> void {
-        self.clear();
     }
 
     public static func withCapacity(capacity: usize) -> Self {
@@ -506,7 +476,7 @@ public struct List {
             if (n == 0) {
                 return;
             }
-            self.reserve(self.len() + n);
+            self.reserve(n);
             for (var i: usize = 0; i < n; i += 1) {
                 self.push(src.getUnchecked(i));
             }
@@ -517,7 +487,8 @@ public struct List {
                 self.truncate(newLen);
                 return;
             }
-            self.reserve(newLen);
+            const extra = newLen - self.len();
+            self.reserve(extra);
             while (self.len() < newLen) {
                 self.push(fill);
             }
@@ -540,8 +511,8 @@ public struct List {
         return self.storage.capacity();
     }
 
-    public func reserve(&self, capacity: usize) -> void {
-        self.storage.reserve(capacity);
+    public func reserve(&self, additional: usize) -> void {
+        self.storage.reserveAdditional(additional);
     }
 
     public func shrinkToFit(&self) -> void {
@@ -631,21 +602,14 @@ public struct List {
     }
 
     public func append(&self, other: &Self) -> void {
-        if (addrOf(self) == addrOf(other)) {
-            return;
-        }
-        const n = other.len();
-        if (n == 0) {
-            return;
-        }
-        self.reserve(self.len() + n);
-        for (var i: usize = 0; i < n; i += 1) {
-            var item = other.storage.remove(0);
-            self.push(move(item));
-        }
+        self.storage.drainFrom(other.storage);
     }
 
     public func swapAt(&self, a: usize, b: usize) -> void {
+        const n = self.len();
+        if (a >= n || b >= n) {
+            trapBoundsCheck();
+        }
         if (a != b) {
             swap(self.storage.getMut(a), self.storage.getMut(b));
         }
@@ -667,9 +631,8 @@ public struct List {
 
     comptime if (hasLt(T)) ${
         public func sort(&self) -> void {
-            const n = self.len();
-            if (n > 1) {
-                listSortRange[T](self.asMutSlice(), 0, n);
+            if (self.len() > 1) {
+                algoSort[T](self.asMutSlice());
             }
         }
     }
@@ -735,49 +698,61 @@ public struct List {
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 extend List[T] {
     public func retain(&self, pred: func(&const T) -> bool) -> void {
-        var kept = List[T].withCapacity(self.len());
-        while (!self.isEmpty()) {
-            var item = self.remove(0);
-            if (pred(item)) {
-                kept.push(move(item));
+        const n = self.len();
+        var w: usize = 0;
+        for (var r: usize = 0; r < n; r += 1) {
+            if (pred(self.storage.get(r))) {
+                if (w != r) {
+                    self.storage.moveIntoHole(r, w);
+                }
+                w += 1;
+            } else {
+                self.storage.dropHole(r);
             }
         }
-        swap(self, kept);
+        self.storage.setCount(w);
     }
 
     public func sortBy(&self, cmp: func(&const T, &const T) -> Ordering) -> void {
-        const n = self.len();
-        if (n > 1) {
-            listSortByRange[T](self.asMutSlice(), 0, n, cmp);
+        if (self.len() > 1) {
+            algoSortBy[T](self.asMutSlice(), move(cmp));
         }
     }
 }
 
 // ============================================================================
-// Map[K, V] & Iterators (keyed SipHash + cached hash + Hashable support)
+// Map[K, V] & Iterators — Dense swap-remove entries + per-instance random SipHash
 // ============================================================================
 
 // Field declaration order guarantees reverse-field drop destroys `val` before `key`.
 template[K: type, V: type]
 public struct MapEntry {
     public var key: K;
-    var val: optional[V];
+    var val: V;
     var hash: u64;
 
     comptime if (isMovable(K) && isMovable(V)) ${
         public func __construct__(&self, key: K, value: V, hash: u64 = 0) -> void {
             self.key = move(key);
-            self.val = optional[V](move(value));
+            self.val = move(value);
             self.hash = hash;
         }
     }
 
     public func value(&const self) -> &const V {
-        return self.val.value();
+        return self.val;
     }
 
     public func valueMut(&self) -> &V {
-        return self.val.valueMut();
+        return self.val;
+    }
+
+    #[allow(manual_move)]
+    public func intoValue(self) -> V {
+        var owned = ManuallyDrop[Self](move(self));
+        var out = move(owned.getMut().val);
+        owned.getMut().key.__deinit__();
+        return out;
     }
 }
 
@@ -795,11 +770,10 @@ public struct MapIterator {
         while (self.index < self.entries.len()) {
             const i = self.index;
             self.index += 1;
-            const entryPtr = self.entries.getUnchecked(i).asPtr();
-            if (entryPtr != nullptr) {
-                const keyPtr = &entryPtr->key;
-                const valPtr = entryPtr->val.asPtr();
-                return optional[tuple[K, V]]((*keyPtr, *valPtr));
+            const slot: &const optional[MapEntry[K, V]] = self.entries.getUnchecked(i);
+            if (slot.hasValue()) {
+                const entry = slot.asPtr();
+                return optional[tuple[K, V]]((entry->key, entry->val));
             }
         }
         return optional[tuple[K, V]]();
@@ -820,9 +794,9 @@ public struct MapRefIterator {
         while (self.index < self.entries.len()) {
             const i = self.index;
             self.index += 1;
-            const entryPtr = self.entries.getUnchecked(i).asPtr();
-            if (entryPtr != nullptr) {
-                return entryPtr;
+            const slot: &const optional[MapEntry[K, V]] = self.entries.getUnchecked(i);
+            if (slot.hasValue()) {
+                return slot.asPtr();
             }
         }
         return nullptr;
@@ -843,9 +817,9 @@ public struct MapMutIterator {
         while (self.index < self.entries.len()) {
             const i = self.index;
             self.index += 1;
-            const entryPtr = self.entries.getUnchecked(i).asMutPtr();
-            if (entryPtr != nullptr) {
-                return entryPtr;
+            const slot: &optional[MapEntry[K, V]] = self.entries.getUnchecked(i);
+            if (slot.hasValue()) {
+                return slot.asMutPtr();
             }
         }
         return nullptr;
@@ -856,17 +830,21 @@ template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasEq(K))
 #[noncopyable]
 public struct Map {
     private var entries: BufferPrefix[optional[MapEntry[K, V]]];
+    private var liveCount: usize;
     comptime if (isHashable[K]()) ${
         private var index: HashIndex;
+        private var hashK0: u64;
+        private var hashK1: u64;
     }
-    private var liveCount: usize;
 
     public func __construct__(&self) -> void {
         self.entries = BufferPrefix[optional[MapEntry[K, V]]]();
+        self.liveCount = 0;
         comptime if (isHashable[K]()) ${
             self.index = HashIndex();
+            self.hashK0 = 0x0706050403020100;
+            self.hashK1 = 0x0F0E0D0C0B0A0908;
         }
-        self.liveCount = 0;
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -874,11 +852,13 @@ public struct Map {
             return;
         }
         self.entries.takeFrom(other.entries);
-        comptime if (isHashable[K]()) ${
-            self.index.takeFrom(other.index);
-        }
         self.liveCount = other.liveCount;
         other.liveCount = 0;
+        comptime if (isHashable[K]()) ${
+            self.index.takeFrom(other.index);
+            self.hashK0 = other.hashK0;
+            self.hashK1 = other.hashK1;
+        }
     }
 
     public static func withCapacity(capacity: usize) -> Self {
@@ -892,6 +872,23 @@ public struct Map {
         return m;
     }
 
+    public static func withHashKeys(k0: u64, k1: u64, capacity: usize = 0) -> Self {
+        var m = Self.withCapacity(capacity);
+        comptime if (isHashable[K]()) ${
+            m.hashK0 = k0;
+            m.hashK1 = k1;
+        } else ${
+            _ = k0;
+            _ = k1;
+        }
+        return m;
+    }
+
+    public static func withRandomState(capacity: usize = 0) -> Self {
+        const (k0, k1) = randomHashKeys();
+        return Self.withHashKeys(k0, k1, capacity);
+    }
+
     public func len(&const self) -> usize {
         return self.liveCount;
     }
@@ -902,6 +899,10 @@ public struct Map {
 
     public func capacity(&const self) -> usize {
         return self.entries.capacity();
+    }
+
+    func rawEntriesSlice(&const self) -> slice[optional[MapEntry[K, V]]] {
+        return self.entries.asSlice();
     }
 
     private func compactEntries(&self) -> void {
@@ -921,6 +922,10 @@ public struct Map {
     }
 
     comptime if (isHashable[K]()) ${
+        private func hashKey(&const self, key: &const K) -> u64 {
+            return hashValueWithKeys[K](key, self.hashK0, self.hashK1);
+        }
+
         private func rebuildIndex(&self, bucketCount: usize) -> void {
             self.index.resetWithBucketCount(bucketCount);
             const n = self.entries.len();
@@ -947,7 +952,7 @@ public struct Map {
                 if (raw != BucketTombstone) {
                     const slotIdx = raw - 1;
                     const entryPtr = self.entries.get(slotIdx).asPtr();
-                    if (entryPtr->hash == h && keysEqual[K](entryPtr->key, key)) {
+                    if (entryPtr != nullptr && entryPtr->hash == h && keysEqual[K](entryPtr->key, key)) {
                         return optional[tuple[usize, usize]]((pos, slotIdx));
                     }
                 }
@@ -958,7 +963,10 @@ public struct Map {
 
     private func findSlot(&const self, key: &const K) -> optional[usize] {
         comptime if (isHashable[K]()) ${
-            const h = hashValue[K](key);
+            if (self.liveCount == 0) {
+                return optional[usize]();
+            }
+            const h = self.hashKey(key);
             const hit = self.findBucketAndSlot(key, h);
             if (!hit.hasValue()) {
                 return optional[usize]();
@@ -977,13 +985,28 @@ public struct Map {
         }
     }
 
-    public func reserve(&self, capacity: usize) -> void {
-        if (capacity <= self.entries.capacity()) {
+    public func reserve(&self, additional: usize) -> void {
+        if (additional == 0) {
+            return;
+        }
+        const neededEntries = checkedRequiredCap(self.liveCount, additional);
+        if (neededEntries <= self.entries.capacity()) {
+            if (self.entries.capacity() - self.entries.len() < additional && self.liveCount < self.entries.len()) {
+                self.compactEntries();
+                comptime if (isHashable[K]()) ${
+                    const needed = bucketCountForEntries(self.entries.capacity());
+                    var target = self.index.bucketCount();
+                    if (needed > target) {
+                        target = needed;
+                    }
+                    self.rebuildIndex(target);
+                }
+            }
             return;
         }
         if (self.liveCount < self.entries.len()) {
             self.compactEntries();
-            self.entries.reserve(capacity);
+            self.entries.reserveAdditional(additional);
             comptime if (isHashable[K]()) ${
                 const needed = bucketCountForEntries(self.entries.capacity());
                 var target = self.index.bucketCount();
@@ -994,7 +1017,7 @@ public struct Map {
             }
             return;
         }
-        self.entries.reserve(capacity);
+        self.entries.reserveAdditional(additional);
         comptime if (isHashable[K]()) ${
             const needed = bucketCountForEntries(self.entries.capacity());
             if (needed > self.index.bucketCount()) {
@@ -1004,7 +1027,9 @@ public struct Map {
     }
 
     public func shrinkToFit(&self) -> void {
-        self.compactEntries();
+        if (self.liveCount < self.entries.len()) {
+            self.compactEntries();
+        }
         self.entries.shrinkToFit();
         comptime if (isHashable[K]()) ${
             self.rebuildIndex(bucketCountForEntries(self.entries.capacity()));
@@ -1019,16 +1044,12 @@ public struct Map {
         }
     }
 
-    public func __deinit__(&self) -> void {
-        self.clear();
-    }
-
     public func get(&const self, key: &const K) -> *const V {
         const idx = self.findSlot(key);
         if (!idx.hasValue()) {
             return nullptr;
         }
-        return self.entries.get(idx.value()).asPtr()->val.asPtr();
+        return &self.entries.get(idx.value()).asPtr()->val;
     }
 
     public func getMut(&self, key: &const K) -> *V {
@@ -1036,7 +1057,7 @@ public struct Map {
         if (!idx.hasValue()) {
             return nullptr;
         }
-        return self.entries.getMut(idx.value()).asMutPtr()->val.asMutPtr();
+        return &self.entries.getMut(idx.value()).asMutPtr()->val;
     }
 
     private func prepareInsert(&self) -> void {
@@ -1053,7 +1074,7 @@ public struct Map {
                 }
                 return;
             }
-            self.entries.reserve(self.entries.len() + 1);
+            self.entries.reserveAdditional(1);
         }
         comptime if (isHashable[K]()) ${
             const needed = bucketCountForEntries(self.entries.capacity());
@@ -1069,29 +1090,25 @@ public struct Map {
 
     public func insert(&self, key: K, value: V) -> optional[V] {
         comptime if (isHashable[K]()) ${
-            const h = hashValue[K](key);
+            const h = self.hashKey(key);
             const hit = self.findBucketAndSlot(key, h);
             if (hit.hasValue()) {
                 const (_, slotIdx) = hit.value();
-                const valSlot = addrOf(self.entries.getMut(slotIdx).asMutPtr()->val);
-                var old = valSlot->take();
-                valSlot->__deinit__();
-                _ = new[valSlot] optional[V](move(value));
+                var old = move(value);
+                swap(self.entries.getMut(slotIdx).asMutPtr()->val, old);
                 return optional[V](move(old));
             }
             self.prepareInsert();
             const slotIdx = self.entries.len();
             self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(value), h)));
-            self.index.insertUnchecked(h, slotIdx);
             self.liveCount += 1;
+            self.index.insertUnchecked(h, slotIdx);
             return optional[V]();
         } else ${
             const idx = self.findSlot(key);
             if (idx.hasValue()) {
-                const valSlot = addrOf(self.entries.getMut(idx.value()).asMutPtr()->val);
-                var old = valSlot->take();
-                valSlot->__deinit__();
-                _ = new[valSlot] optional[V](move(value));
+                var old = move(value);
+                swap(self.entries.getMut(idx.value()).asMutPtr()->val, old);
                 return optional[V](move(old));
             }
             self.prepareInsert();
@@ -1102,52 +1119,62 @@ public struct Map {
     }
 
     public func getOrInsert(&self, key: K, defaultValue: V) -> &V {
-        const existing = self.findSlot(key);
-        if (existing.hasValue()) {
-            return self.entries.getMut(existing.value()).asMutPtr()->val.valueMut();
-        }
-        self.prepareInsert();
-        const slotIdx = self.entries.len();
         comptime if (isHashable[K]()) ${
-            const h = hashValue[K](key);
+            const h = self.hashKey(key);
+            const hit = self.findBucketAndSlot(key, h);
+            if (hit.hasValue()) {
+                const (_, slotIdx) = hit.value();
+                return self.entries.getMut(slotIdx).asMutPtr()->val;
+            }
+            self.prepareInsert();
+            const slotIdx = self.entries.len();
             self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(defaultValue), h)));
+            self.liveCount += 1;
             self.index.insertUnchecked(h, slotIdx);
+            return self.entries.getMut(slotIdx).asMutPtr()->val;
         } else ${
+            const existing = self.findSlot(key);
+            if (existing.hasValue()) {
+                return self.entries.getMut(existing.value()).asMutPtr()->val;
+            }
+            self.prepareInsert();
+            const slotIdx = self.entries.len();
             self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), move(defaultValue), 0)));
+            self.liveCount += 1;
+            return self.entries.getMut(slotIdx).asMutPtr()->val;
         }
-        self.liveCount += 1;
-        return self.entries.getMut(slotIdx).asMutPtr()->val.valueMut();
     }
 
     public func remove(&self, key: &const K) -> optional[V] {
         comptime if (isHashable[K]()) ${
-            const h = hashValue[K](key);
+            if (self.liveCount == 0) {
+                return optional[V]();
+            }
+            const h = self.hashKey(key);
             const hit = self.findBucketAndSlot(key, h);
             if (!hit.hasValue()) {
                 return optional[V]();
             }
             const (bucketPos, slotIdx) = hit.value();
             self.index.markTombstone(bucketPos);
-            var entry = self.entries.getMut(slotIdx).take();
-            var oldVal = entry.val.take();
+            var removed = self.entries.getMut(slotIdx).take();
             self.liveCount -= 1;
             if (self.liveCount == 0) {
                 self.entries.clear();
                 self.index.clear();
             }
-            return optional[V](move(oldVal));
+            return optional[V](move(removed).intoValue());
         } else ${
             const idx = self.findSlot(key);
             if (!idx.hasValue()) {
                 return optional[V]();
             }
-            var entry = self.entries.getMut(idx.value()).take();
-            var oldVal = entry.val.take();
+            var removed = self.entries.getMut(idx.value()).take();
             self.liveCount -= 1;
             if (self.liveCount == 0) {
                 self.entries.clear();
             }
-            return optional[V](move(oldVal));
+            return optional[V](move(removed).intoValue());
         }
     }
 
@@ -1160,7 +1187,7 @@ public struct Map {
             const n = self.entries.len();
             for (var i: usize = 0; i < n; i += 1) {
                 const entryPtr = self.entries.get(i).asPtr();
-                if (entryPtr != nullptr && entryPtr->val.value() == value) {
+                if (entryPtr != nullptr && entryPtr->val == value) {
                     return true;
                 }
             }
@@ -1174,11 +1201,12 @@ public struct Map {
             const n = self.entries.len();
             for (var i: usize = 0; i < n; i += 1) {
                 const entryPtr = self.entries.get(i).asPtr();
-                if (entryPtr != nullptr) {
-                    const otherVal = other.get(entryPtr->key);
-                    if (otherVal == nullptr || !(*otherVal == entryPtr->val.value())) {
-                        return false;
-                    }
+                if (entryPtr == nullptr) {
+                    continue;
+                }
+                const otherVal = other.get(entryPtr->key);
+                if (otherVal == nullptr || !(*otherVal == entryPtr->val)) {
+                    return false;
                 }
             }
             return true;
@@ -1206,7 +1234,7 @@ public struct Map {
             for (var i: usize = 0; i < n; i += 1) {
                 const entryPtr = self.entries.get(i).asPtr();
                 if (entryPtr != nullptr) {
-                    out.push(entryPtr->val.value());
+                    out.push(entryPtr->val);
                 }
             }
             return out;
@@ -1220,7 +1248,7 @@ public struct Map {
             for (var i: usize = 0; i < n; i += 1) {
                 const entryPtr = self.entries.get(i).asPtr();
                 if (entryPtr != nullptr) {
-                    _ = out.insert(entryPtr->key, entryPtr->val.value());
+                    _ = out.insert(entryPtr->key, entryPtr->val);
                 }
             }
             return out;
@@ -1249,12 +1277,7 @@ public struct Map {
 
     public func __map_finish__(&self) -> Self {
         var out = Self();
-        out.entries.takeFrom(self.entries);
-        comptime if (isHashable[K]()) ${
-            out.index.takeFrom(self.index);
-        }
-        out.liveCount = self.liveCount;
-        self.liveCount = 0;
+        swap(out, self);
         return out;
     }
 }
@@ -1262,148 +1285,38 @@ public struct Map {
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasEq(K) && !typeInfo(K).isComptimeOnly && !typeInfo(V).isComptimeOnly)
 extend Map[K, V] {
     public func getOrInsertWith(&self, key: K, makeDefault: func() -> V) -> &V {
-        const ptr = self.getMut(key);
-        if (ptr != nullptr) {
-            return *ptr;
-        }
-        return self.getOrInsert(move(key), makeDefault());
-    }
-
-    comptime if (isCopyConstructible(K)) ${
-        public func retain(&self, pred: func(&const K, &const V) -> bool) -> void {
-            var toDrop = List[K]();
-            for (&const entry in self) {
-                if (!pred(entry.key, entry.value())) {
-                    toDrop.push(entry.key);
-                }
+        comptime if (isHashable[K]()) ${
+            const h = self.hashKey(key);
+            const hit = self.findBucketAndSlot(key, h);
+            if (hit.hasValue()) {
+                const (_, slotIdx) = hit.value();
+                return self.entries.getMut(slotIdx).asMutPtr()->val;
             }
-            for (var i: usize = 0; i < toDrop.len(); i += 1) {
-                _ = self.remove(toDrop[i]);
+            self.prepareInsert();
+            const slotIdx = self.entries.len();
+            self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), makeDefault(), h)));
+            self.liveCount += 1;
+            self.index.insertUnchecked(h, slotIdx);
+            return self.entries.getMut(slotIdx).asMutPtr()->val;
+        } else ${
+            const existing = self.findSlot(key);
+            if (existing.hasValue()) {
+                return self.entries.getMut(existing.value()).asMutPtr()->val;
             }
+            self.prepareInsert();
+            const slotIdx = self.entries.len();
+            self.entries.push(optional[MapEntry[K, V]](MapEntry[K, V](move(key), makeDefault(), 0)));
+            self.liveCount += 1;
+            return self.entries.getMut(slotIdx).asMutPtr()->val;
         }
     }
-}
 
-// ============================================================================
-// Set[T] & Iterators (keyed SipHash + cached hash + set algebra)
-// ============================================================================
-
-template[T: type]
-private struct SetEntry {
-    public var item: T;
-    public var hash: u64;
-
-    comptime if (isMovable(T)) ${
-        public func __construct__(&self, item: T, hash: u64 = 0) -> void {
-            self.item = move(item);
-            self.hash = hash;
-        }
-    }
-}
-
-template[T: type] where (isCopyConstructible(T))
-public struct SetIterator {
-    private var entries: slice[optional[SetEntry[T]]];
-    private var index: usize;
-
-    func __construct__(&self, entries: slice[optional[SetEntry[T]]]) -> void {
-        self.entries = entries;
-        self.index = 0;
-    }
-
-    public func __next__(&self) -> optional[T] {
-        while (self.index < self.entries.len()) {
-            const i = self.index;
-            self.index += 1;
-            const entryPtr = self.entries.getUnchecked(i).asPtr();
-            if (entryPtr != nullptr) {
-                return optional[T](entryPtr->item);
-            }
-        }
-        return optional[T]();
-    }
-}
-
-template[T: type]
-public struct SetRefIterator {
-    private var entries: slice[optional[SetEntry[T]]];
-    private var index: usize;
-
-    func __construct__(&self, entries: slice[optional[SetEntry[T]]]) -> void {
-        self.entries = entries;
-        self.index = 0;
-    }
-
-    public func __next__(&self) -> *const T {
-        while (self.index < self.entries.len()) {
-            const i = self.index;
-            self.index += 1;
-            const entryPtr = self.entries.getUnchecked(i).asPtr();
-            if (entryPtr != nullptr) {
-                return &entryPtr->item;
-            }
-        }
-        return nullptr;
-    }
-}
-
-template[T: type] where (isMovable(T) && hasEq(T))
-#[noncopyable]
-public struct Set {
-    private var entries: BufferPrefix[optional[SetEntry[T]]];
-    comptime if (isHashable[T]()) ${
-        private var index: HashIndex;
-    }
-    private var liveCount: usize;
-
-    public func __construct__(&self) -> void {
-        self.entries = BufferPrefix[optional[SetEntry[T]]]();
-        comptime if (isHashable[T]()) ${
-            self.index = HashIndex();
-        }
-        self.liveCount = 0;
-    }
-
-    public func __move_assign__(&self, other: &Self) -> void {
-        if (addrOf(self) == addrOf(other)) {
-            return;
-        }
-        self.entries.takeFrom(other.entries);
-        comptime if (isHashable[T]()) ${
-            self.index.takeFrom(other.index);
-        }
-        self.liveCount = other.liveCount;
-        other.liveCount = 0;
-    }
-
-    public static func withCapacity(capacity: usize) -> Self {
-        var out = Self();
-        if (capacity > 0) {
-            out.entries = BufferPrefix[optional[SetEntry[T]]].withCapacity(capacity);
-            comptime if (isHashable[T]()) ${
-                out.index.resetWithBucketCount(bucketCountForEntries(capacity));
-            }
-        }
-        return out;
-    }
-
-    public func len(&const self) -> usize {
-        return self.liveCount;
-    }
-
-    public func isEmpty(&const self) -> bool {
-        return self.liveCount == 0;
-    }
-
-    public func capacity(&const self) -> usize {
-        return self.entries.capacity();
-    }
-
-    private func compactEntries(&self) -> void {
+    public func retain(&self, pred: func(&const K, &const V) -> bool) -> void {
         const n = self.entries.len();
         var w: usize = 0;
         for (var r: usize = 0; r < n; r += 1) {
-            if (self.entries.get(r).hasValue()) {
+            const entryPtr = self.entries.get(r).asPtr();
+            if (entryPtr != nullptr && pred(entryPtr->key, entryPtr->val)) {
                 if (w != r) {
                     self.entries.moveIntoHole(r, w);
                 }
@@ -1413,208 +1326,144 @@ public struct Set {
             }
         }
         self.entries.setCount(w);
-    }
-
-    comptime if (isHashable[T]()) ${
-        private func rebuildIndex(&self, bucketCount: usize) -> void {
-            self.index.resetWithBucketCount(bucketCount);
-            const n = self.entries.len();
-            for (var i: usize = 0; i < n; i += 1) {
-                const entryPtr = self.entries.get(i).asPtr();
-                if (entryPtr != nullptr) {
-                    self.index.insertUnchecked(entryPtr->hash, i);
+        self.liveCount = w;
+        comptime if (isHashable[K]()) ${
+            if (self.index.bucketCount() > 0) {
+                if (w == 0) {
+                    self.index.clear();
+                } else {
+                    self.rebuildIndex(self.index.bucketCount());
                 }
-            }
-        }
-
-        private func findBucketAndSlot(&const self, item: &const T, h: u64) -> optional[tuple[usize, usize]] {
-            const bucketCount = self.index.bucketCount();
-            if (self.liveCount == 0 || bucketCount == 0) {
-                return optional[tuple[usize, usize]]();
-            }
-            const mask = bucketCount - 1;
-            var pos = cast[usize](h) & mask;
-            while (true) {
-                const raw = self.index.get(pos);
-                if (raw == BucketEmpty) {
-                    return optional[tuple[usize, usize]]();
-                }
-                if (raw != BucketTombstone) {
-                    const slotIdx = raw - 1;
-                    const entryPtr = self.entries.get(slotIdx).asPtr();
-                    if (entryPtr->hash == h && keysEqual[T](entryPtr->item, item)) {
-                        return optional[tuple[usize, usize]]((pos, slotIdx));
-                    }
-                }
-                pos = (pos + 1) & mask;
             }
         }
     }
+}
 
-    private func findSlot(&const self, item: &const T) -> optional[usize] {
-        comptime if (isHashable[T]()) ${
-            const h = hashValue[T](item);
-            const hit = self.findBucketAndSlot(item, h);
-            if (!hit.hasValue()) {
-                return optional[usize]();
-            }
-            const (_, slotIdx) = hit.value();
-            return optional[usize](slotIdx);
-        } else ${
-            const n = self.entries.len();
-            for (var i: usize = 0; i < n; i += 1) {
-                const entryPtr = self.entries.get(i).asPtr();
-                if (entryPtr != nullptr && keysEqual[T](entryPtr->item, item)) {
-                    return optional[usize](i);
-                }
-            }
-            return optional[usize]();
-        }
+// ============================================================================
+// Set[T] & Iterators — Thin wrapper over Map[T, tuple[]]
+// ============================================================================
+
+template[T: type] where (isCopyConstructible(T))
+public struct SetIterator {
+    private var entries: slice[optional[MapEntry[T, tuple[]]]];
+    private var index: usize;
+
+    func __construct__(&self, entries: slice[optional[MapEntry[T, tuple[]]]]) -> void {
+        self.entries = entries;
+        self.index = 0;
     }
 
-    public func reserve(&self, capacity: usize) -> void {
-        if (capacity <= self.entries.capacity()) {
-            return;
-        }
-        if (self.liveCount < self.entries.len()) {
-            self.compactEntries();
-            self.entries.reserve(capacity);
-            comptime if (isHashable[T]()) ${
-                const needed = bucketCountForEntries(self.entries.capacity());
-                var target = self.index.bucketCount();
-                if (needed > target) {
-                    target = needed;
-                }
-                self.rebuildIndex(target);
-            }
-            return;
-        }
-        self.entries.reserve(capacity);
-        comptime if (isHashable[T]()) ${
-            const needed = bucketCountForEntries(self.entries.capacity());
-            if (needed > self.index.bucketCount()) {
-                self.rebuildIndex(needed);
+    public func __next__(&self) -> optional[T] {
+        while (self.index < self.entries.len()) {
+            const i = self.index;
+            self.index += 1;
+            const slot: &const optional[MapEntry[T, tuple[]]] = self.entries.getUnchecked(i);
+            if (slot.hasValue()) {
+                return optional[T](slot.asPtr()->key);
             }
         }
+        return optional[T]();
+    }
+}
+
+template[T: type]
+public struct SetRefIterator {
+    private var entries: slice[optional[MapEntry[T, tuple[]]]];
+    private var index: usize;
+
+    func __construct__(&self, entries: slice[optional[MapEntry[T, tuple[]]]]) -> void {
+        self.entries = entries;
+        self.index = 0;
+    }
+
+    public func __next__(&self) -> *const T {
+        while (self.index < self.entries.len()) {
+            const i = self.index;
+            self.index += 1;
+            const slot: &const optional[MapEntry[T, tuple[]]] = self.entries.getUnchecked(i);
+            if (slot.hasValue()) {
+                return &slot.asPtr()->key;
+            }
+        }
+        return nullptr;
+    }
+}
+
+template[T: type] where (isMovable(T) && hasEq(T))
+#[noncopyable]
+public struct Set {
+    private var inner: Map[T, tuple[]];
+
+    public func __construct__(&self) -> void {
+        self.inner = Map[T, tuple[]]();
+    }
+
+    public static func withCapacity(capacity: usize) -> Self {
+        var out = Self();
+        out.inner = Map[T, tuple[]].withCapacity(capacity);
+        return out;
+    }
+
+    public static func withHashKeys(k0: u64, k1: u64, capacity: usize = 0) -> Self {
+        var out = Self();
+        out.inner = Map[T, tuple[]].withHashKeys(k0, k1, capacity);
+        return out;
+    }
+
+    public static func withRandomState(capacity: usize = 0) -> Self {
+        var out = Self();
+        out.inner = Map[T, tuple[]].withRandomState(capacity);
+        return out;
+    }
+
+    public func len(&const self) -> usize {
+        return self.inner.len();
+    }
+
+    public func isEmpty(&const self) -> bool {
+        return self.inner.isEmpty();
+    }
+
+    public func capacity(&const self) -> usize {
+        return self.inner.capacity();
+    }
+
+    public func reserve(&self, additional: usize) -> void {
+        self.inner.reserve(additional);
     }
 
     public func shrinkToFit(&self) -> void {
-        self.compactEntries();
-        self.entries.shrinkToFit();
-        comptime if (isHashable[T]()) ${
-            self.rebuildIndex(bucketCountForEntries(self.entries.capacity()));
-        }
+        self.inner.shrinkToFit();
     }
 
     public func clear(&self) -> void {
-        self.entries.clear();
-        self.liveCount = 0;
-        comptime if (isHashable[T]()) ${
-            self.index.clear();
-        }
-    }
-
-    public func __deinit__(&self) -> void {
-        self.clear();
-    }
-
-    private func prepareInsert(&self) -> void {
-        if (self.entries.len() == self.entries.capacity()) {
-            if (self.liveCount < self.entries.len()) {
-                self.compactEntries();
-                comptime if (isHashable[T]()) ${
-                    const needed = bucketCountForEntries(self.entries.capacity());
-                    var target = self.index.bucketCount();
-                    if (needed > target) {
-                        target = needed;
-                    }
-                    self.rebuildIndex(target);
-                }
-                return;
-            }
-            self.entries.reserve(self.entries.len() + 1);
-        }
-        comptime if (isHashable[T]()) ${
-            const needed = bucketCountForEntries(self.entries.capacity());
-            if (self.index.needsRehash() || needed > self.index.bucketCount()) {
-                var target = self.index.bucketCount();
-                if (needed > target) {
-                    target = needed;
-                }
-                self.rebuildIndex(target);
-            }
-        }
+        self.inner.clear();
     }
 
     public func insert(&self, item: T) -> bool {
-        comptime if (isHashable[T]()) ${
-            const h = hashValue[T](item);
-            if (self.findBucketAndSlot(item, h).hasValue()) {
-                return false;
-            }
-            self.prepareInsert();
-            const slotIdx = self.entries.len();
-            self.entries.push(optional[SetEntry[T]](SetEntry[T](move(item), h)));
-            self.index.insertUnchecked(h, slotIdx);
-            self.liveCount += 1;
-            return true;
-        } else ${
-            if (self.findSlot(item).hasValue()) {
-                return false;
-            }
-            self.prepareInsert();
-            self.entries.push(optional[SetEntry[T]](SetEntry[T](move(item), 0)));
-            self.liveCount += 1;
-            return true;
-        }
+        return !self.inner.insert(move(item), ()).hasValue();
     }
 
     public func remove(&self, item: &const T) -> bool {
-        comptime if (isHashable[T]()) ${
-            const h = hashValue[T](item);
-            const hit = self.findBucketAndSlot(item, h);
-            if (!hit.hasValue()) {
-                return false;
-            }
-            const (bucketPos, slotIdx) = hit.value();
-            self.index.markTombstone(bucketPos);
-            self.entries.getMut(slotIdx).reset();
-            self.liveCount -= 1;
-            if (self.liveCount == 0) {
-                self.entries.clear();
-                self.index.clear();
-            }
-            return true;
-        } else ${
-            const idx = self.findSlot(item);
-            if (!idx.hasValue()) {
-                return false;
-            }
-            self.entries.getMut(idx.value()).reset();
-            self.liveCount -= 1;
-            if (self.liveCount == 0) {
-                self.entries.clear();
-            }
-            return true;
-        }
+        return self.inner.remove(item).hasValue();
     }
 
     public func __contains__(&const self, item: &const T) -> bool {
-        return self.findSlot(item).hasValue();
+        return item in self.inner;
     }
 
     public func contains(&const self, item: &const T) -> bool {
-        return self.findSlot(item).hasValue();
+        return item in self.inner;
     }
 
     public func isSubsetOf(&const self, other: &const Self) -> bool {
-        if (self.liveCount > other.liveCount) {
+        if (self.len() > other.len()) {
             return false;
         }
-        const n = self.entries.len();
-        for (var i: usize = 0; i < n; i += 1) {
-            const entryPtr = self.entries.get(i).asPtr();
-            if (entryPtr != nullptr && !(entryPtr->item in other)) {
+        const entries = self.inner.rawEntriesSlice();
+        for (var i: usize = 0; i < entries.len(); i += 1) {
+            const slot: &const optional[MapEntry[T, tuple[]]] = entries.getUnchecked(i);
+            if (slot.hasValue() && !(slot.value().key in other)) {
                 return false;
             }
         }
@@ -1626,10 +1475,10 @@ public struct Set {
     }
 
     public func isDisjoint(&const self, other: &const Self) -> bool {
-        const n = self.entries.len();
-        for (var i: usize = 0; i < n; i += 1) {
-            const entryPtr = self.entries.get(i).asPtr();
-            if (entryPtr != nullptr && (entryPtr->item in other)) {
+        const entries = self.inner.rawEntriesSlice();
+        for (var i: usize = 0; i < entries.len(); i += 1) {
+            const slot: &const optional[MapEntry[T, tuple[]]] = entries.getUnchecked(i);
+            if (slot.hasValue() && (slot.value().key in other)) {
                 return false;
             }
         }
@@ -1637,41 +1486,45 @@ public struct Set {
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
-        return self.liveCount == other.liveCount && self.isSubsetOf(other);
+        return self.len() == other.len() && self.isSubsetOf(other);
     }
 
     comptime if (isCopyConstructible(T)) ${
         public func clone(&const self) -> Self {
-            var out = Self.withCapacity(self.liveCount);
-            const n = self.entries.len();
-            for (var i: usize = 0; i < n; i += 1) {
-                const entryPtr = self.entries.get(i).asPtr();
-                if (entryPtr != nullptr) {
-                    _ = out.insert(entryPtr->item);
-                }
-            }
+            var out = Self();
+            out.inner = self.inner.clone();
             return out;
         }
 
         public func unionWith(&const self, other: &const Self) -> Self {
-            var out = Self.withCapacity(self.liveCount + other.liveCount);
-            for (var i: usize = 0; i < self.entries.len(); i += 1) {
-                const p = self.entries.get(i).asPtr();
-                if (p != nullptr) { _ = out.insert(p->item); }
+            var out = Self.withCapacity(self.len() + other.len());
+            const a = self.inner.rawEntriesSlice();
+            for (var i: usize = 0; i < a.len(); i += 1) {
+                const slot: &const optional[MapEntry[T, tuple[]]] = a.getUnchecked(i);
+                if (slot.hasValue()) {
+                    _ = out.insert(slot.value().key);
+                }
             }
-            for (var i: usize = 0; i < other.entries.len(); i += 1) {
-                const p = other.entries.get(i).asPtr();
-                if (p != nullptr) { _ = out.insert(p->item); }
+            const b = other.inner.rawEntriesSlice();
+            for (var i: usize = 0; i < b.len(); i += 1) {
+                const slot: &const optional[MapEntry[T, tuple[]]] = b.getUnchecked(i);
+                if (slot.hasValue()) {
+                    _ = out.insert(slot.value().key);
+                }
             }
             return out;
         }
 
         public func intersectionWith(&const self, other: &const Self) -> Self {
             var out = Self();
-            for (var i: usize = 0; i < self.entries.len(); i += 1) {
-                const p = self.entries.get(i).asPtr();
-                if (p != nullptr && (p->item in other)) {
-                    _ = out.insert(p->item);
+            const a = self.inner.rawEntriesSlice();
+            for (var i: usize = 0; i < a.len(); i += 1) {
+                const slot: &const optional[MapEntry[T, tuple[]]] = a.getUnchecked(i);
+                if (slot.hasValue()) {
+                    const item: &const T = slot.value().key;
+                    if (item in other) {
+                        _ = out.insert(item);
+                    }
                 }
             }
             return out;
@@ -1679,10 +1532,14 @@ public struct Set {
 
         public func differenceWith(&const self, other: &const Self) -> Self {
             var out = Self();
-            for (var i: usize = 0; i < self.entries.len(); i += 1) {
-                const p = self.entries.get(i).asPtr();
-                if (p != nullptr && !(p->item in other)) {
-                    _ = out.insert(p->item);
+            const a = self.inner.rawEntriesSlice();
+            for (var i: usize = 0; i < a.len(); i += 1) {
+                const slot: &const optional[MapEntry[T, tuple[]]] = a.getUnchecked(i);
+                if (slot.hasValue()) {
+                    const item: &const T = slot.value().key;
+                    if (!(item in other)) {
+                        _ = out.insert(item);
+                    }
                 }
             }
             return out;
@@ -1690,28 +1547,36 @@ public struct Set {
 
         public func symmetricDifferenceWith(&const self, other: &const Self) -> Self {
             var out = Self();
-            for (var i: usize = 0; i < self.entries.len(); i += 1) {
-                const p = self.entries.get(i).asPtr();
-                if (p != nullptr && !(p->item in other)) {
-                    _ = out.insert(p->item);
+            const a = self.inner.rawEntriesSlice();
+            for (var i: usize = 0; i < a.len(); i += 1) {
+                const slot: &const optional[MapEntry[T, tuple[]]] = a.getUnchecked(i);
+                if (slot.hasValue()) {
+                    const item: &const T = slot.value().key;
+                    if (!(item in other)) {
+                        _ = out.insert(item);
+                    }
                 }
             }
-            for (var i: usize = 0; i < other.entries.len(); i += 1) {
-                const p = other.entries.get(i).asPtr();
-                if (p != nullptr && !(p->item in self)) {
-                    _ = out.insert(p->item);
+            const b = other.inner.rawEntriesSlice();
+            for (var i: usize = 0; i < b.len(); i += 1) {
+                const slot: &const optional[MapEntry[T, tuple[]]] = b.getUnchecked(i);
+                if (slot.hasValue()) {
+                    const item: &const T = slot.value().key;
+                    if (!(item in self)) {
+                        _ = out.insert(item);
+                    }
                 }
             }
             return out;
         }
 
         public func __iter__(&const self) -> SetIterator[T] {
-            return SetIterator[T](self.entries.asSlice());
+            return SetIterator[T](self.inner.rawEntriesSlice());
         }
     }
 
     public func __iter_ref__(&const self) -> SetRefIterator[T] {
-        return SetRefIterator[T](self.entries.asSlice());
+        return SetRefIterator[T](self.inner.rawEntriesSlice());
     }
 
     public static func __list_builder__(capacity: usize) -> Self {
@@ -1724,28 +1589,17 @@ public struct Set {
 
     public func __list_finish__(&self) -> Self {
         var out = Self();
-        out.entries.takeFrom(self.entries);
-        comptime if (isHashable[T]()) ${
-            out.index.takeFrom(self.index);
-        }
-        out.liveCount = self.liveCount;
-        self.liveCount = 0;
+        swap(out, self);
         return out;
     }
 }
 
-template[T: type] where (isMovable(T) && hasEq(T) && isCopyConstructible(T) && !typeInfo(T).isComptimeOnly)
+template[T: type] where (isMovable(T) && hasEq(T) && !typeInfo(T).isComptimeOnly)
 extend Set[T] {
     public func retain(&self, pred: func(&const T) -> bool) -> void {
-        var toDrop = List[T]();
-        for (&const item in self) {
-            if (!pred(item)) {
-                toDrop.push(item);
-            }
-        }
-        for (var i: usize = 0; i < toDrop.len(); i += 1) {
-            _ = self.remove(toDrop[i]);
-        }
+        self.inner.retain(lambda[pred = move(pred)](k: &const T, _: &const tuple[]) -> bool {
+            return pred(k);
+        });
     }
 }
 
@@ -1766,12 +1620,14 @@ public struct Deque {
         self.count = 0;
     }
 
+    private func __construct__(&self, capacity: usize) -> void {
+        self.buf = allocBuffer[T](capacity);
+        self.head = 0;
+        self.count = 0;
+    }
+
     public static func withCapacity(capacity: usize) -> Self {
-        var out = Self();
-        if (capacity > 0) {
-            out.buf = allocBuffer[T](capacity);
-        }
-        return out;
+        return Self(capacity);
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -1779,7 +1635,9 @@ public struct Deque {
             return;
         }
         self.clear();
-        freeBuffer[T](self.buf);
+        if (self.buf.len() > 0) {
+            freeBuffer[T](self.buf);
+        }
         self.buf = other.buf;
         self.head = other.head;
         self.count = other.count;
@@ -1806,11 +1664,12 @@ public struct Deque {
         return self.buf.len();
     }
 
-    public func reserve(&self, capacity: usize) -> void {
-        if (capacity <= self.buf.len()) {
+    public func reserve(&self, additional: usize) -> void {
+        const required = checkedRequiredCap(self.count, additional);
+        if (required <= self.buf.len()) {
             return;
         }
-        const newCap = nextGrowCapacity(self.buf.len(), capacity);
+        const newCap = nextGrowCapacity(self.buf.len(), required);
         const newBuf = allocBuffer[T](newCap);
         const dstBase = newBuf.asMutPtr();
         for (var i: usize = 0; i < self.count; i += 1) {
@@ -1818,7 +1677,9 @@ public struct Deque {
             var moved = __ink_take_buffer_element[T](self.buf, p);
             _ = new[dstBase.add(cast[isize](i))] T(move(moved));
         }
-        freeBuffer[T](self.buf);
+        if (self.buf.len() > 0) {
+            freeBuffer[T](self.buf);
+        }
         self.buf = newBuf;
         self.head = 0;
     }
@@ -1837,13 +1698,15 @@ public struct Deque {
 
     public func __deinit__(&self) -> void {
         self.clear();
-        freeBuffer[T](self.buf);
-        self.buf = allocBuffer[T](0);
+        if (self.buf.len() > 0) {
+            freeBuffer[T](self.buf);
+            self.buf = allocBuffer[T](0);
+        }
     }
 
     public func pushBack(&self, value: T) -> void {
         if (self.count == self.buf.len()) {
-            self.reserve(self.count + 1);
+            self.reserve(1);
         }
         const tail = self.physIndex(self.count);
         _ = new[self.buf.asMutPtr().add(cast[isize](tail))] T(move(value));
@@ -1852,7 +1715,7 @@ public struct Deque {
 
     public func pushFront(&self, value: T) -> void {
         if (self.count == self.buf.len()) {
-            self.reserve(self.count + 1);
+            self.reserve(1);
         }
         const cap = self.buf.len();
         self.head = if (self.head == 0) (cap - 1) else (self.head - 1);
@@ -1984,21 +1847,13 @@ public struct BinaryHeap {
         h.data = move(items);
         const n = h.data.len();
         if (n > 1) {
-            var i = n / 2;
+            var i = n >> 1;
             while (i > 0) {
                 i -= 1;
                 h.siftDown(i);
             }
         }
         return h;
-    }
-
-    public func __move_assign__(&self, other: &Self) -> void {
-        if (addrOf(self) == addrOf(other)) {
-            return;
-        }
-        self.data.clear();
-        swap(self.data, other.data);
     }
 
     public func len(&const self) -> usize {
@@ -2013,8 +1868,8 @@ public struct BinaryHeap {
         return self.data.capacity();
     }
 
-    public func reserve(&self, capacity: usize) -> void {
-        self.data.reserve(capacity);
+    public func reserve(&self, additional: usize) -> void {
+        self.data.reserve(additional);
     }
 
     public func clear(&self) -> void {
@@ -2028,7 +1883,7 @@ public struct BinaryHeap {
     private func siftUp(&self, startIdx: usize) -> void {
         var idx = startIdx;
         while (idx > 0) {
-            const parent = (idx - 1) / 2;
+            const parent = (idx - 1) >> 1;
             if (self.data[parent] < self.data[idx]) {
                 self.data.swapAt(parent, idx);
                 idx = parent;
@@ -2040,12 +1895,13 @@ public struct BinaryHeap {
 
     private func siftDown(&self, startIdx: usize) -> void {
         const n = self.data.len();
+        const half = n >> 1;
         var idx = startIdx;
-        while (true) {
-            const left = idx * 2 + 1;
+        while (idx < half) {
+            const left = (idx << 1) + 1;
             const right = left + 1;
             var largest = idx;
-            if (left < n && self.data[largest] < self.data[left]) {
+            if (self.data[largest] < self.data[left]) {
                 largest = left;
             }
             if (right < n && self.data[largest] < self.data[right]) {
@@ -2065,8 +1921,7 @@ public struct BinaryHeap {
     }
 
     public func pop(&self) -> optional[T] {
-        const n = self.data.len();
-        if (n == 0) {
+        if (self.data.isEmpty()) {
             return optional[T]();
         }
         var top = self.data.swapRemove(0);
@@ -2100,52 +1955,179 @@ public struct BinaryHeap {
 }
 
 // ============================================================================
-// BTreeMap[K, V] & BTreeSet[T] — Balanced ordered B-Tree (branching factor B = 8)
+// BTreeMap[K, V] & BTreeSet[T] — Balanced ordered B-Tree (inline fixed-array nodes)
 // ============================================================================
 
 private comptime const BTreeMinKeys: usize = 7;
 private comptime const BTreeMaxKeys: usize = 15;
+private comptime const BTreeMaxChildren: usize = 16;
+
+template[T: type] where (isMovable(T))
+#[allow(manual_move)]
+private func takeSlotPtr(slot: *T) -> T {
+    return move(*slot);
+}
 
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K))
 #[noncopyable]
 private struct BTreeNode {
-    public var keys: List[K];
-    public var vals: List[V];
-    public var children: List[*u8];
+    public var keys: MaybeUninit[array[K, BTreeMaxKeys]];
+    public var vals: MaybeUninit[array[V, BTreeMaxKeys]];
+    public var children: array[*u8, BTreeMaxChildren];
+    public var keyCount: usize;
+    public var childCount: usize;
     public var isLeaf: bool;
 
     public func __construct__(&self, isLeaf: bool) -> void {
-        self.keys = List[K]();
-        self.vals = List[V]();
-        self.children = List[*u8]();
+        self.keys = MaybeUninit[array[K, BTreeMaxKeys]].uninit();
+        self.vals = MaybeUninit[array[V, BTreeMaxKeys]].uninit();
+        self.children = [nullptr; BTreeMaxChildren];
+        self.keyCount = 0;
+        self.childCount = 0;
         self.isLeaf = isLeaf;
+    }
+
+    private func keyPtr(&self, idx: usize) -> *K {
+        return ptrCast[*K](self.keys.asMutPtr()).add(cast[isize](idx));
+    }
+
+    private func keyConstPtr(&const self, idx: usize) -> *const K {
+        return ptrCast[*const K](self.keys.asPtr()).add(cast[isize](idx));
+    }
+
+    private func valPtr(&self, idx: usize) -> *V {
+        return ptrCast[*V](self.vals.asMutPtr()).add(cast[isize](idx));
+    }
+
+    private func valConstPtr(&const self, idx: usize) -> *const V {
+        return ptrCast[*const V](self.vals.asPtr()).add(cast[isize](idx));
+    }
+
+    public func keyAt(&const self, idx: usize) -> &const K {
+        return *self.keyConstPtr(idx);
+    }
+
+    public func keyMut(&self, idx: usize) -> &K {
+        return *self.keyPtr(idx);
+    }
+
+    public func valAt(&const self, idx: usize) -> &const V {
+        return *self.valConstPtr(idx);
+    }
+
+    public func valMut(&self, idx: usize) -> &V {
+        return *self.valPtr(idx);
+    }
+
+    public func takeKeyAt(&self, idx: usize) -> K {
+        return takeSlotPtr[K](self.keyPtr(idx));
+    }
+
+    public func takeValAt(&self, idx: usize) -> V {
+        return takeSlotPtr[V](self.valPtr(idx));
     }
 
     public func childAt(&const self, idx: usize) -> *BTreeNode[K, V] {
         return ptrCast[*BTreeNode[K, V]](self.children[idx]);
     }
 
+    public func pushEntry(&self, key: K, val: V) -> void {
+        const idx = self.keyCount;
+        _ = new[self.keyPtr(idx)] K(move(key));
+        _ = new[self.valPtr(idx)] V(move(val));
+        self.keyCount += 1;
+    }
+
+    public func insertEntryAt(&self, idx: usize, key: K, val: V) -> void {
+        var i = self.keyCount;
+        while (i > idx) {
+            _ = new[self.keyPtr(i)] K(takeSlotPtr[K](self.keyPtr(i - 1)));
+            _ = new[self.valPtr(i)] V(takeSlotPtr[V](self.valPtr(i - 1)));
+            i -= 1;
+        }
+        _ = new[self.keyPtr(idx)] K(move(key));
+        _ = new[self.valPtr(idx)] V(move(val));
+        self.keyCount += 1;
+    }
+
+    public func removeEntryAt(&self, idx: usize) -> tuple[K, V] {
+        var k = takeSlotPtr[K](self.keyPtr(idx));
+        var v = takeSlotPtr[V](self.valPtr(idx));
+        var i = idx;
+        while (i + 1 < self.keyCount) {
+            _ = new[self.keyPtr(i)] K(takeSlotPtr[K](self.keyPtr(i + 1)));
+            _ = new[self.valPtr(i)] V(takeSlotPtr[V](self.valPtr(i + 1)));
+            i += 1;
+        }
+        self.keyCount -= 1;
+        return (move(k), move(v));
+    }
+
+    public func popEntry(&self) -> tuple[K, V] {
+        self.keyCount -= 1;
+        var k = takeSlotPtr[K](self.keyPtr(self.keyCount));
+        var v = takeSlotPtr[V](self.valPtr(self.keyCount));
+        return (move(k), move(v));
+    }
+
+    public func pushChild(&self, child: *u8) -> void {
+        self.children[self.childCount] = child;
+        self.childCount += 1;
+    }
+
+    public func insertChildAt(&self, idx: usize, child: *u8) -> void {
+        var i = self.childCount;
+        while (i > idx) {
+            self.children[i] = self.children[i - 1];
+            i -= 1;
+        }
+        self.children[idx] = child;
+        self.childCount += 1;
+    }
+
+    public func removeChildAt(&self, idx: usize) -> *u8 {
+        const out = self.children[idx];
+        var i = idx;
+        while (i + 1 < self.childCount) {
+            self.children[i] = self.children[i + 1];
+            i += 1;
+        }
+        self.childCount -= 1;
+        self.children[self.childCount] = nullptr;
+        return out;
+    }
+
+    public func popChild(&self) -> *u8 {
+        self.childCount -= 1;
+        const out = self.children[self.childCount];
+        self.children[self.childCount] = nullptr;
+        return out;
+    }
+
     public func __deinit__(&self) -> void {
-        const n = self.children.len();
-        for (var i: usize = 0; i < n; i += 1) {
+        for (var i: usize = 0; i < self.childCount; i += 1) {
             const child = self.childAt(i);
             if (child != nullptr) {
                 delete child;
+                self.children[i] = nullptr;
             }
         }
-        self.children.clear();
-        self.vals.clear();
-        self.keys.clear();
+        self.childCount = 0;
+        for (var i: usize = 0; i < self.keyCount; i += 1) {
+            self.valPtr(i)->__deinit__();
+            self.keyPtr(i)->__deinit__();
+        }
+        self.keyCount = 0;
     }
 
     public func searchKeyIdx(&const self, key: &const K) -> tuple[bool, usize] {
         var lo: usize = 0;
-        var hi = self.keys.len();
+        var hi = self.keyCount;
         while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (self.keys[mid] < key) {
+            const mid = lo + ((hi - lo) >> 1);
+            if (self.keyAt(mid) < key) {
                 lo = mid + 1;
-            } elif (key < self.keys[mid]) {
+            } elif (key < self.keyAt(mid)) {
                 hi = mid;
             } else {
                 return (true, mid);
@@ -2157,45 +2139,45 @@ private struct BTreeNode {
     public func splitChild(&self, childIdx: usize) -> void {
         const full = self.childAt(childIdx);
         const right = new BTreeNode[K, V](full->isLeaf);
-        // Move upper half keys/vals [BTreeMinKeys + 1 .. BTreeMaxKeys) to right.
-        while (full->keys.len() > BTreeMinKeys + 1) {
-            right->keys.push(full->keys.remove(BTreeMinKeys + 1));
-            right->vals.push(full->vals.remove(BTreeMinKeys + 1));
+        // Move upper half [BTreeMinKeys + 1 .. BTreeMaxKeys) to right.
+        for (var i: usize = BTreeMinKeys + 1; i < full->keyCount; i += 1) {
+            var k = full->takeKeyAt(i);
+            var v = full->takeValAt(i);
+            right->pushEntry(move(k), move(v));
         }
-        var midKeyOpt = full->keys.pop();
-        var midValOpt = full->vals.pop();
-        var midKey = midKeyOpt.take();
-        var midVal = midValOpt.take();
+        var midKey = full->takeKeyAt(BTreeMinKeys);
+        var midVal = full->takeValAt(BTreeMinKeys);
+        full->keyCount = BTreeMinKeys;
         if (!full->isLeaf) {
-            while (full->children.len() > BTreeMinKeys + 1) {
-                right->children.push(full->children.remove(BTreeMinKeys + 1));
+            for (var i: usize = BTreeMinKeys + 1; i < full->childCount; i += 1) {
+                right->pushChild(full->children[i]);
+                full->children[i] = nullptr;
             }
+            full->childCount = BTreeMinKeys + 1;
         }
-        self.keys.insert(childIdx, move(midKey));
-        self.vals.insert(childIdx, move(midVal));
-        self.children.insert(childIdx + 1, ptrCast[*u8](right));
+        self.insertEntryAt(childIdx, move(midKey), move(midVal));
+        self.insertChildAt(childIdx + 1, ptrCast[*u8](right));
     }
 
     public func insertNonFull(&self, key: K, value: V) -> optional[V] {
         const (found, idx) = self.searchKeyIdx(key);
         if (found) {
             var old = move(value);
-            swap(self.vals[idx], old);
+            swap(self.valMut(idx), old);
             return optional[V](move(old));
         }
         if (self.isLeaf) {
-            self.keys.insert(idx, move(key));
-            self.vals.insert(idx, move(value));
+            self.insertEntryAt(idx, move(key), move(value));
             return optional[V]();
         }
         var targetIdx = idx;
-        if (self.childAt(targetIdx)->keys.len() == BTreeMaxKeys) {
+        if (self.childAt(targetIdx)->keyCount == BTreeMaxKeys) {
             self.splitChild(targetIdx);
-            if (self.keys[targetIdx] < key) {
+            if (self.keyAt(targetIdx) < key) {
                 targetIdx += 1;
-            } elif (!(key < self.keys[targetIdx])) {
+            } elif (!(key < self.keyAt(targetIdx))) {
                 var old = move(value);
-                swap(self.vals[targetIdx], old);
+                swap(self.valMut(targetIdx), old);
                 return optional[V](move(old));
             }
         }
@@ -2203,44 +2185,37 @@ private struct BTreeNode {
     }
 
     private func ensureChildHasExtra(&self, idx: usize) -> usize {
-        if (self.childAt(idx)->keys.len() > BTreeMinKeys) {
+        if (self.childAt(idx)->keyCount > BTreeMinKeys) {
             return idx;
         }
         // Borrow from left sibling if available.
-        if (idx > 0 && self.childAt(idx - 1)->keys.len() > BTreeMinKeys) {
+        if (idx > 0 && self.childAt(idx - 1)->keyCount > BTreeMinKeys) {
             const left = self.childAt(idx - 1);
             const child = self.childAt(idx);
-            var pKey = self.keys.remove(idx - 1);
-            var pVal = self.vals.remove(idx - 1);
-            child->keys.insert(0, move(pKey));
-            child->vals.insert(0, move(pVal));
-            var lk = left->keys.pop();
-            var lv = left->vals.pop();
-            self.keys.insert(idx - 1, lk.take());
-            self.vals.insert(idx - 1, lv.take());
+            var (pKey, pVal) = self.removeEntryAt(idx - 1);
+            child->insertEntryAt(0, move(pKey), move(pVal));
+            var (lk, lv) = left->popEntry();
+            self.insertEntryAt(idx - 1, move(lk), move(lv));
             if (!left->isLeaf) {
-                var lc = left->children.pop();
-                child->children.insert(0, lc.take());
+                child->insertChildAt(0, left->popChild());
             }
             return idx;
         }
         // Borrow from right sibling if available.
-        if (idx + 1 < self.children.len() && self.childAt(idx + 1)->keys.len() > BTreeMinKeys) {
+        if (idx + 1 < self.childCount && self.childAt(idx + 1)->keyCount > BTreeMinKeys) {
             const right = self.childAt(idx + 1);
             const child = self.childAt(idx);
-            var pKey = self.keys.remove(idx);
-            var pVal = self.vals.remove(idx);
-            child->keys.push(move(pKey));
-            child->vals.push(move(pVal));
-            self.keys.insert(idx, right->keys.remove(0));
-            self.vals.insert(idx, right->vals.remove(0));
+            var (pKey, pVal) = self.removeEntryAt(idx);
+            child->pushEntry(move(pKey), move(pVal));
+            var (rk, rv) = right->removeEntryAt(0);
+            self.insertEntryAt(idx, move(rk), move(rv));
             if (!right->isLeaf) {
-                child->children.push(right->children.remove(0));
+                child->pushChild(right->removeChildAt(0));
             }
             return idx;
         }
         // Merge with sibling.
-        if (idx + 1 < self.children.len()) {
+        if (idx + 1 < self.childCount) {
             self.mergeChildren(idx);
             return idx;
         }
@@ -2250,28 +2225,28 @@ private struct BTreeNode {
 
     private func mergeChildren(&self, leftIdx: usize) -> void {
         const left = self.childAt(leftIdx);
-        const right = ptrCast[*BTreeNode[K, V]](self.children.remove(leftIdx + 1));
-        left->keys.push(self.keys.remove(leftIdx));
-        left->vals.push(self.vals.remove(leftIdx));
-        while (!right->keys.isEmpty()) {
-            left->keys.push(right->keys.remove(0));
-            left->vals.push(right->vals.remove(0));
+        const right = ptrCast[*BTreeNode[K, V]](self.removeChildAt(leftIdx + 1));
+        var (pKey, pVal) = self.removeEntryAt(leftIdx);
+        left->pushEntry(move(pKey), move(pVal));
+        for (var i: usize = 0; i < right->keyCount; i += 1) {
+            var k = right->takeKeyAt(i);
+            var v = right->takeValAt(i);
+            left->pushEntry(move(k), move(v));
         }
-        while (!right->children.isEmpty()) {
-            left->children.push(right->children.remove(0));
+        right->keyCount = 0;
+        for (var i: usize = 0; i < right->childCount; i += 1) {
+            left->pushChild(right->children[i]);
+            right->children[i] = nullptr;
         }
+        right->childCount = 0;
         delete right;
     }
 
     private func removeMax(&self) -> tuple[K, V] {
         if (self.isLeaf) {
-            var kOpt = self.keys.pop();
-            var vOpt = self.vals.pop();
-            var k = kOpt.take();
-            var v = vOpt.take();
-            return (move(k), move(v));
+            return self.popEntry();
         }
-        const lastIdx = self.children.len() - 1;
+        const lastIdx = self.childCount - 1;
         const safeIdx = self.ensureChildHasExtra(lastIdx);
         return self.childAt(safeIdx)->removeMax();
     }
@@ -2280,19 +2255,18 @@ private struct BTreeNode {
         const (found, idx) = self.searchKeyIdx(key);
         if (found) {
             if (self.isLeaf) {
-                _ = self.keys.remove(idx);
-                return optional[V](self.vals.remove(idx));
+                var (_, v) = self.removeEntryAt(idx);
+                return optional[V](move(v));
             }
-            if (self.childAt(idx)->keys.len() > BTreeMinKeys) {
+            if (self.childAt(idx)->keyCount > BTreeMinKeys) {
                 var (pk, pv) = self.childAt(idx)->removeMax();
                 var oldVal = move(pv);
-                swap(self.vals[idx], oldVal);
-                swap(self.keys[idx], pk);
+                swap(self.valMut(idx), oldVal);
+                swap(self.keyMut(idx), pk);
                 return optional[V](move(oldVal));
             }
             const nextChild = self.ensureChildHasExtra(idx);
-            if (nextChild == idx && self.childAt(idx)->keys.len() > BTreeMinKeys) {
-                // Re-search if merge moved our key down into child.
+            if (nextChild == idx && self.childAt(idx)->keyCount > BTreeMinKeys) {
                 return self.removeKey(key);
             }
             return self.childAt(nextChild)->removeKey(key);
@@ -2352,7 +2326,7 @@ public struct BTreeMap {
         while (cur != nullptr) {
             const (found, idx) = cur->searchKeyIdx(key);
             if (found) {
-                return &cur->vals[idx];
+                return &cur->valAt(idx);
             }
             if (cur->isLeaf) {
                 return nullptr;
@@ -2367,7 +2341,7 @@ public struct BTreeMap {
         while (cur != nullptr) {
             const (found, idx) = cur->searchKeyIdx(key);
             if (found) {
-                return &cur->vals[idx];
+                return &cur->valMut(idx);
             }
             if (cur->isLeaf) {
                 return nullptr;
@@ -2389,9 +2363,9 @@ public struct BTreeMap {
         if (self.root == nullptr) {
             self.root = new BTreeNode[K, V](true);
         }
-        if (self.root->keys.len() == BTreeMaxKeys) {
+        if (self.root->keyCount == BTreeMaxKeys) {
             const newRoot = new BTreeNode[K, V](false);
-            newRoot->children.push(ptrCast[*u8](self.root));
+            newRoot->pushChild(ptrCast[*u8](self.root));
             newRoot->splitChild(0);
             self.root = newRoot;
         }
@@ -2409,15 +2383,16 @@ public struct BTreeMap {
         var removed = self.root->removeKey(key);
         if (removed.hasValue()) {
             self.count -= 1;
-            if (self.root->keys.isEmpty()) {
-                const oldRoot = self.root;
-                if (oldRoot->isLeaf) {
-                    self.root = nullptr;
-                } else {
-                    self.root = ptrCast[*BTreeNode[K, V]](oldRoot->children.remove(0));
-                }
-                delete oldRoot;
+        }
+        // Always collapse an empty root even if a merge occurred while searching for a missing key.
+        if (self.root->keyCount == 0) {
+            const oldRoot = self.root;
+            if (oldRoot->isLeaf) {
+                self.root = nullptr;
+            } else {
+                self.root = ptrCast[*BTreeNode[K, V]](oldRoot->removeChildAt(0));
             }
+            delete oldRoot;
         }
         return removed;
     }
@@ -2430,10 +2405,10 @@ public struct BTreeMap {
         while (!cur->isLeaf) {
             cur = cur->childAt(0);
         }
-        if (cur->keys.isEmpty()) {
+        if (cur->keyCount == 0) {
             return nullptr;
         }
-        return &cur->keys[0];
+        return &cur->keyAt(0);
     }
 
     public func lastKey(&const self) -> *const K {
@@ -2442,23 +2417,23 @@ public struct BTreeMap {
             return nullptr;
         }
         while (!cur->isLeaf) {
-            cur = cur->childAt(cur->children.len() - 1);
+            cur = cur->childAt(cur->childCount - 1);
         }
-        if (cur->keys.isEmpty()) {
+        if (cur->keyCount == 0) {
             return nullptr;
         }
-        return &cur->keys[cur->keys.len() - 1];
+        return &cur->keyAt(cur->keyCount - 1);
     }
 
     comptime if (isCopyConstructible(K)) ${
         private static func collectKeys(node: *const BTreeNode[K, V], out: &List[K]) -> void {
             if (node == nullptr) { return; }
-            const n = node->keys.len();
+            const n = node->keyCount;
             for (var i: usize = 0; i < n; i += 1) {
                 if (!node->isLeaf) {
                     Self.collectKeys(node->childAt(i), out);
                 }
-                out.push(node->keys[i]);
+                out.push(node->keyAt(i));
             }
             if (!node->isLeaf) {
                 Self.collectKeys(node->childAt(n), out);
@@ -2475,12 +2450,12 @@ public struct BTreeMap {
     comptime if (isCopyConstructible(V)) ${
         private static func collectValues(node: *const BTreeNode[K, V], out: &List[V]) -> void {
             if (node == nullptr) { return; }
-            const n = node->keys.len();
+            const n = node->keyCount;
             for (var i: usize = 0; i < n; i += 1) {
                 if (!node->isLeaf) {
                     Self.collectValues(node->childAt(i), out);
                 }
-                out.push(node->vals[i]);
+                out.push(node->valAt(i));
             }
             if (!node->isLeaf) {
                 Self.collectValues(node->childAt(n), out);
@@ -2493,6 +2468,60 @@ public struct BTreeMap {
             return out;
         }
     }
+
+    comptime if (isCopyConstructible(K) && isCopyConstructible(V)) ${
+        private static func cloneNode(node: *const BTreeNode[K, V]) -> *BTreeNode[K, V] {
+            if (node == nullptr) {
+                return nullptr;
+            }
+            const copy = new BTreeNode[K, V](node->isLeaf);
+            for (var i: usize = 0; i < node->keyCount; i += 1) {
+                copy->pushEntry(node->keyAt(i), node->valAt(i));
+            }
+            if (!node->isLeaf) {
+                for (var i: usize = 0; i < node->childCount; i += 1) {
+                    copy->pushChild(ptrCast[*u8](Self.cloneNode(node->childAt(i))));
+                }
+            }
+            return copy;
+        }
+
+        public func clone(&const self) -> Self {
+            var out = Self();
+            out.root = Self.cloneNode(self.root);
+            out.count = self.count;
+            return out;
+        }
+    }
+
+    comptime if (hasEq(V)) ${
+        private static func allEntriesMatch(node: *const BTreeNode[K, V], other: &const Self) -> bool {
+            if (node == nullptr) {
+                return true;
+            }
+            const n = node->keyCount;
+            for (var i: usize = 0; i < n; i += 1) {
+                if (!node->isLeaf && !Self.allEntriesMatch(node->childAt(i), other)) {
+                    return false;
+                }
+                const otherVal = other.get(node->keyAt(i));
+                if (otherVal == nullptr || !(*otherVal == node->valAt(i))) {
+                    return false;
+                }
+            }
+            if (!node->isLeaf) {
+                return Self.allEntriesMatch(node->childAt(n), other);
+            }
+            return true;
+        }
+
+        public func __eq__(&const self, other: &const Self) -> bool {
+            if (self.count != other.count) {
+                return false;
+            }
+            return Self.allEntriesMatch(self.root, other);
+        }
+    }
 }
 
 template[T: type] where (isMovable(T) && hasLt(T))
@@ -2502,14 +2531,6 @@ public struct BTreeSet {
 
     public func __construct__(&self) -> void {
         self.inner = BTreeMap[T, u8]();
-    }
-
-    public func __move_assign__(&self, other: &Self) -> void {
-        if (addrOf(self) == addrOf(other)) {
-            return;
-        }
-        self.inner.clear();
-        swap(self.inner, other.inner);
     }
 
     public func len(&const self) -> usize {
@@ -2552,6 +2573,16 @@ public struct BTreeSet {
         public func toSortedList(&const self) -> List[T] {
             return self.inner.keys();
         }
+
+        public func clone(&const self) -> Self {
+            var out = Self();
+            out.inner = self.inner.clone();
+            return out;
+        }
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.inner == other.inner;
     }
 }
 
@@ -2571,7 +2602,10 @@ public struct BitSet {
 
     public static func withBits(bitCount: usize) -> Self {
         var b = Self();
-        const wordCount = (bitCount + 63) / 64;
+        if (bitCount == 0) {
+            return b;
+        }
+        const wordCount = ((bitCount - 1) / 64) + 1;
         b.words = List[u64].withCapacity(wordCount);
         for (var i: usize = 0; i < wordCount; i += 1) {
             b.words.push(0);
@@ -2606,12 +2640,18 @@ public struct BitSet {
     }
 
     private func ensureBit(&self, bit: usize) -> void {
+        if (bit == usize.MAX) {
+            trapCapacityOverflow();
+        }
         if (bit >= self.bitLen) {
             self.bitLen = bit + 1;
         }
         const wordIdx = bit / 64;
-        while (self.words.len() <= wordIdx) {
-            self.words.push(0);
+        if (self.words.len() <= wordIdx) {
+            self.words.reserve(wordIdx + 1 - self.words.len());
+            while (self.words.len() <= wordIdx) {
+                self.words.push(0);
+            }
         }
     }
 

@@ -887,6 +887,7 @@ namespace ink::inkmeta
         HydratedDeclDetails.clear();
         DeferredDeclHydrations.clear();
         DeferredLayoutHydrations.clear();
+        DrainingDeferredHydrations = false;
     }
 
     std::expected<std::string, MetaError> PackageMetadataStore::readUtf8String(LocalRef Ref) const

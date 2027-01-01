@@ -272,7 +272,11 @@ namespace ink::codegen
             else
             {
                 ITable = Globals.getOrEmitInterfaceTable(SrcElem, TargetIface);
-                INK_RETURN_IF(!ITable, nullptr);
+                if (!ITable)
+                {
+                    fail(Expr, "missing interface table");
+                    return nullptr;
+                }
             }
             llvm::Value* Fat = llvm::PoisonValue::get(FatTy);
             Fat = Builder.CreateInsertValue(Fat, SrcVal, 0U);

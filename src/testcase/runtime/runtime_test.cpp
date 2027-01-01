@@ -39,7 +39,7 @@ namespace ink::runtime::test
                 int State = 0;
                 int Value = 0;
                 void* ChildFrame = nullptr;
-                const void* ChildDispatch = nullptr;
+                const InkTaskDispatch* ChildDispatch = nullptr;
                 std::atomic<int>* DestroyCount = nullptr;
         };
 
@@ -63,7 +63,7 @@ namespace ink::runtime::test
             }
             if (F->State == 1)
             {
-                const auto Status = __ink_task_poll_child(Ctx->owner, F->ChildFrame, static_cast<const InkTaskDispatch*>(F->ChildDispatch), Ctx->cancel, nullptr);
+                const auto Status = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, Ctx->cancel, nullptr);
                 if (Status == INK_POLL_PENDING)
                 {
                     return INK_POLL_PENDING;
@@ -107,14 +107,14 @@ namespace ink::runtime::test
         struct SleepFrame
         {
                 void* ChildFrame = nullptr;
-                const void* ChildDispatch = nullptr;
+                const InkTaskDispatch* ChildDispatch = nullptr;
                 int Result = 0;
         };
 
         std::uint8_t sleepTaskPoll(void* RawFrame, const InkPollContext* Ctx, void* Out)
         {
             auto* F = static_cast<SleepFrame*>(RawFrame);
-            const auto Status = __ink_task_poll_child(Ctx->owner, F->ChildFrame, static_cast<const InkTaskDispatch*>(F->ChildDispatch), Ctx->cancel, nullptr);
+            const auto Status = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, Ctx->cancel, nullptr);
             if (Status == INK_POLL_PENDING)
             {
                 return INK_POLL_PENDING;
@@ -216,7 +216,7 @@ namespace ink::runtime::test
                 int Value = 0;
         };
 
-        void threadPoolSquareTrampoline(void*, void* InPtr, void* OutPtr)
+        void threadPoolSquareTrampoline(void* InPtr, void* OutPtr)
         {
             const auto* In = static_cast<const ThreadPoolSquareInput*>(InPtr);
             *static_cast<int*>(OutPtr) = In->Value * In->Value;
@@ -233,7 +233,7 @@ namespace ink::runtime::test
                 void* Group = nullptr;
                 void* Handle = nullptr;
                 void* ChildTaskFrame = nullptr;
-                const void* ChildTaskDispatch = nullptr;
+                const InkTaskDispatch* ChildTaskDispatch = nullptr;
                 int JoinedVal = 0;
                 std::atomic<int>* DestroyCount = nullptr;
         };
@@ -253,7 +253,7 @@ namespace ink::runtime::test
             }
             if (F->State == 1)
             {
-                const auto St = __ink_task_poll_child(Ctx->owner, F->ChildTaskFrame, static_cast<const InkTaskDispatch*>(F->ChildTaskDispatch), Ctx->cancel, &F->JoinedVal);
+                const auto St = __ink_task_poll_child(Ctx->owner, F->ChildTaskFrame, F->ChildTaskDispatch, Ctx->cancel, &F->JoinedVal);
                 if (St == INK_POLL_PENDING)
                 {
                     return INK_POLL_PENDING;
@@ -266,7 +266,7 @@ namespace ink::runtime::test
             }
             if (F->State == 2)
             {
-                const auto St = __ink_task_poll_child(Ctx->owner, F->ChildTaskFrame, static_cast<const InkTaskDispatch*>(F->ChildTaskDispatch), Ctx->cancel, nullptr);
+                const auto St = __ink_task_poll_child(Ctx->owner, F->ChildTaskFrame, F->ChildTaskDispatch, Ctx->cancel, nullptr);
                 if (St == INK_POLL_PENDING)
                 {
                     return INK_POLL_PENDING;
@@ -524,7 +524,7 @@ namespace ink::runtime::test
         Branch Idle{false};
         Branch Winner{true};
         void* Frame = nullptr;
-        const void* Table = nullptr;
+        const InkTaskDispatch* Table = nullptr;
         __ink_combine_create(1U, 2U, &Frame, &Table);
         __ink_combine_add(Frame, &Idle, &Dispatch, sizeof(Branch*), alignof(Branch*), Drop);
         __ink_combine_add(Frame, &Winner, &Dispatch, sizeof(Branch*), alignof(Branch*), Drop);
@@ -569,7 +569,7 @@ namespace ink::runtime::test
         SlowFrame->Result = 99;
         __ink_sleep_create(200U, &SlowFrame->ChildFrame, &SlowFrame->ChildDispatch);
         void* TimeoutFrame = nullptr;
-        const void* TimeoutDispatch = nullptr;
+        const InkTaskDispatch* TimeoutDispatch = nullptr;
         __ink_timeout_create(SlowFrame, &SleepTaskDispatch, 5U, sizeof(int), alignof(int), nullptr, &TimeoutFrame, &TimeoutDispatch);
         void* TimeoutResultPtr = nullptr;
         __ink_executor_run(Exec, TimeoutFrame, TimeoutDispatch, &TimeoutResultPtr);
@@ -579,7 +579,7 @@ namespace ink::runtime::test
         auto* CbCtx = static_cast<CallbackStartCtx*>(__ink_heap_alloc(sizeof(CallbackStartCtx), alignof(CallbackStartCtx)));
         CbCtx->Payload = 77;
         void* CbFrame = nullptr;
-        const void* CbDispatch = nullptr;
+        const InkTaskDispatch* CbDispatch = nullptr;
         __ink_callback_task_create(CbCtx, &callbackStartTrampoline, nullptr, sizeof(int), alignof(int), nullptr, &CbFrame, &CbDispatch);
         int CbResult = 0;
         __ink_executor_run(Exec, CbFrame, CbDispatch, &CbResult);
@@ -592,8 +592,8 @@ namespace ink::runtime::test
         auto* PoolIn = static_cast<ThreadPoolSquareInput*>(__ink_heap_alloc(sizeof(ThreadPoolSquareInput), alignof(ThreadPoolSquareInput)));
         PoolIn->Value = 13;
         void* PoolFrame = nullptr;
-        const void* PoolDispatch = nullptr;
-        __ink_threadpool_submit_create(Pool, reinterpret_cast<void*>(&threadPoolSquareTrampoline), PoolIn, sizeof(ThreadPoolSquareInput), alignof(ThreadPoolSquareInput), nullptr, sizeof(int), alignof(int), nullptr, &threadPoolSquareTrampoline, &PoolFrame, &PoolDispatch);
+        const InkTaskDispatch* PoolDispatch = nullptr;
+        __ink_threadpool_submit_create(Pool, PoolIn, sizeof(ThreadPoolSquareInput), alignof(ThreadPoolSquareInput), nullptr, sizeof(int), alignof(int), nullptr, &threadPoolSquareTrampoline, &PoolFrame, &PoolDispatch);
         int PoolOut = 0;
         __ink_executor_run(Exec, PoolFrame, PoolDispatch, &PoolOut);
         EXPECT_EQ(PoolOut, 169);
@@ -657,5 +657,237 @@ namespace ink::runtime::test
         static_assert(INK_MUTEX_STORAGE_ALIGN >= 8U, "Mutex storage must be at least 8-byte aligned");
         EXPECT_GE(INK_MUTEX_STORAGE_BYTES, 160U);
         EXPECT_GE(INK_MUTEX_STORAGE_ALIGN, 8U);
+    }
+
+    // Verify exact Dragon4 fixed-point formatting across large magnitudes, high precision, and special values, plus strict locale-independent float parsing.
+    TEST(RuntimeC11Test, FloatFixedFormattingAndStrictParsing)
+    {
+        auto FormatFixed = [](double Value, std::size_t Precision) -> std::string
+        {
+            const std::size_t Needed = __ink_f64_to_fixed_buf(Value, Precision, nullptr, 0U);
+            std::string Res(Needed, '\0');
+            if (Needed > 0U)
+            {
+                const std::size_t Written = __ink_f64_to_fixed_buf(Value, Precision, reinterpret_cast<std::uint8_t*>(Res.data()), Needed);
+                EXPECT_EQ(Written, Needed);
+            }
+            return Res;
+        };
+
+        EXPECT_EQ(FormatFixed(0.0, 2U), "0.00");
+        EXPECT_EQ(FormatFixed(-0.0, 2U), "-0.00");
+        EXPECT_EQ(FormatFixed(3.141592653589793, 4U), "3.1416");
+        EXPECT_EQ(FormatFixed(1e20, 2U), "100000000000000000000.00");
+        EXPECT_EQ(FormatFixed(0.5, 25U), "0.5000000000000000000000000");
+        // In IEEE-754 binary64, 9.995 is 9.994999999999999218..., while 9.996 rounds up with carry to 10.00.
+        EXPECT_EQ(FormatFixed(9.995, 2U), "9.99");
+        EXPECT_EQ(FormatFixed(9.996, 2U), "10.00");
+        // Exact binary64 halves verify round-half-to-even.
+        EXPECT_EQ(FormatFixed(0.125, 2U), "0.12");
+        EXPECT_EQ(FormatFixed(0.375, 2U), "0.38");
+        EXPECT_EQ(FormatFixed(std::numeric_limits<double>::infinity(), 3U), "inf");
+        EXPECT_EQ(FormatFixed(-std::numeric_limits<double>::infinity(), 3U), "-inf");
+        EXPECT_EQ(FormatFixed(std::numeric_limits<double>::quiet_NaN(), 3U), "NaN");
+
+        double ParsedF64 = 0.0;
+        const std::string LongZero = "0." + std::string(600U, '0') + "125";
+        EXPECT_TRUE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(LongZero.data()), LongZero.size(), &ParsedF64));
+        EXPECT_EQ(ParsedF64, 0.0);
+
+        const std::string Exact314 = "3.141592653589793";
+        EXPECT_TRUE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(Exact314.data()), Exact314.size(), &ParsedF64));
+        EXPECT_DOUBLE_EQ(ParsedF64, 3.141592653589793);
+
+        // Overflowing decimal literal must fail rather than silently returning +Inf.
+        const std::string Overflow = "1e500";
+        EXPECT_FALSE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(Overflow.data()), Overflow.size(), &ParsedF64));
+
+        // Non-decimal C hex-float and trailing garbage must be rejected.
+        const std::string HexFloat = "0x1p2";
+        EXPECT_FALSE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(HexFloat.data()), HexFloat.size(), &ParsedF64));
+        const std::string Trailing = "1.5abc";
+        EXPECT_FALSE(__ink_parse_f64(reinterpret_cast<const std::uint8_t*>(Trailing.data()), Trailing.size(), &ParsedF64));
+
+        float ParsedF32 = 0.0F;
+        const std::string F32Overflow = "1e100";
+        EXPECT_FALSE(__ink_parse_f32(reinterpret_cast<const std::uint8_t*>(F32Overflow.data()), F32Overflow.size(), &ParsedF32));
+        const std::string F32Good = "-2.5";
+        EXPECT_TRUE(__ink_parse_f32(reinterpret_cast<const std::uint8_t*>(F32Good.data()), F32Good.size(), &ParsedF32));
+        EXPECT_FLOAT_EQ(ParsedF32, -2.5F);
+    }
+
+    // Verify UTF-8 argv decoder rejects truncated 4-byte sequences right before NUL without reading out of bounds.
+    TEST(RuntimeC11Test, ArgvUtf8DecoderBoundsAndValidation)
+    {
+        const std::uint8_t Truncated4[] = {0xF0U, 0x9FU, 0x00U};
+        InkString Out{};
+        EXPECT_FALSE(__ink_decode_argv_utf8(Truncated4, &Out));
+
+        const std::uint8_t ValidEmoji[] = {0xF0U, 0x9FU, 0x9AU, 0x80U, 0x00U};
+        EXPECT_TRUE(__ink_decode_argv_utf8(ValidEmoji, &Out));
+        EXPECT_EQ(inkStringView(Out), "\xF0\x9F\x9A\x80");
+        __ink_string_free(&Out);
+    }
+
+    // Verify cooperative M:N MultiThreadExecutor multiplexes more interdependent tasks than worker threads without starvation and supports TaskGroup.
+    TEST(RuntimeC11Test, MultiThreadExecutorCooperativeMultiplexingAndTaskGroup)
+    {
+        void* Exec = __ink_mt_executor_create(2U);
+        ASSERT_NE(Exec, nullptr);
+
+        // Spawn a chain of 10 tasks on only 2 workers where each task awaits the previous MtJoinHandle (plus yields/sleeps).
+        struct WaitPrevFrame
+        {
+                void* PrevWaitFrame = nullptr;
+                const InkTaskDispatch* PrevWaitDispatch = nullptr;
+                int AddValue = 0;
+        };
+        const auto WaitPrevPoll = [](void* Raw, const InkPollContext* Ctx, void* Out) -> std::uint8_t
+        {
+            auto* F = static_cast<WaitPrevFrame*>(Raw);
+            int PrevVal = 0;
+            const auto St = __ink_task_poll_child(Ctx->owner, F->PrevWaitFrame, F->PrevWaitDispatch, Ctx->cancel, &PrevVal);
+            if (St == INK_POLL_PENDING)
+            {
+                return INK_POLL_PENDING;
+            }
+            if (St == INK_POLL_READY && Out != nullptr)
+            {
+                *static_cast<int*>(Out) = PrevVal + F->AddValue;
+            }
+            return St;
+        };
+        const auto WaitPrevDestroy = [](void* Raw)
+        {
+            auto* F = static_cast<WaitPrevFrame*>(Raw);
+            if (F->PrevWaitFrame != nullptr && F->PrevWaitDispatch != nullptr)
+            {
+                __ink_task_destroy(F->PrevWaitFrame, F->PrevWaitDispatch);
+            }
+            __ink_heap_free(F, sizeof(WaitPrevFrame), alignof(WaitPrevFrame));
+        };
+        const InkTaskDispatch WaitPrevDispatch = {WaitPrevPoll, WaitPrevDestroy};
+
+        std::atomic<int> DestroyCount{0};
+        auto* BaseFrame = static_cast<YieldThenReturnFrame*>(__ink_heap_alloc(sizeof(YieldThenReturnFrame), alignof(YieldThenReturnFrame)));
+        *BaseFrame = YieldThenReturnFrame{0, 1, nullptr, nullptr, &DestroyCount};
+        void* PrevHandle = __ink_mt_executor_spawn(Exec, BaseFrame, &YieldThenReturnDispatch, sizeof(int), alignof(int), nullptr);
+
+        for (int I = 2; I <= 10; ++I)
+        {
+            auto* Link = static_cast<WaitPrevFrame*>(__ink_heap_alloc(sizeof(WaitPrevFrame), alignof(WaitPrevFrame)));
+            *Link = WaitPrevFrame{nullptr, nullptr, I};
+            __ink_mt_handle_wait_create(PrevHandle, &Link->PrevWaitFrame, &Link->PrevWaitDispatch);
+            PrevHandle = __ink_mt_executor_spawn(Exec, Link, &WaitPrevDispatch, sizeof(int), alignof(int), nullptr);
+        }
+
+        int ChainSum = 0;
+        EXPECT_EQ(__ink_mt_handle_join(PrevHandle, &ChainSum), 1U);
+        __ink_mt_handle_destroy(PrevHandle);
+        EXPECT_EQ(ChainSum, 55);
+
+        // Also run a TaskGroup inside block_on on the MT executor.
+        auto* OwnerFrame = static_cast<GroupOwnerFrame*>(__ink_heap_alloc(sizeof(GroupOwnerFrame), alignof(GroupOwnerFrame)));
+        *OwnerFrame = GroupOwnerFrame{0, nullptr, nullptr, nullptr, nullptr, 0, &DestroyCount};
+        int GroupResult = 0;
+        __ink_mt_executor_block_on(Exec, OwnerFrame, &GroupOwnerDispatch, &GroupResult);
+        EXPECT_EQ(GroupResult, 123);
+        EXPECT_EQ(DestroyCount.load(), 2);
+
+        __ink_mt_executor_shutdown(Exec);
+        __ink_mt_executor_destroy(Exec);
+    }
+
+    // Verify OS I/O Reactor delivers non-blocking loopback TCP connect, write, and read readiness events without polling loops.
+    TEST(RuntimeC11Test, IoReactorNonBlockingLoopbackTcpReadiness)
+    {
+        const std::uint8_t Loopback[16] = {127U, 0U, 0U, 1U};
+        std::uint16_t BoundPort = 0U;
+        int32_t Err = 0;
+        const int64_t Listener = __ink_net_tcp_listen(Loopback, 0U, 0U, 8, &BoundPort, &Err);
+        ASSERT_GE(Listener, 0) << "listen err=" << Err;
+        ASSERT_NE(BoundPort, 0U);
+        ASSERT_EQ(__ink_net_sock_set_nonblocking(Listener, 1U, &Err), 0);
+
+        std::uint8_t Immediate = 0U;
+        const int64_t Client = __ink_net_tcp_connect_start(Loopback, 0U, BoundPort, &Immediate, &Err);
+        ASSERT_GE(Client, 0) << "connect_start err=" << Err;
+
+        void* Exec = __ink_executor_create();
+        // Wait for Listener READ readiness via the OS reactor.
+        void* WaitAcceptFrame = nullptr;
+        const InkTaskDispatch* WaitAcceptDispatch = nullptr;
+        __ink_net_wait_ready_create(Listener, 1U, &WaitAcceptFrame, &WaitAcceptDispatch);
+        InkNetWaitResult AcceptReady{};
+        __ink_executor_run(Exec, WaitAcceptFrame, WaitAcceptDispatch, &AcceptReady);
+        EXPECT_EQ(AcceptReady.os_err, 0);
+        EXPECT_NE(AcceptReady.revents & 1U, 0U);
+
+        const int64_t Server = __ink_net_tcp_accept(Listener, nullptr, nullptr, nullptr, &Err);
+        ASSERT_GE(Server, 0) << "accept err=" << Err;
+        ASSERT_EQ(__ink_net_sock_set_nonblocking(Server, 1U, &Err), 0);
+
+        if (Immediate == 0U)
+        {
+            void* WaitConnFrame = nullptr;
+            const InkTaskDispatch* WaitConnDispatch = nullptr;
+            __ink_net_wait_ready_create(Client, 2U, &WaitConnFrame, &WaitConnDispatch);
+            InkNetWaitResult ConnReady{};
+            __ink_executor_run(Exec, WaitConnFrame, WaitConnDispatch, &ConnReady);
+            EXPECT_EQ(ConnReady.os_err, 0);
+            EXPECT_EQ(__ink_net_tcp_connect_finish(Client, &Err), 0);
+        }
+
+        // Send from a background thread after a short delay while LocalExecutor sleeps inside the OS reactor.
+        std::thread Sender([Server]()
+                           {
+                               __ink_time_sleep_ns(15ULL * 1000000ULL);
+                               const char Msg[] = "ping";
+                               int32_t WriteErr = 0;
+                               (void)__ink_net_sock_write(Server, reinterpret_cast<const std::uint8_t*>(Msg), 4U, &WriteErr);
+                           });
+
+        void* WaitReadFrame = nullptr;
+        const InkTaskDispatch* WaitReadDispatch = nullptr;
+        __ink_net_wait_ready_create(Client, 1U, &WaitReadFrame, &WaitReadDispatch);
+        InkNetWaitResult ReadReady{};
+        __ink_executor_run(Exec, WaitReadFrame, WaitReadDispatch, &ReadReady);
+        Sender.join();
+        EXPECT_EQ(ReadReady.os_err, 0);
+        EXPECT_NE(ReadReady.revents & 1U, 0U);
+
+        std::uint8_t RecvBuf[8]{};
+        const ptrdiff_t ReadN = __ink_net_sock_read(Client, RecvBuf, 4U, &Err);
+        EXPECT_EQ(ReadN, 4);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(RecvBuf), 4U), "ping");
+
+        __ink_net_sock_close(Client);
+        __ink_net_sock_close(Server);
+        __ink_net_sock_close(Listener);
+        __ink_executor_destroy(Exec);
+    }
+
+    // Verify PAL TLS keys are encoded as non-zero handles (slot 0 never collides with invalid sentinel 0) and Condvar wait timeouts report false accurately.
+    TEST(RuntimeC11Test, PalTlsNonZeroKeyAndCondvarTimeout)
+    {
+        const std::uint64_t Key = __ink_tls_create();
+        ASSERT_NE(Key, 0ULL);
+        int Marker = 99;
+        __ink_tls_set(Key, &Marker);
+        EXPECT_EQ(__ink_tls_get(Key), &Marker);
+        __ink_tls_destroy(Key);
+
+        alignas(INK_MUTEX_STORAGE_ALIGN) std::uint8_t MutexBuf[INK_MUTEX_STORAGE_BYTES]{};
+        __ink_mutex_init(MutexBuf);
+        void* Cv = __ink_condvar_create();
+        ASSERT_NE(Cv, nullptr);
+
+        __ink_mutex_lock(MutexBuf);
+        const bool Signaled = __ink_condvar_wait_ms(Cv, MutexBuf, 10ULL);
+        __ink_mutex_unlock(MutexBuf);
+        EXPECT_FALSE(Signaled);
+
+        __ink_condvar_destroy(Cv);
+        __ink_mutex_destroy(MutexBuf);
     }
 } // namespace ink::runtime::test

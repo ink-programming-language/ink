@@ -20,6 +20,22 @@
 
 namespace ink::codegen
 {
+    struct GlobalDataEmitter::CachedRuntimeLayoutTypes
+    {
+            RuntimeStructTypes Base;
+            llvm::StructType* TypeDesc = nullptr;
+            llvm::StructType* IfaceIndexEntry = nullptr;
+            llvm::StructType* IfaceIndexHeader = nullptr;
+            llvm::StructType* VTableHeader = nullptr;
+            llvm::StructType* FuncDispatchTable = nullptr;
+            llvm::StructType* RttiKeySlice = nullptr;
+            llvm::StructType* RttiTagMeta = nullptr;
+            llvm::StructType* RttiFieldMeta = nullptr;
+            llvm::StructType* RttiMethodMeta = nullptr;
+            llvm::StructType* RttiVariantMeta = nullptr;
+            llvm::StructType* RttiTypeMeta = nullptr;
+    };
+
     GlobalDataEmitter::GlobalDataEmitter(llvm::Module& LlvmMod, sema::SemaSession& Session, const sema::SymbolMangler& Mangler, AbiLowering& Abi, const sema::RuntimeReflectPlan& ReflectPlan)
         : LlvmMod(LlvmMod),
           Session(Session),
@@ -480,44 +496,56 @@ namespace ink::codegen
         return frontend::ast::VisibilityKind::Default;
     }
 
-    namespace
+    const GlobalDataEmitter::CachedRuntimeLayoutTypes& GlobalDataEmitter::runtimeLayoutTypes()
     {
-        RuntimeStructTypes makeRuntimeStructTypes(AbiLowering& Abi, const sema::SemaSession& Session, llvm::Type* KeySliceTy = nullptr)
+        if (CachedRuntimeTypes == nullptr)
         {
+            auto Cache = std::make_unique<CachedRuntimeLayoutTypes>();
             auto& Ctx = Abi.llvmContext();
             auto* Ptr = llvm::PointerType::getUnqual(Ctx);
             auto* USize = Abi.pointerSizedIntType();
-            RuntimeStructTypes Out;
-            Out.Ptr = Ptr;
-            Out.USize = USize;
-            Out.I8 = llvm::Type::getInt8Ty(Ctx);
-            Out.I32 = llvm::Type::getInt32Ty(Ctx);
-            Out.I64 = llvm::Type::getInt64Ty(Ctx);
-            Out.Str = Abi.lowerStorageType(Session.typeTable().builtinString());
-            Out.KeySlice = KeySliceTy;
-            Out.ByteSlice = llvm::StructType::get(Ctx, {Ptr, USize}, false);
-            return Out;
+            Cache->Base.Ptr = Ptr;
+            Cache->Base.USize = USize;
+            Cache->Base.I8 = llvm::Type::getInt8Ty(Ctx);
+            Cache->Base.I32 = llvm::Type::getInt32Ty(Ctx);
+            Cache->Base.I64 = llvm::Type::getInt64Ty(Ctx);
+            Cache->Base.Str = Abi.lowerStorageType(Session.typeTable().builtinString());
+            Cache->Base.ByteSlice = llvm::StructType::get(Ctx, {Ptr, USize}, false);
+            Cache->RttiKeySlice = buildRuntimeStructType(Ctx, Cache->Base, RttiKeySliceField::SlotTypes);
+            Cache->Base.KeySlice = Cache->RttiKeySlice;
+            Cache->TypeDesc = buildRuntimeStructType(Ctx, Cache->Base, TypeDescField::SlotTypes);
+            Cache->IfaceIndexEntry = buildRuntimeStructType(Ctx, Cache->Base, IfaceIndexEntryField::SlotTypes);
+            Cache->IfaceIndexHeader = buildRuntimeStructType(Ctx, Cache->Base, IfaceIndexHeaderField::SlotTypes);
+            Cache->VTableHeader = buildRuntimeStructType(Ctx, Cache->Base, VTableHeaderField::SlotTypes);
+            Cache->FuncDispatchTable = buildRuntimeStructType(Ctx, Cache->Base, FuncDispatchTableField::SlotTypes);
+            Cache->RttiTagMeta = buildRuntimeStructType(Ctx, Cache->Base, RttiTagMetaField::SlotTypes);
+            Cache->RttiFieldMeta = buildRuntimeStructType(Ctx, Cache->Base, RttiFieldMetaField::SlotTypes);
+            Cache->RttiMethodMeta = buildRuntimeStructType(Ctx, Cache->Base, RttiMethodMetaField::SlotTypes);
+            Cache->RttiVariantMeta = buildRuntimeStructType(Ctx, Cache->Base, RttiVariantMetaField::SlotTypes);
+            Cache->RttiTypeMeta = buildRuntimeStructType(Ctx, Cache->Base, RttiTypeMetaField::SlotTypes);
+            CachedRuntimeTypes = std::move(Cache);
         }
-    } // namespace
+        return *CachedRuntimeTypes;
+    }
 
     llvm::StructType* GlobalDataEmitter::typeDescStructType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), TypeDescField::SlotTypes);
+        return runtimeLayoutTypes().TypeDesc;
     }
 
     llvm::StructType* GlobalDataEmitter::interfaceIndexEntryType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), IfaceIndexEntryField::SlotTypes);
+        return runtimeLayoutTypes().IfaceIndexEntry;
     }
 
     llvm::StructType* GlobalDataEmitter::interfaceIndexHeaderType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), IfaceIndexHeaderField::SlotTypes);
+        return runtimeLayoutTypes().IfaceIndexHeader;
     }
 
     llvm::StructType* GlobalDataEmitter::vtableHeaderType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), VTableHeaderField::SlotTypes);
+        return runtimeLayoutTypes().VTableHeader;
     }
 
     const sema::TypeDescRecord& GlobalDataEmitter::typeDescriptor(hir::TypeId Type)
@@ -899,7 +927,7 @@ namespace ink::codegen
 
     llvm::StructType* GlobalDataEmitter::funcDispatchTableType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), FuncDispatchTableField::SlotTypes);
+        return runtimeLayoutTypes().FuncDispatchTable;
     }
 
     llvm::Function* GlobalDataEmitter::getOrDeclareClosureEntry(const sema::ClosureEntryKey& Key, sema::MachineLinkageKind Linkage)
@@ -1009,32 +1037,32 @@ namespace ink::codegen
 
     llvm::StructType* GlobalDataEmitter::rttiKeySliceType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session), RttiKeySliceField::SlotTypes);
+        return runtimeLayoutTypes().RttiKeySlice;
     }
 
     llvm::StructType* GlobalDataEmitter::rttiTagMetadataType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiTagMetaField::SlotTypes);
+        return runtimeLayoutTypes().RttiTagMeta;
     }
 
     llvm::StructType* GlobalDataEmitter::rttiFieldMetadataType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiFieldMetaField::SlotTypes);
+        return runtimeLayoutTypes().RttiFieldMeta;
     }
 
     llvm::StructType* GlobalDataEmitter::rttiMethodMetadataType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiMethodMetaField::SlotTypes);
+        return runtimeLayoutTypes().RttiMethodMeta;
     }
 
     llvm::StructType* GlobalDataEmitter::rttiVariantMetadataType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiVariantMetaField::SlotTypes);
+        return runtimeLayoutTypes().RttiVariantMeta;
     }
 
     llvm::StructType* GlobalDataEmitter::rttiTypeMetadataType()
     {
-        return buildRuntimeStructType(Abi.llvmContext(), makeRuntimeStructTypes(Abi, Session, rttiKeySliceType()), RttiTypeMetaField::SlotTypes);
+        return runtimeLayoutTypes().RttiTypeMeta;
     }
 
     llvm::Constant* GlobalDataEmitter::emitKeySliceConstant(std::uint64_t Hash64, std::span<const std::uint8_t> Bytes)

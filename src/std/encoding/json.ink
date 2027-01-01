@@ -1,9 +1,10 @@
-// std.encoding.json — Strict RFC 8259 JSON DOM, parser, serializer, and comptime reflection toJson/fromJson.
+// std.encoding.json — Strict RFC 8259 JSON DOM (tagged union with i64/u64/f64 fidelity), parser, serializer, and comptime reflection toJson/fromJson.
 
 from std.core import Error, MaybeUninit, Result, fromUtf8Lossy;
+from std.core.util import decodeHexNibble, hexDigit;
 from std.collections import List, Map;
 from std.fmt import StringBuilder;
-from std.fmt.strconv import parseF64, parseI64;
+from std.fmt.strconv import parseF64, parseI64, parseU64;
 
 public struct JsonError : Error {
     public var msg: string;
@@ -27,139 +28,232 @@ public enum JsonKind {
     case Null = 0, Bool = 1, Number = 2, String = 3, Array = 4, Object = 5;
 }
 
+private enum JsonTag {
+    case Null = 0, Bool = 1, NumI64 = 2, NumU64 = 3, NumF64 = 4, String = 5, Array = 6, Object = 7;
+}
+
+private union JsonPayload {
+    var empty: u8 = 0;
+    var boolVal: bool;
+    var i64Val: i64;
+    var u64Val: u64;
+    var f64Val: f64;
+    var strVal: string;
+    var arrPtr: *u8;
+    var objPtr: *u8;
+}
+
+private func i64EqualsF64Exact(iv: i64, fv: f64) -> bool {
+    if (!fv.isFinite() || fv < -9223372036854775808.0 || fv >= 9223372036854775808.0) {
+        return false;
+    }
+    const truncated = cast[i64](fv);
+    return truncated == iv && cast[f64](truncated) == fv;
+}
+
+private func u64EqualsF64Exact(uv: u64, fv: f64) -> bool {
+    if (!fv.isFinite() || fv < 0.0 || fv >= 18446744073709551616.0) {
+        return false;
+    }
+    const truncated = cast[u64](fv);
+    return truncated == uv && cast[f64](truncated) == fv;
+}
+
 // ============================================================================
-// JsonValue — Complete JSON DOM value
+// JsonValue — Tagged-union JSON DOM with exact i64/u64/f64 preservation
 // ============================================================================
 
 #[noncopyable]
 public struct JsonValue {
-    private var tag: JsonKind;
-    private var boolVal: bool;
-    private var numVal: f64;
-    private var intVal: i64;
-    private var isInt: bool;
-    private var strVal: string;
-    private var arrRaw: *u8;
-    private var objRaw: *u8;
+    private var tag: JsonTag;
+    private var payload: JsonPayload;
 
     public func __construct__(&self) -> void {
-        self.tag = JsonKind.Null;
-        self.boolVal = false;
-        self.numVal = 0.0;
-        self.intVal = 0;
-        self.isInt = false;
-        self.strVal = "";
-        self.arrRaw = nullptr;
-        self.objRaw = nullptr;
+        self.tag = JsonTag.Null;
+        self.payload = JsonPayload();
     }
 
-    public static func null() -> Self { return Self(); }
+    public static func null() -> Self {
+        return Self();
+    }
 
     public static func fromBool(v: bool) -> Self {
         var j = Self();
-        j.tag = JsonKind.Bool;
-        j.boolVal = v;
+        j.tag = JsonTag.Bool;
+        j.payload.boolVal = v;
         return j;
     }
 
     public static func fromInt(v: i64) -> Self {
         var j = Self();
-        j.tag = JsonKind.Number;
-        j.intVal = v;
-        j.numVal = cast[f64](v);
-        j.isInt = true;
+        j.tag = JsonTag.NumI64;
+        j.payload.i64Val = v;
+        return j;
+    }
+
+    public static func fromUInt(v: u64) -> Self {
+        var j = Self();
+        j.tag = JsonTag.NumU64;
+        j.payload.u64Val = v;
         return j;
     }
 
     public static func fromFloat(v: f64) -> Self {
         var j = Self();
-        if (v.isNan() || v.isInfinite()) {
-            j.tag = JsonKind.Null;
+        if (!v.isFinite()) {
             return j;
         }
-        j.tag = JsonKind.Number;
-        j.numVal = v;
-        j.isInt = false;
+        j.tag = JsonTag.NumF64;
+        j.payload.f64Val = v;
         return j;
+    }
+
+    public static func tryFromFloat(v: f64) -> Result[Self, JsonError] {
+        if (!v.isFinite()) {
+            return Result[Self, JsonError].err(JsonError("non-finite float is not valid JSON"));
+        }
+        var j = Self();
+        j.tag = JsonTag.NumF64;
+        j.payload.f64Val = v;
+        return Result[Self, JsonError].ok(move(j));
     }
 
     public static func fromString(v: string) -> Self {
         var j = Self();
-        j.tag = JsonKind.String;
-        j.strVal = move(v);
+        j.tag = JsonTag.String;
+        _ = new[addrOf(j.payload.strVal)] string(move(v));
         return j;
     }
 
     public static func array() -> Self {
         var j = Self();
-        j.tag = JsonKind.Array;
-        j.arrRaw = ptrCast[*u8](new List[JsonValue]());
+        j.tag = JsonTag.Array;
+        j.payload.arrPtr = ptrCast[*u8](new List[JsonValue]());
         return j;
     }
 
     public static func object() -> Self {
         var j = Self();
-        j.tag = JsonKind.Object;
-        j.objRaw = ptrCast[*u8](new Map[string, JsonValue]());
+        j.tag = JsonTag.Object;
+        j.payload.objPtr = ptrCast[*u8](new Map[string, JsonValue]());
         return j;
     }
 
-    public func kind(&const self) -> JsonKind { return self.tag; }
-    public func isNull(&const self) -> bool { return self.tag == JsonKind.Null; }
-    public func isBool(&const self) -> bool { return self.tag == JsonKind.Bool; }
-    public func isNumber(&const self) -> bool { return self.tag == JsonKind.Number; }
-    public func isString(&const self) -> bool { return self.tag == JsonKind.String; }
-    public func isArray(&const self) -> bool { return self.tag == JsonKind.Array; }
-    public func isObject(&const self) -> bool { return self.tag == JsonKind.Object; }
+    public func kind(&const self) -> JsonKind {
+        switch (self.tag) {
+            case JsonTag.Null: { return JsonKind.Null; }
+            case JsonTag.Bool: { return JsonKind.Bool; }
+            case JsonTag.NumI64: { return JsonKind.Number; }
+            case JsonTag.NumU64: { return JsonKind.Number; }
+            case JsonTag.NumF64: { return JsonKind.Number; }
+            case JsonTag.String: { return JsonKind.String; }
+            case JsonTag.Array: { return JsonKind.Array; }
+            case JsonTag.Object: { return JsonKind.Object; }
+        }
+    }
+
+    public func isNull(&const self) -> bool { return self.tag == JsonTag.Null; }
+    public func isBool(&const self) -> bool { return self.tag == JsonTag.Bool; }
+    public func isNumber(&const self) -> bool { return self.tag == JsonTag.NumI64 || self.tag == JsonTag.NumU64 || self.tag == JsonTag.NumF64; }
+    public func isString(&const self) -> bool { return self.tag == JsonTag.String; }
+    public func isArray(&const self) -> bool { return self.tag == JsonTag.Array; }
+    public func isObject(&const self) -> bool { return self.tag == JsonTag.Object; }
 
     public func asBool(&const self) -> optional[bool] {
-        if (self.tag != JsonKind.Bool) { return optional[bool](); }
-        return optional[bool](self.boolVal);
+        if (self.tag != JsonTag.Bool) { return optional[bool](); }
+        return optional[bool](self.payload.boolVal);
     }
 
     public func asI64(&const self) -> optional[i64] {
-        if (self.tag != JsonKind.Number) { return optional[i64](); }
-        if (self.isInt) { return optional[i64](self.intVal); }
-        return optional[i64](cast[i64](self.numVal));
+        if (self.tag == JsonTag.NumI64) {
+            return optional[i64](self.payload.i64Val);
+        }
+        if (self.tag == JsonTag.NumU64) {
+            if (self.payload.u64Val <= cast[u64](i64.MAX)) {
+                return optional[i64](cast[i64](self.payload.u64Val));
+            }
+            return optional[i64]();
+        }
+        if (self.tag == JsonTag.NumF64) {
+            const v = self.payload.f64Val;
+            if (v.isFinite() && v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
+                const iv = cast[i64](v);
+                if (cast[f64](iv) == v) {
+                    return optional[i64](iv);
+                }
+            }
+        }
+        return optional[i64]();
+    }
+
+    public func asU64(&const self) -> optional[u64] {
+        if (self.tag == JsonTag.NumU64) {
+            return optional[u64](self.payload.u64Val);
+        }
+        if (self.tag == JsonTag.NumI64) {
+            if (self.payload.i64Val >= 0) {
+                return optional[u64](cast[u64](self.payload.i64Val));
+            }
+            return optional[u64]();
+        }
+        if (self.tag == JsonTag.NumF64) {
+            const v = self.payload.f64Val;
+            if (v.isFinite() && v >= 0.0 && v < 18446744073709551616.0) {
+                const uv = cast[u64](v);
+                if (cast[f64](uv) == v) {
+                    return optional[u64](uv);
+                }
+            }
+        }
+        return optional[u64]();
     }
 
     public func asF64(&const self) -> optional[f64] {
-        if (self.tag != JsonKind.Number) { return optional[f64](); }
-        return optional[f64](self.numVal);
+        if (self.tag == JsonTag.NumF64) {
+            return optional[f64](self.payload.f64Val);
+        }
+        if (self.tag == JsonTag.NumI64) {
+            return optional[f64](cast[f64](self.payload.i64Val));
+        }
+        if (self.tag == JsonTag.NumU64) {
+            return optional[f64](cast[f64](self.payload.u64Val));
+        }
+        return optional[f64]();
     }
 
     public func asString(&const self) -> *const string {
-        if (self.tag != JsonKind.String) { return nullptr; }
-        return &self.strVal;
+        if (self.tag != JsonTag.String) { return nullptr; }
+        return addrOf(self.payload.strVal);
     }
 
     private func resetStorage(&self) -> void {
-        if (self.arrRaw != nullptr) {
-            delete ptrCast[*List[JsonValue]](self.arrRaw);
-            self.arrRaw = nullptr;
+        if (self.tag == JsonTag.String) {
+            self.payload.strVal.__deinit__();
+        } elif (self.tag == JsonTag.Array && self.payload.arrPtr != nullptr) {
+            delete ptrCast[*List[JsonValue]](self.payload.arrPtr);
+        } elif (self.tag == JsonTag.Object && self.payload.objPtr != nullptr) {
+            delete ptrCast[*Map[string, JsonValue]](self.payload.objPtr);
         }
-        if (self.objRaw != nullptr) {
-            delete ptrCast[*Map[string, JsonValue]](self.objRaw);
-            self.objRaw = nullptr;
-        }
+        self.payload = JsonPayload();
+        self.tag = JsonTag.Null;
     }
 
     public func push(&self, item: JsonValue) -> void {
-        if (self.tag != JsonKind.Array || self.arrRaw == nullptr) {
+        if (self.tag != JsonTag.Array || self.payload.arrPtr == nullptr) {
             self.resetStorage();
-            self.tag = JsonKind.Array;
-            self.arrRaw = ptrCast[*u8](new List[JsonValue]());
+            self.tag = JsonTag.Array;
+            self.payload.arrPtr = ptrCast[*u8](new List[JsonValue]());
         }
-        ptrCast[*List[JsonValue]](self.arrRaw)->push(move(item));
+        ptrCast[*List[JsonValue]](self.payload.arrPtr)->push(move(item));
     }
 
     public func set(&self, key: string, val: JsonValue) -> void {
-        if (self.tag != JsonKind.Object || self.objRaw == nullptr) {
+        if (self.tag != JsonTag.Object || self.payload.objPtr == nullptr) {
             self.resetStorage();
-            self.tag = JsonKind.Object;
-            self.objRaw = ptrCast[*u8](new Map[string, JsonValue]());
+            self.tag = JsonTag.Object;
+            self.payload.objPtr = ptrCast[*u8](new Map[string, JsonValue]());
         }
-        _ = ptrCast[*Map[string, JsonValue]](self.objRaw)->insert(move(key), move(val));
+        _ = ptrCast[*Map[string, JsonValue]](self.payload.objPtr)->insert(move(key), move(val));
     }
 
     public func get(&const self, key: &const string) -> *const JsonValue {
@@ -175,9 +269,9 @@ public struct JsonValue {
     }
 
     public func len(&const self) -> usize {
-        if (self.tag == JsonKind.Array && self.arrRaw != nullptr) { return self.asArray()->len(); }
-        if (self.tag == JsonKind.Object && self.objRaw != nullptr) { return self.asObject()->len(); }
-        if (self.tag == JsonKind.String) { return self.strVal.len(); }
+        if (self.tag == JsonTag.Array && self.payload.arrPtr != nullptr) { return self.asArray()->len(); }
+        if (self.tag == JsonTag.Object && self.payload.objPtr != nullptr) { return self.asObject()->len(); }
+        if (self.tag == JsonTag.String) { return self.payload.strVal.len(); }
         return 0;
     }
 
@@ -185,16 +279,29 @@ public struct JsonValue {
         if (addrOf(self) == addrOf(other)) { return; }
         self.resetStorage();
         self.tag = other.tag;
-        self.boolVal = other.boolVal;
-        self.numVal = other.numVal;
-        self.intVal = other.intVal;
-        self.isInt = other.isInt;
-        self.strVal = other.strVal;
-        self.arrRaw = other.arrRaw;
-        self.objRaw = other.objRaw;
-        other.arrRaw = nullptr;
-        other.objRaw = nullptr;
-        other.tag = JsonKind.Null;
+        switch (other.tag) {
+            case JsonTag.Null: {}
+            case JsonTag.Bool: { self.payload.boolVal = other.payload.boolVal; }
+            case JsonTag.NumI64: { self.payload.i64Val = other.payload.i64Val; }
+            case JsonTag.NumU64: { self.payload.u64Val = other.payload.u64Val; }
+            case JsonTag.NumF64: { self.payload.f64Val = other.payload.f64Val; }
+            case JsonTag.String: {
+                var movedStr: string = "";
+                swap(movedStr, other.payload.strVal);
+                _ = new[addrOf(self.payload.strVal)] string(move(movedStr));
+                other.payload.strVal.__deinit__();
+            }
+            case JsonTag.Array: {
+                self.payload.arrPtr = other.payload.arrPtr;
+                other.payload.arrPtr = nullptr;
+            }
+            case JsonTag.Object: {
+                self.payload.objPtr = other.payload.objPtr;
+                other.payload.objPtr = nullptr;
+            }
+        }
+        other.payload = JsonPayload();
+        other.tag = JsonTag.Null;
     }
 
     public func __deinit__(&self) -> void {
@@ -203,14 +310,13 @@ public struct JsonValue {
 
     public func clone(&const self) -> JsonValue {
         switch (self.tag) {
-            case JsonKind.Null: { return Self.null(); }
-            case JsonKind.Bool: { return Self.fromBool(self.boolVal); }
-            case JsonKind.Number: {
-                if (self.isInt) { return Self.fromInt(self.intVal); }
-                return Self.fromFloat(self.numVal);
-            }
-            case JsonKind.String: { return Self.fromString(self.strVal); }
-            case JsonKind.Array: {
+            case JsonTag.Null: { return Self.null(); }
+            case JsonTag.Bool: { return Self.fromBool(self.payload.boolVal); }
+            case JsonTag.NumI64: { return Self.fromInt(self.payload.i64Val); }
+            case JsonTag.NumU64: { return Self.fromUInt(self.payload.u64Val); }
+            case JsonTag.NumF64: { return Self.fromFloat(self.payload.f64Val); }
+            case JsonTag.String: { return Self.fromString(self.payload.strVal); }
+            case JsonTag.Array: {
                 var arr = Self.array();
                 const src = self.asArray();
                 if (src != nullptr) {
@@ -220,7 +326,7 @@ public struct JsonValue {
                 }
                 return arr;
             }
-            case JsonKind.Object: {
+            case JsonTag.Object: {
                 var obj = Self.object();
                 const src = self.asObject();
                 if (src != nullptr) {
@@ -234,15 +340,26 @@ public struct JsonValue {
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
-        if (self.tag != other.tag) { return false; }
-        switch (self.tag) {
+        if (self.kind() != other.kind()) { return false; }
+        switch (self.kind()) {
             case JsonKind.Null: { return true; }
-            case JsonKind.Bool: { return self.boolVal == other.boolVal; }
+            case JsonKind.Bool: { return self.payload.boolVal == other.payload.boolVal; }
             case JsonKind.Number: {
-                if (self.isInt && other.isInt) { return self.intVal == other.intVal; }
-                return self.numVal == other.numVal;
+                if (self.tag == JsonTag.NumI64) {
+                    if (other.tag == JsonTag.NumI64) { return self.payload.i64Val == other.payload.i64Val; }
+                    if (other.tag == JsonTag.NumU64) { return self.payload.i64Val >= 0 && cast[u64](self.payload.i64Val) == other.payload.u64Val; }
+                    return i64EqualsF64Exact(self.payload.i64Val, other.payload.f64Val);
+                }
+                if (self.tag == JsonTag.NumU64) {
+                    if (other.tag == JsonTag.NumU64) { return self.payload.u64Val == other.payload.u64Val; }
+                    if (other.tag == JsonTag.NumI64) { return other.payload.i64Val >= 0 && self.payload.u64Val == cast[u64](other.payload.i64Val); }
+                    return u64EqualsF64Exact(self.payload.u64Val, other.payload.f64Val);
+                }
+                if (other.tag == JsonTag.NumF64) { return self.payload.f64Val == other.payload.f64Val; }
+                if (other.tag == JsonTag.NumI64) { return i64EqualsF64Exact(other.payload.i64Val, self.payload.f64Val); }
+                return u64EqualsF64Exact(other.payload.u64Val, self.payload.f64Val);
             }
-            case JsonKind.String: { return self.strVal == other.strVal; }
+            case JsonKind.String: { return self.payload.strVal == other.payload.strVal; }
             case JsonKind.Array: {
                 const a = self.asArray();
                 const b = other.asArray();
@@ -270,23 +387,23 @@ public struct JsonValue {
 
 extend JsonValue {
     public func asArray(&const self) -> *const List[JsonValue] {
-        if (self.tag != JsonKind.Array || self.arrRaw == nullptr) { return nullptr; }
-        return ptrCast[*const List[JsonValue]](self.arrRaw);
+        if (self.tag != JsonTag.Array || self.payload.arrPtr == nullptr) { return nullptr; }
+        return ptrCast[*const List[JsonValue]](self.payload.arrPtr);
     }
 
     public func asArrayMut(&self) -> *List[JsonValue] {
-        if (self.tag != JsonKind.Array || self.arrRaw == nullptr) { return nullptr; }
-        return ptrCast[*List[JsonValue]](self.arrRaw);
+        if (self.tag != JsonTag.Array || self.payload.arrPtr == nullptr) { return nullptr; }
+        return ptrCast[*List[JsonValue]](self.payload.arrPtr);
     }
 
     public func asObject(&const self) -> *const Map[string, JsonValue] {
-        if (self.tag != JsonKind.Object || self.objRaw == nullptr) { return nullptr; }
-        return ptrCast[*const Map[string, JsonValue]](self.objRaw);
+        if (self.tag != JsonTag.Object || self.payload.objPtr == nullptr) { return nullptr; }
+        return ptrCast[*const Map[string, JsonValue]](self.payload.objPtr);
     }
 
     public func asObjectMut(&self) -> *Map[string, JsonValue] {
-        if (self.tag != JsonKind.Object || self.objRaw == nullptr) { return nullptr; }
-        return ptrCast[*Map[string, JsonValue]](self.objRaw);
+        if (self.tag != JsonTag.Object || self.payload.objPtr == nullptr) { return nullptr; }
+        return ptrCast[*Map[string, JsonValue]](self.payload.objPtr);
     }
 }
 
@@ -323,13 +440,11 @@ private struct JsonParser {
         }
         var v: u32 = 0;
         for (var i: usize = 0; i < 4; i += 1) {
-            const b = self.bytes[self.pos + i];
-            var d: u32 = 99;
-            if (b >= 48 && b <= 57) { d = cast[u32](b - 48); }
-            elif (b >= 65 && b <= 70) { d = cast[u32](b - 55); }
-            elif (b >= 97 && b <= 102) { d = cast[u32](b - 87); }
-            else { return Result[u32, JsonError].err(JsonError("invalid hex digit in \\u escape", self.pos + i)); }
-            v = (v << 4) | d;
+            const d = decodeHexNibble(self.bytes[self.pos + i]);
+            if (d < 0) {
+                return Result[u32, JsonError].err(JsonError("invalid hex digit in \\u escape", self.pos + i));
+            }
+            v = (v << 4) | cast[u32](d);
         }
         self.pos += 4;
         return Result[u32, JsonError].ok(v);
@@ -402,8 +517,12 @@ private struct JsonParser {
     private func parseNumber(&self) -> Result[JsonValue, JsonError] {
         const start = self.pos;
         const n = self.bytes.len();
+        var isNegative = false;
         var isFloat = false;
-        if (self.pos < n && self.bytes[self.pos] == 45) { self.pos += 1; }
+        if (self.pos < n && self.bytes[self.pos] == 45) {
+            isNegative = true;
+            self.pos += 1;
+        }
         if (self.pos >= n) { return Result[JsonValue, JsonError].err(JsonError("invalid JSON number", start)); }
         if (self.bytes[self.pos] == 48) {
             self.pos += 1;
@@ -446,10 +565,16 @@ private struct JsonParser {
             if (iv.isOk()) {
                 return Result[JsonValue, JsonError].ok(JsonValue.fromInt(iv.value()));
             }
+            if (!isNegative) {
+                const uv = parseU64(rawStr);
+                if (uv.isOk()) {
+                    return Result[JsonValue, JsonError].ok(JsonValue.fromUInt(uv.value()));
+                }
+            }
         }
         const fv = parseF64(rawStr);
-        if (fv.isErr()) {
-            return Result[JsonValue, JsonError].err(JsonError("failed to parse JSON number", start));
+        if (fv.isErr() || !fv.value().isFinite()) {
+            return Result[JsonValue, JsonError].err(JsonError("JSON number out of f64 range", start));
         }
         return Result[JsonValue, JsonError].ok(JsonValue.fromFloat(fv.value()));
     }
@@ -596,10 +721,8 @@ private func writeJsonEscaped(sb: &StringBuilder, s: &const string) -> void {
         elif (b == 9) { sb.writeStr("\\t"); }
         elif (b < 0x20) {
             sb.writeStr("\\u00");
-            const hi = b >> 4;
-            const lo = b & 0x0F;
-            sb.pushByte(if (hi < 10) (48 + hi) else (97 + hi - 10));
-            sb.pushByte(if (lo < 10) (48 + lo) else (97 + lo - 10));
+            sb.pushByte(hexDigit(b >> 4, false));
+            sb.pushByte(hexDigit(b & 0x0F, false));
         } else {
             sb.pushByte(b);
         }
@@ -608,20 +731,16 @@ private func writeJsonEscaped(sb: &StringBuilder, s: &const string) -> void {
 }
 
 private func writeJsonValue(sb: &StringBuilder, val: &const JsonValue, pretty: bool, indentStep: usize, level: usize) -> void {
-    switch (val.kind()) {
-        case JsonKind.Null: { sb.writeStr("null"); }
-        case JsonKind.Bool: { sb.writeStr(if (val.asBool().value()) "true" else "false"); }
-        case JsonKind.Number: {
-            if (val.isInt) {
-                sb.pushInt(val.intVal);
-            } else {
-                sb.writeStr(val.numVal.toString());
-            }
-        }
-        case JsonKind.String: { writeJsonEscaped(sb, *val.asString()); }
-        case JsonKind.Array: {
+    switch (val.tag) {
+        case JsonTag.Null: { sb.writeStr("null"); }
+        case JsonTag.Bool: { sb.writeStr(if (val.payload.boolVal) "true" else "false"); }
+        case JsonTag.NumI64: { sb.pushInt(val.payload.i64Val); }
+        case JsonTag.NumU64: { sb.writeStr(val.payload.u64Val.toString()); }
+        case JsonTag.NumF64: { sb.writeStr(val.payload.f64Val.toString()); }
+        case JsonTag.String: { writeJsonEscaped(sb, val.payload.strVal); }
+        case JsonTag.Array: {
             const arr = val.asArray();
-            if (arr->isEmpty()) {
+            if (arr == nullptr || arr->isEmpty()) {
                 sb.writeStr("[]");
                 return;
             }
@@ -640,9 +759,9 @@ private func writeJsonValue(sb: &StringBuilder, val: &const JsonValue, pretty: b
             }
             sb.pushByte(93); // ']'
         }
-        case JsonKind.Object: {
+        case JsonTag.Object: {
             const obj = val.asObject();
-            if (obj->isEmpty()) {
+            if (obj == nullptr || obj->isEmpty()) {
                 sb.writeStr("{}");
                 return;
             }
@@ -684,6 +803,80 @@ public func stringifyPretty(val: &const JsonValue, indent: usize = 2) -> string 
 // Comptime reflection serialization: toJson[T] / fromJson[T]
 // ============================================================================
 
+private comptime func isJsonOptionalType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                if (T == optional[retInfo.elemType.value()]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+private comptime func jsonOptionalElemType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                if (T == optional[retInfo.elemType.value()]) {
+                    return retInfo.elemType.value();
+                }
+            }
+        }
+    }
+    return void;
+}
+
+private comptime func isJsonListType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asSlice" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.Slice && retInfo.elemType.hasValue()) {
+                if (T == List[retInfo.elemType.value()]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+private comptime func jsonListElemType(T: type) -> type {
+    const info = typeInfo(T);
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asSlice" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.Slice && retInfo.elemType.hasValue()) {
+                if (T == List[retInfo.elemType.value()]) {
+                    return retInfo.elemType.value();
+                }
+            }
+        }
+    }
+    return void;
+}
+
 template[T: type]
 public func toJson(value: &const T) -> JsonValue {
     comptime const info = typeInfo(T);
@@ -692,13 +885,36 @@ public func toJson(value: &const T) -> JsonValue {
     } elif (info.kind == TypeKind.Int) ${
         return JsonValue.fromInt(cast[i64](value));
     } elif (info.kind == TypeKind.UInt) ${
-        return JsonValue.fromInt(cast[i64](value));
+        return JsonValue.fromUInt(cast[u64](value));
     } elif (info.kind == TypeKind.Float) ${
         return JsonValue.fromFloat(cast[f64](value));
     } elif (info.kind == TypeKind.String) ${
         return JsonValue.fromString(value);
     } elif (info.kind == TypeKind.Enum) ${
-        return JsonValue.fromInt(cast[i64](value));
+        comptime if (info.variants.len() > 0 && !info.variants[0].discriminant.isSigned) ${
+            return JsonValue.fromUInt(cast[u64](value));
+        } else ${
+            return JsonValue.fromInt(cast[i64](value));
+        }
+    } elif (info.kind == TypeKind.Array || info.kind == TypeKind.Slice || info.kind == TypeKind.MutSlice) ${
+        var arr = JsonValue.array();
+        const n = value.len();
+        for (var i: usize = 0; i < n; i += 1) {
+            arr.push(toJson(value.getUnchecked(i)));
+        }
+        return arr;
+    } elif (isJsonOptionalType(T)) ${
+        if (!value.hasValue()) {
+            return JsonValue.null();
+        }
+        return toJson(value.value());
+    } elif (isJsonListType(T)) ${
+        var arr = JsonValue.array();
+        const n = value.len();
+        for (var i: usize = 0; i < n; i += 1) {
+            arr.push(toJson(value[i]));
+        }
+        return arr;
     } elif (info.kind == TypeKind.Struct) ${
         var obj = JsonValue.object();
         comptime for (f in typeInfo(T).fields) {
@@ -706,7 +922,7 @@ public func toJson(value: &const T) -> JsonValue {
         }
         return obj;
     } else ${
-        return JsonValue.null();
+        compileError("toJson does not support this type");
     }
 }
 
@@ -717,13 +933,83 @@ public func toJsonString(value: &const T) -> string {
 }
 
 template[FT: type]
-private func fromJsonFieldInto(val: &const JsonValue, dst: *FT) -> Result[tuple[], JsonError] {
+private func fromJsonFieldIntoAt(val: &const JsonValue, rawBase: *u8, offset: usize) -> Result[tuple[], JsonError] {
     var r = fromJson[FT](val);
     if (r.isErr()) {
         return Result[tuple[], JsonError].err(r.takeError());
     }
+    const dst = ptrCast[*FT](rawBase.byteOffset(cast[isize](offset)));
     _ = new[dst] FT(r.take());
     return Result[tuple[], JsonError].ok(());
+}
+
+template[FT: type]
+private func dropJsonFieldAt(rawBase: *u8, offset: usize) -> void {
+    const dst = ptrCast[*FT](rawBase.byteOffset(cast[isize](offset)));
+    dst->__deinit__();
+}
+
+template[T: type, Elem: type]
+private func fromJsonArrayImpl(val: &const JsonValue) -> Result[T, JsonError] {
+    comptime const Len = typeInfo(T).arrayLen.value();
+    const arr = val.asArray();
+    if (arr == nullptr) {
+        return Result[T, JsonError].err(JsonError("expected JSON array"));
+    }
+    if (arr->len() != Len) {
+        return Result[T, JsonError].err(JsonError("JSON array length mismatch for fixed array"));
+    }
+    var slot = MaybeUninit[T].uninit();
+    const base = ptrCast[*Elem](slot.asMutPtr());
+    var initCount: usize = 0;
+    var errOpt = optional[JsonError]();
+    for (var i: usize = 0; i < Len; i += 1) {
+        var itemRes = fromJson[Elem]((*arr)[i]);
+        if (itemRes.isErr()) {
+            errOpt = optional[JsonError](itemRes.takeError());
+            break;
+        }
+        _ = new[base.add(cast[isize](i))] Elem(itemRes.take());
+        initCount += 1;
+    }
+    if (errOpt.hasValue()) {
+        var j = initCount;
+        while (j > 0) {
+            j -= 1;
+            base.add(cast[isize](j))->__deinit__();
+        }
+        return Result[T, JsonError].err(errOpt.take());
+    }
+    return Result[T, JsonError].ok(move(slot).assumeInit());
+}
+
+template[Elem: type]
+private func fromJsonOptionalImpl(val: &const JsonValue) -> Result[optional[Elem], JsonError] {
+    if (val.isNull()) {
+        return Result[optional[Elem], JsonError].ok(optional[Elem]());
+    }
+    var inner = fromJson[Elem](val);
+    if (inner.isErr()) {
+        return Result[optional[Elem], JsonError].err(inner.takeError());
+    }
+    return Result[optional[Elem], JsonError].ok(optional[Elem](inner.take()));
+}
+
+template[Elem: type]
+private func fromJsonListImpl(val: &const JsonValue) -> Result[List[Elem], JsonError] {
+    const arr = val.asArray();
+    if (arr == nullptr) {
+        return Result[List[Elem], JsonError].err(JsonError("expected JSON array for List"));
+    }
+    var out = List[Elem].withCapacity(arr->len());
+    for (var i: usize = 0; i < arr->len(); i += 1) {
+        var itemRes = fromJson[Elem]((*arr)[i]);
+        if (itemRes.isErr()) {
+            return Result[List[Elem], JsonError].err(itemRes.takeError());
+        }
+        out.push(itemRes.take());
+    }
+    return Result[List[Elem], JsonError].ok(move(out));
 }
 
 template[T: type]
@@ -735,35 +1021,88 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
         return Result[T, JsonError].ok(b.value());
     } elif (info.kind == TypeKind.Int) ${
         const iv = val.asI64();
-        if (!iv.hasValue()) { return Result[T, JsonError].err(JsonError("expected JSON integer")); }
-        return Result[T, JsonError].ok(cast[T](iv.value()));
+        if (!iv.hasValue()) { return Result[T, JsonError].err(JsonError("expected exact JSON integer")); }
+        const v = iv.value();
+        comptime if (T != i64) ${
+            if (v < cast[i64](T.MIN) || v > cast[i64](T.MAX)) {
+                return Result[T, JsonError].err(JsonError("JSON integer out of range for target type"));
+            }
+            return Result[T, JsonError].ok(cast[T](v));
+        } else ${
+            return Result[T, JsonError].ok(v);
+        }
     } elif (info.kind == TypeKind.UInt) ${
-        const iv = val.asI64();
-        if (!iv.hasValue() || iv.value() < 0) { return Result[T, JsonError].err(JsonError("expected non-negative JSON integer")); }
-        return Result[T, JsonError].ok(cast[T](iv.value()));
+        const uv = val.asU64();
+        if (!uv.hasValue()) { return Result[T, JsonError].err(JsonError("expected non-negative exact JSON integer")); }
+        const v = uv.value();
+        comptime if (T != u64) ${
+            if (v > cast[u64](T.MAX)) {
+                return Result[T, JsonError].err(JsonError("JSON unsigned integer out of range for target type"));
+            }
+            return Result[T, JsonError].ok(cast[T](v));
+        } else ${
+            return Result[T, JsonError].ok(v);
+        }
     } elif (info.kind == TypeKind.Float) ${
         const fv = val.asF64();
         if (!fv.hasValue()) { return Result[T, JsonError].err(JsonError("expected JSON number")); }
-        return Result[T, JsonError].ok(cast[T](fv.value()));
+        comptime if (T == f64) ${
+            return Result[T, JsonError].ok(fv.value());
+        } else ${
+            return Result[T, JsonError].ok(cast[T](fv.value()));
+        }
     } elif (info.kind == TypeKind.String) ${
         const sp = val.asString();
         if (sp == nullptr) { return Result[T, JsonError].err(JsonError("expected JSON string")); }
         return Result[T, JsonError].ok(*sp);
+    } elif (info.kind == TypeKind.Enum) ${
+        comptime if (info.variants.len() > 0 && !info.variants[0].discriminant.isSigned) ${
+            const uv = val.asU64();
+            if (!uv.hasValue()) { return Result[T, JsonError].err(JsonError("expected unsigned integer for enum")); }
+            const target = uv.value();
+            comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
+                comptime const v = info.variants[i];
+                if (target == comptime(v.discriminant.unsignedVal)) {
+                    return Result[T, JsonError].ok(T.$#(v.name));
+                }
+            }
+            return Result[T, JsonError].err(JsonError("unknown enum discriminant"));
+        } else ${
+            const iv = val.asI64();
+            if (!iv.hasValue()) { return Result[T, JsonError].err(JsonError("expected integer for enum")); }
+            const target = iv.value();
+            comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
+                comptime const v = info.variants[i];
+                if (target == comptime(v.discriminant.signedVal)) {
+                    return Result[T, JsonError].ok(T.$#(v.name));
+                }
+            }
+            return Result[T, JsonError].err(JsonError("unknown enum discriminant"));
+        }
+    } elif (info.kind == TypeKind.Array) ${
+        return fromJsonArrayImpl[T, $(info.elemType.value())](val);
+    } elif (isJsonOptionalType(T)) ${
+        return fromJsonOptionalImpl[$(jsonOptionalElemType(T))](val);
+    } elif (isJsonListType(T)) ${
+        return fromJsonListImpl[$(jsonListElemType(T))](val);
     } elif (info.kind == TypeKind.Struct) ${
+        comptime if (info.isPacked) ${
+            compileError("fromJson does not support #[packed] structs");
+        }
         if (!val.isObject()) {
             return Result[T, JsonError].err(JsonError("expected JSON object for struct"));
         }
         var slot = MaybeUninit[T].uninit();
-        const dst: &T = slot.assumeInitMut();
+        const rawBase = ptrCast[*u8](slot.asMutPtr());
         var errOpt = optional[JsonError]();
         var initCount: usize = 0;
         comptime for (f in typeInfo(T).fields) {
             if (!errOpt.hasValue()) {
-                const fieldPtr = val.get(comptime(f.name));
-                if (fieldPtr == nullptr) {
+                const jsonField = val.get(comptime(f.name));
+                if (jsonField == nullptr) {
                     errOpt = optional[JsonError](JsonError("missing JSON field '" + comptime(f.name) + "'"));
                 } else {
-                    var fRes = fromJsonFieldInto(*fieldPtr, std.builtin.addrOf(dst.$#(f)));
+                    var fRes = fromJsonFieldIntoAt[$(f.fieldType)](*jsonField, rawBase, comptime(f.offset.value()));
                     if (fRes.isErr()) {
                         errOpt = optional[JsonError](fRes.takeError());
                     } else {
@@ -776,7 +1115,7 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
             var curIdx: usize = 0;
             comptime for (f in typeInfo(T).fields) {
                 if (curIdx < initCount) {
-                    dst.$#(f).__deinit__();
+                    dropJsonFieldAt[$(f.fieldType)](rawBase, comptime(f.offset.value()));
                 }
                 curIdx += 1;
             }

@@ -4,13 +4,16 @@
 // Synchronous Generator runtime helpers for std.iter
 // ============================================================================
 
-uint8_t __ink_generator_sync_next(void* Frame, const void* DispatchRaw, void* Out)
+uint8_t __ink_generator_sync_next(void* Frame, const InkGeneratorDispatch* Dispatch, void* Out)
 {
-    if (Frame == NULL || DispatchRaw == NULL)
+    if (Frame == NULL || Dispatch == NULL)
     {
         return INK_GEN_EXHAUSTED;
     }
-    const InkGeneratorDispatch* Dispatch = (const InkGeneratorDispatch*)DispatchRaw;
+    if (Dispatch->set_active == NULL || Dispatch->resume == NULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     InkDriverRecord* Saved = inkTaskGetCurrentDriver();
     inkTaskSetCurrentDriver(NULL);
     Dispatch->set_active(Frame, 1U);
@@ -20,18 +23,14 @@ uint8_t __ink_generator_sync_next(void* Frame, const void* DispatchRaw, void* Ou
     return Status;
 }
 
-void __ink_generator_destroy(void* Frame, const void* DispatchRaw)
+void __ink_generator_destroy(void* Frame, const InkGeneratorDispatch* Dispatch)
 {
-    if (Frame == NULL || DispatchRaw == NULL)
+    if (Frame == NULL || Dispatch == NULL)
     {
         return;
     }
-    const InkGeneratorDispatch* Dispatch = (const InkGeneratorDispatch*)DispatchRaw;
     if (Dispatch->destroy != NULL)
     {
-        InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-        inkTaskSetCurrentDriver(NULL);
-        Dispatch->destroy(Frame);
-        inkTaskSetCurrentDriver(Saved);
+        inkInvokeOutsideDriver(Dispatch->destroy, Frame);
     }
 }

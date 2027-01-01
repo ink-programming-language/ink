@@ -1,6 +1,6 @@
 // std.fmt.strconv — Strict integer, floating-point, and boolean parsing and radix formatting.
 
-from std.core import Error, Result, fromUtf8Lossy;
+from std.core import Error, Result, fromUtf8;
 from std.core.util import formatSignedRadixBytes, formatUnsignedRadixBytes;
 
 #[abi("C"), linkImport("__ink_parse_f32")]
@@ -90,6 +90,16 @@ private func decodeDigit(b: u8, radix: u32) -> optional[u32] {
     return optional[u32]();
 }
 
+private func remainingDigitsValid(bytes: slice[u8], start: usize, radix: u32) -> bool {
+    const n = bytes.len();
+    for (var i = start; i < n; i += 1) {
+        if (!decodeDigit(bytes[i], radix).hasValue()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntError] {
     if (radix < 2 || radix > 36) {
         return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidRadix));
@@ -117,6 +127,10 @@ public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntE
         }
         const d: u64 = cast[u64](dOpt.value());
         if (acc > maxDiv || (acc == maxDiv && d > maxRem)) {
+            // Ensure InvalidDigit takes precedence over PosOverflow if later bytes are invalid.
+            if (!remainingDigitsValid(bytes, i + 1, radix)) {
+                return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidDigit));
+            }
             return Result[u64, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow));
         }
         acc = acc * base + d;
@@ -157,6 +171,9 @@ public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntE
         }
         const d: u64 = cast[u64](dOpt.value());
         if (acc > maxDiv || (acc == maxDiv && d > maxRem)) {
+            if (!remainingDigitsValid(bytes, i + 1, radix)) {
+                return Result[i64, ParseIntError].err(ParseIntError(ParseIntErrorKind.InvalidDigit));
+            }
             if (neg) {
                 return Result[i64, ParseIntError].err(ParseIntError(ParseIntErrorKind.NegOverflow));
             }
@@ -174,73 +191,32 @@ public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntE
     return Result[i64, ParseIntError].ok(cast[i64](acc));
 }
 
-public func parseI8(s: &const string, radix: u32 = 10) -> Result[i8, ParseIntError] {
-    var r = parseI64(s, radix);
-    if (r.isErr()) { return Result[i8, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[i64](i8.MAX)) { return Result[i8, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    if (v < cast[i64](i8.MIN)) { return Result[i8, ParseIntError].err(ParseIntError(ParseIntErrorKind.NegOverflow)); }
-    return Result[i8, ParseIntError].ok(cast[i8](v));
+template[T: type] where (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt)
+public func parseInt(s: &const string, radix: u32 = 10) -> Result[T, ParseIntError] {
+    comptime if (typeInfo(T).kind == TypeKind.Int) ${
+        var r = parseI64(s, radix);
+        if (r.isErr()) { return Result[T, ParseIntError].err(r.takeError()); }
+        const v = r.value();
+        if (v > cast[i64](T.MAX)) { return Result[T, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
+        if (v < cast[i64](T.MIN)) { return Result[T, ParseIntError].err(ParseIntError(ParseIntErrorKind.NegOverflow)); }
+        return Result[T, ParseIntError].ok(cast[T](v));
+    } else ${
+        var r = parseU64(s, radix);
+        if (r.isErr()) { return Result[T, ParseIntError].err(r.takeError()); }
+        const v = r.value();
+        if (v > cast[u64](T.MAX)) { return Result[T, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
+        return Result[T, ParseIntError].ok(cast[T](v));
+    }
 }
 
-public func parseI16(s: &const string, radix: u32 = 10) -> Result[i16, ParseIntError] {
-    var r = parseI64(s, radix);
-    if (r.isErr()) { return Result[i16, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[i64](i16.MAX)) { return Result[i16, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    if (v < cast[i64](i16.MIN)) { return Result[i16, ParseIntError].err(ParseIntError(ParseIntErrorKind.NegOverflow)); }
-    return Result[i16, ParseIntError].ok(cast[i16](v));
-}
-
-public func parseI32(s: &const string, radix: u32 = 10) -> Result[i32, ParseIntError] {
-    var r = parseI64(s, radix);
-    if (r.isErr()) { return Result[i32, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[i64](i32.MAX)) { return Result[i32, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    if (v < cast[i64](i32.MIN)) { return Result[i32, ParseIntError].err(ParseIntError(ParseIntErrorKind.NegOverflow)); }
-    return Result[i32, ParseIntError].ok(cast[i32](v));
-}
-
-public func parseIsize(s: &const string, radix: u32 = 10) -> Result[isize, ParseIntError] {
-    var r = parseI64(s, radix);
-    if (r.isErr()) { return Result[isize, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[i64](isize.MAX)) { return Result[isize, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    if (v < cast[i64](isize.MIN)) { return Result[isize, ParseIntError].err(ParseIntError(ParseIntErrorKind.NegOverflow)); }
-    return Result[isize, ParseIntError].ok(cast[isize](v));
-}
-
-public func parseU8(s: &const string, radix: u32 = 10) -> Result[u8, ParseIntError] {
-    var r = parseU64(s, radix);
-    if (r.isErr()) { return Result[u8, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[u64](u8.MAX)) { return Result[u8, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    return Result[u8, ParseIntError].ok(cast[u8](v));
-}
-
-public func parseU16(s: &const string, radix: u32 = 10) -> Result[u16, ParseIntError] {
-    var r = parseU64(s, radix);
-    if (r.isErr()) { return Result[u16, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[u64](u16.MAX)) { return Result[u16, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    return Result[u16, ParseIntError].ok(cast[u16](v));
-}
-
-public func parseU32(s: &const string, radix: u32 = 10) -> Result[u32, ParseIntError] {
-    var r = parseU64(s, radix);
-    if (r.isErr()) { return Result[u32, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[u64](u32.MAX)) { return Result[u32, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    return Result[u32, ParseIntError].ok(cast[u32](v));
-}
-
-public func parseUsize(s: &const string, radix: u32 = 10) -> Result[usize, ParseIntError] {
-    var r = parseU64(s, radix);
-    if (r.isErr()) { return Result[usize, ParseIntError].err(r.takeError()); }
-    const v = r.value();
-    if (v > cast[u64](usize.MAX)) { return Result[usize, ParseIntError].err(ParseIntError(ParseIntErrorKind.PosOverflow)); }
-    return Result[usize, ParseIntError].ok(cast[usize](v));
-}
+public func parseI8(s: &const string, radix: u32 = 10) -> Result[i8, ParseIntError] { return parseInt[i8](s, radix); }
+public func parseI16(s: &const string, radix: u32 = 10) -> Result[i16, ParseIntError] { return parseInt[i16](s, radix); }
+public func parseI32(s: &const string, radix: u32 = 10) -> Result[i32, ParseIntError] { return parseInt[i32](s, radix); }
+public func parseIsize(s: &const string, radix: u32 = 10) -> Result[isize, ParseIntError] { return parseInt[isize](s, radix); }
+public func parseU8(s: &const string, radix: u32 = 10) -> Result[u8, ParseIntError] { return parseInt[u8](s, radix); }
+public func parseU16(s: &const string, radix: u32 = 10) -> Result[u16, ParseIntError] { return parseInt[u16](s, radix); }
+public func parseU32(s: &const string, radix: u32 = 10) -> Result[u32, ParseIntError] { return parseInt[u32](s, radix); }
+public func parseUsize(s: &const string, radix: u32 = 10) -> Result[usize, ParseIntError] { return parseInt[usize](s, radix); }
 
 public func parseF64(s: &const string) -> Result[f64, ParseFloatError] {
     const b = s.bytes();
@@ -278,7 +254,8 @@ public func formatUIntRadix(value: u64, radix: u32, uppercase: bool = false) -> 
     const out: mut_slice[u8] = buf;
     const start = formatUnsignedRadixBytes(value, radix, uppercase, out);
     const view: slice[u8] = buf;
-    return fromUtf8Lossy(view[start..65]);
+    var r = fromUtf8(view[start..65]);
+    return r.take();
 }
 
 public func formatIntRadix(value: i64, radix: u32, uppercase: bool = false) -> string {
@@ -289,7 +266,8 @@ public func formatIntRadix(value: i64, radix: u32, uppercase: bool = false) -> s
     const out: mut_slice[u8] = buf;
     const start = formatSignedRadixBytes(value, radix, uppercase, out);
     const view: slice[u8] = buf;
-    return fromUtf8Lossy(view[start..66]);
+    var r = fromUtf8(view[start..66]);
+    return r.take();
 }
 
 public func formatHex(value: u64) -> string {

@@ -50,15 +50,16 @@ void __ink_completion_source_release(void* StateRaw)
         return;
     }
     osLockAcquire(&S->Lock);
+    if (S->RefCount == 0U)
+    {
+        osLockRelease(&S->Lock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     const size_t Left = --S->RefCount;
     osLockRelease(&S->Lock);
     if (Left == 0U)
     {
-        if (S->ObserverWake != NULL)
-        {
-            __ink_wait_token_release(S->ObserverWake);
-            S->ObserverWake = NULL;
-        }
+        inkWakeRelease(&S->ObserverWake);
         inkOwnedSlotDropAndFree(&S->ResultSlot, S->ResultSize, S->ResultAlign, S->ResultDrop, S->ResultInitialized);
         osLockDestroy(&S->Lock);
         free(S);
@@ -68,6 +69,10 @@ void __ink_completion_source_release(void* StateRaw)
 uint8_t __ink_completion_source_try_acquire_publish(void* StateRaw, void** OutSlot)
 {
     InkCompletionState* S = (InkCompletionState*)StateRaw;
+    if (S == NULL)
+    {
+        return 0U;
+    }
     osLockAcquire(&S->Lock);
     if (S->Stage == INK_COMP_WAITING || S->Stage == INK_COMP_CANCELLING)
     {
@@ -86,7 +91,16 @@ uint8_t __ink_completion_source_try_acquire_publish(void* StateRaw, void** OutSl
 void __ink_completion_source_finish_publish(void* StateRaw)
 {
     InkCompletionState* S = (InkCompletionState*)StateRaw;
+    if (S == NULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     osLockAcquire(&S->Lock);
+    if (S->Stage != INK_COMP_PUBLISHING)
+    {
+        osLockRelease(&S->Lock);
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     if (S->ResultSize > 0U)
     {
         S->ResultInitialized = 1U;
@@ -95,7 +109,7 @@ void __ink_completion_source_finish_publish(void* StateRaw)
     InkWakeRecord* W = S->ObserverWake;
     if (W != NULL)
     {
-        __ink_wait_token_retain(W);
+        W = (InkWakeRecord*)__ink_wait_token_retain(W);
     }
     osLockRelease(&S->Lock);
     if (W != NULL)
@@ -108,15 +122,18 @@ void __ink_completion_source_finish_publish(void* StateRaw)
 void __ink_completion_source_confirm_stopped(void* StateRaw)
 {
     InkCompletionState* S = (InkCompletionState*)StateRaw;
+    if (S == NULL)
+    {
+        return;
+    }
     osLockAcquire(&S->Lock);
     InkWakeRecord* W = NULL;
     if (S->Stage == INK_COMP_CANCELLING)
     {
         S->Stage = INK_COMP_STOPPED;
-        W = S->ObserverWake;
-        if (W != NULL)
+        if (S->ObserverWake != NULL)
         {
-            __ink_wait_token_retain(W);
+            W = (InkWakeRecord*)__ink_wait_token_retain(S->ObserverWake);
         }
     }
     osLockRelease(&S->Lock);
@@ -140,6 +157,12 @@ typedef struct InkCallbackFrame
         uint8_t CancelInvoked;
 } InkCallbackFrame;
 
+static void replaceObserverWakeLocked(InkCompletionState* S, void* NewWakeToken, InkWakeRecord** OutOldWake)
+{
+    *OutOldWake = S->ObserverWake;
+    S->ObserverWake = (InkWakeRecord*)NewWakeToken;
+}
+
 static uint8_t callbackPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
 {
     InkCallbackFrame* F = (InkCallbackFrame*)FrameRaw;
@@ -151,9 +174,12 @@ static uint8_t callbackPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out
             return INK_POLL_CANCELLED;
         }
         F->Started = 1U;
+        void* NewWake = __ink_wait_token_retain(Ctx->wake_token);
+        InkWakeRecord* OldWake = NULL;
         osLockAcquire(&S->Lock);
-        S->ObserverWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+        replaceObserverWakeLocked(S, NewWake, &OldWake);
         osLockRelease(&S->Lock);
+        inkWakeRelease(&OldWake);
 
         void* SrcRef = __ink_completion_source_retain(S);
         InkDriverRecord* Saved = inkTaskGetCurrentDriver();
@@ -167,6 +193,8 @@ static uint8_t callbackPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out
         bool NeedCancelCall = false;
         void (*CancelFnLocal)(void*) = NULL;
         void* CancelCtxLocal = NULL;
+        void* NewWake = __ink_wait_token_retain(Ctx->wake_token);
+        InkWakeRecord* OldWake = NULL;
 
         osLockAcquire(&S->Lock);
         if (S->Stage == INK_COMP_WAITING)
@@ -180,19 +208,13 @@ static uint8_t callbackPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out
                 CancelCtxLocal = F->CancelCtx;
             }
         }
-        if (S->ObserverWake != NULL)
-        {
-            __ink_wait_token_release(S->ObserverWake);
-        }
-        S->ObserverWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+        replaceObserverWakeLocked(S, NewWake, &OldWake);
         osLockRelease(&S->Lock);
+        inkWakeRelease(&OldWake);
 
         if (NeedCancelCall)
         {
-            InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-            inkTaskSetCurrentDriver(NULL);
-            CancelFnLocal(CancelCtxLocal);
-            inkTaskSetCurrentDriver(Saved);
+            inkInvokeOutsideDriver(CancelFnLocal, CancelCtxLocal);
         }
 
         osLockAcquire(&S->Lock);
@@ -200,20 +222,15 @@ static uint8_t callbackPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out
         if (After == INK_COMP_PUBLISHED || After == INK_COMP_STOPPED)
         {
             S->Stage = INK_COMP_CLOSED;
-            if (S->ObserverWake != NULL)
-            {
-                __ink_wait_token_release(S->ObserverWake);
-                S->ObserverWake = NULL;
-            }
+            OldWake = S->ObserverWake;
+            S->ObserverWake = NULL;
             const bool DropVal = (S->ResultInitialized != 0U);
             S->ResultInitialized = 0U;
             osLockRelease(&S->Lock);
+            inkWakeRelease(&OldWake);
             if (DropVal && S->ResultDrop != NULL && S->ResultSlot != NULL)
             {
-                InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-                inkTaskSetCurrentDriver(NULL);
-                S->ResultDrop(S->ResultSlot);
-                inkTaskSetCurrentDriver(Saved);
+                inkInvokeOutsideDriver(S->ResultDrop, S->ResultSlot);
             }
             return INK_POLL_CANCELLED;
         }
@@ -221,29 +238,30 @@ static uint8_t callbackPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out
         return INK_POLL_PENDING;
     }
 
+    void* NewWake = __ink_wait_token_retain(Ctx->wake_token);
+    InkWakeRecord* OldWake = NULL;
     osLockAcquire(&S->Lock);
     if (S->Stage == INK_COMP_PUBLISHED)
     {
         S->Stage = INK_COMP_CLOSED;
-        if (S->ObserverWake != NULL)
-        {
-            __ink_wait_token_release(S->ObserverWake);
-            S->ObserverWake = NULL;
-        }
+        OldWake = S->ObserverWake;
+        S->ObserverWake = NULL;
         if (S->ResultSize > 0U && Out != NULL && S->ResultSlot != NULL)
         {
             memcpy(Out, S->ResultSlot, S->ResultSize);
             S->ResultInitialized = 0U;
         }
         osLockRelease(&S->Lock);
+        inkWakeRelease(&OldWake);
+        if (NewWake != NULL)
+        {
+            __ink_wait_token_release(NewWake);
+        }
         return INK_POLL_READY;
     }
-    if (S->ObserverWake != NULL)
-    {
-        __ink_wait_token_release(S->ObserverWake);
-    }
-    S->ObserverWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
+    replaceObserverWakeLocked(S, NewWake, &OldWake);
     osLockRelease(&S->Lock);
+    inkWakeRelease(&OldWake);
     return INK_POLL_PENDING;
 }
 
@@ -252,17 +270,11 @@ static void callbackDestroy(void* FrameRaw)
     InkCallbackFrame* F = (InkCallbackFrame*)FrameRaw;
     if (F->CancelDrop != NULL && F->CancelCtx != NULL)
     {
-        InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-        inkTaskSetCurrentDriver(NULL);
-        F->CancelDrop(F->CancelCtx);
-        inkTaskSetCurrentDriver(Saved);
+        inkInvokeOutsideDriver(F->CancelDrop, F->CancelCtx);
     }
     if (F->StartDrop != NULL && F->StartCtx != NULL)
     {
-        InkDriverRecord* Saved = inkTaskGetCurrentDriver();
-        inkTaskSetCurrentDriver(NULL);
-        F->StartDrop(F->StartCtx);
-        inkTaskSetCurrentDriver(Saved);
+        inkInvokeOutsideDriver(F->StartDrop, F->StartCtx);
     }
     if (F->Shared != NULL)
     {
@@ -273,14 +285,18 @@ static void callbackDestroy(void* FrameRaw)
 
 static const InkTaskDispatch CallbackDispatch = {callbackPoll, callbackDestroy};
 
-void __ink_callback_task_create(void* StartCtx, void (*StartTrampoline)(void*, void*, void**, void (**)(void*), void (**)(void*)), void (*StartDrop)(void*), size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*), void** OutFrame, const void** OutDispatch)
+void __ink_callback_task_create(void* StartCtx, void (*StartTrampoline)(void*, void*, void**, void (**)(void*), void (**)(void*)), void (*StartDrop)(void*), size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*), void** OutFrame, const InkTaskDispatch** OutDispatch)
 {
+    if (StartTrampoline == NULL || OutFrame == NULL || OutDispatch == NULL)
+    {
+        __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
+    }
     InkCompletionState* S = (InkCompletionState*)inkRtAlloc(sizeof(InkCompletionState));
     osLockInit(&S->Lock);
     S->RefCount = 1U;
     S->Stage = INK_COMP_WAITING;
     S->ResultSize = ResultSize;
-    S->ResultAlign = ResultAlign == 0U ? 1U : ResultAlign;
+    S->ResultAlign = inkNormalizeAlign(ResultAlign);
     S->ResultDrop = ResultDrop;
     if (ResultSize > 0U)
     {

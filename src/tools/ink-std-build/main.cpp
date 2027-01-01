@@ -401,10 +401,6 @@ int main(int Argc, char** Argv)
                                 {
                                     Req.BootstrapMode = DriverBootstrapMode::BuildingCore;
                                 }
-                                else if (Spec.BootstrapMode == "std-concurrency")
-                                {
-                                    Req.BootstrapMode = DriverBootstrapMode::BuildingStdConcurrency;
-                                }
                                 else if (Spec.BootstrapMode == "no-core")
                                 {
                                     Req.BootstrapMode = DriverBootstrapMode::NoCore;

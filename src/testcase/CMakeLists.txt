@@ -138,11 +138,8 @@ endif()
 
 # Attach the remaining toolchain sources after each independent client has claimed its test file.
 add_executable(ink_runtime_tests ${INK_RUNTIME_TEST_SOURCES})
-target_link_libraries(ink_runtime_tests PRIVATE ink::runtime ink::core GTest::gtest_main)
+target_link_libraries(ink_runtime_tests PRIVATE ink::runtime_host ink::core GTest::gtest_main)
 ink_configure_cxx_target(ink_runtime_tests)
-if(MSVC)
-    target_link_options(ink_runtime_tests PRIVATE /IGNORE:4098)
-endif()
 
 add_executable(ink_toolchain_tests)
 add_executable(ink_test_timeout_child toolchain/timeout_child.cpp)
@@ -220,9 +217,6 @@ add_executable(ink_loader_tests "${INK_LOADER_TEST_SOURCE}")
 target_link_libraries(ink_loader_tests PRIVATE ink::loader ink::codegen ink::driver_options GTest::gtest_main)
 target_compile_definitions(ink_loader_tests PRIVATE "INK_REPO_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
 ink_configure_cxx_target(ink_loader_tests)
-if(MSVC)
-    target_link_options(ink_loader_tests PRIVATE /IGNORE:4098)
-endif()
 ink_register_tests(ink_loader_tests 60 COVERAGE)
 
 ink_add_toolchain_client_test(options ink::driver_options 30)

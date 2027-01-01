@@ -1,13 +1,32 @@
-// std.concurrency — Atomics, Mutex, LockedMutex, RwLock, Condvar, Semaphore, Barrier, Latch, Once/LazyLock, OS Threads, TLS, and sync Channels.
+// std.concurrency — RawMutex, Mutex[T], RawRwLock, RwLock[T], Condvar, Semaphore, Barrier, Latch, Once/OnceCell/LazyLock, OS Threads, TLS, sync Channels, and re-exported std.atomic primitives.
 
-from std.core import MaybeUninit;
+from std.core import MaybeUninit, Result;
+from std.atomic import Atomic as _Atomic, AtomicPtr as _AtomicPtr, MemoryOrder as _MemoryOrder, atomicThreadFence as _atomicThreadFence;
 from std.collections import Deque;
-from std.memory import Arc, Box;
-from std.time import Duration;
+from std.debug import panic;
+from std.io import IoError;
+from std.memory import Arc;
+from std.time import Duration, Instant;
 
-public enum MemoryOrder {
-    case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;
+// ============================================================================
+// Re-exports from std.atomic for convenience
+// ============================================================================
+
+public using MemoryOrder = _MemoryOrder;
+
+template[T: type]
+public using Atomic = _Atomic[T];
+
+template[T: type]
+public using AtomicPtr = _AtomicPtr[T];
+
+public func atomicThreadFence(order: MemoryOrder) -> void {
+    _atomicThreadFence(order);
 }
+
+// ============================================================================
+// Runtime C ABI bindings
+// ============================================================================
 
 #[abi("C"), linkImport("__ink_mutex_init")]
 private func rtMutexInit(raw: *u8) -> void;
@@ -83,6 +102,9 @@ private func rtThreadCurrentId() -> u64;
 #[abi("C"), linkImport("__ink_thread_yield")]
 private func rtThreadYield() -> void;
 
+#[abi("C"), linkImport("__ink_time_sleep_ns")]
+private func rtTimeSleepNs(nanos: u64) -> void;
+
 #[abi("C"), linkImport("__ink_tls_create")]
 private func rtTlsCreate() -> u64;
 
@@ -95,26 +117,18 @@ private func rtTlsGet(key: u64) -> *u8;
 #[abi("C"), linkImport("__ink_tls_set")]
 private func rtTlsSet(key: u64, val: *u8) -> void;
 
-template[T: type]
-private func __ink_atomic_load(ptr: *u8, order: MemoryOrder) -> T {}
-
-template[T: type]
-private func __ink_atomic_store(ptr: *u8, value: T, order: MemoryOrder) -> void {}
-
-template[T: type]
-private func __ink_atomic_exchange(ptr: *u8, value: T, order: MemoryOrder) -> T {}
-
-template[T: type]
-private func __ink_atomic_compare_exchange(ptr: *u8, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] {}
-
-private func __ink_atomic_fence(order: MemoryOrder) -> void {}
+comptime {
+    if (typeInfo(array[u64, 20]).size.value() != 160 || typeInfo(array[u64, 20]).align.value() != 8) {
+        compileError("RawMutex inline storage ABI mismatch: expected 160 bytes with 8-byte alignment");
+    }
+}
 
 // ============================================================================
-// Raw Mutex & MutexGuard
+// RawMutex & RawMutexGuard — Unwrapped OS mutex primitive
 // ============================================================================
 
 #[noncopyable, nonmovable]
-public struct Mutex {
+public struct RawMutex {
     // 160 bytes, 8-byte aligned inline storage matching INK_MUTEX_STORAGE_BYTES / INK_MUTEX_STORAGE_ALIGN.
     #[mutable]
     private var storage: array[u64, 20];
@@ -124,18 +138,18 @@ public struct Mutex {
         rtMutexInit(ptrCast[*u8](addrOf(self.storage)));
     }
 
-    public func lock(&const self) -> MutexGuard {
+    public func lock(&const self) -> RawMutexGuard {
         const raw = ptrCast[*u8](addrOf(self.storage));
         rtMutexLock(raw);
-        return MutexGuard(raw);
+        return RawMutexGuard(raw);
     }
 
-    public func tryLock(&const self) -> optional[MutexGuard] {
+    public func tryLock(&const self) -> optional[RawMutexGuard] {
         const raw = ptrCast[*u8](addrOf(self.storage));
         if (rtMutexTryLock(raw)) {
-            return optional[MutexGuard](MutexGuard(raw));
+            return optional[RawMutexGuard](RawMutexGuard(raw));
         }
-        return optional[MutexGuard]();
+        return optional[RawMutexGuard]();
     }
 
     public func __deinit__(&self) -> void {
@@ -144,7 +158,7 @@ public struct Mutex {
 }
 
 #[noncopyable]
-public struct MutexGuard {
+public struct RawMutexGuard {
     private var raw: *u8;
 
     private func __construct__(&self, raw: *u8) -> void {
@@ -175,187 +189,16 @@ public struct MutexGuard {
 }
 
 // ============================================================================
-// Atomic[T], AtomicPtr[T], and memory fence
-// ============================================================================
-
-public func atomicThreadFence(order: MemoryOrder) -> void {
-    __ink_atomic_fence(order);
-}
-
-private func defaultFailureOrder(success: MemoryOrder) -> MemoryOrder {
-    if (success == MemoryOrder.Release) {
-        return MemoryOrder.Relaxed;
-    }
-    if (success == MemoryOrder.AcqRel) {
-        return MemoryOrder.Acquire;
-    }
-    return success;
-}
-
-template[T: type] where (T == bool || typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt)
-#[noncopyable, nonmovable]
-public struct Atomic {
-    #[mutable]
-    private var value: T;
-
-    public func __construct__(&self, value: T) -> void {
-        self.value = value;
-    }
-
-    public func load(&const self, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-        return __ink_atomic_load[T](ptrCast[*u8](addrOf(self.value)), order);
-    }
-
-    public func store(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> void {
-        __ink_atomic_store[T](ptrCast[*u8](addrOf(self.value)), value, order);
-    }
-
-    public func exchange(&const self, value: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-        return __ink_atomic_exchange[T](ptrCast[*u8](addrOf(self.value)), value, order);
-    }
-
-    public func compareExchange(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
-        const (ok, _) = self.compareExchangeObserved(expected, desired, order, defaultFailureOrder(order));
-        return ok;
-    }
-
-    public func compareExchange(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> bool {
-        const (ok, _) = self.compareExchangeObserved(expected, desired, success, failure);
-        return ok;
-    }
-
-    public func compareExchangeObserved(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, T] {
-        return self.compareExchangeObserved(expected, desired, order, defaultFailureOrder(order));
-    }
-
-    public func compareExchangeObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] {
-        return __ink_atomic_compare_exchange[T](ptrCast[*u8](addrOf(self.value)), expected, desired, success, failure);
-    }
-
-    comptime if (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt) ${
-        public func fetchAdd(&const self, delta: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = cur.wrappingAdd(delta);
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-
-        public func fetchSub(&const self, delta: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = cur.wrappingSub(delta);
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-
-        public func fetchAnd(&const self, mask: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = cur & mask;
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-
-        public func fetchOr(&const self, mask: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = cur | mask;
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-
-        public func fetchXor(&const self, mask: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = cur ^ mask;
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-
-        public func fetchMax(&const self, val: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = if (val > cur) val else cur;
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-
-        public func fetchMin(&const self, val: T, order: MemoryOrder = MemoryOrder.SeqCst) -> T {
-            var cur = self.load(MemoryOrder.Relaxed);
-            while (true) {
-                const next = if (val < cur) val else cur;
-                const (ok, observed) = self.compareExchangeObserved(cur, next, order, MemoryOrder.Relaxed);
-                if (ok) {
-                    return cur;
-                }
-                cur = observed;
-            }
-        }
-    }
-}
-
-template[T: type]
-#[noncopyable, nonmovable]
-public struct AtomicPtr {
-    private var bits: Atomic[usize];
-
-    public func __construct__(&self, ptr: *T = nullptr) -> void {
-        self.bits = Atomic[usize](ptrAddr(ptr));
-    }
-
-    public func load(&const self, order: MemoryOrder = MemoryOrder.SeqCst) -> *T {
-        return (*T).fromAddr(self.bits.load(order));
-    }
-
-    public func store(&const self, ptr: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> void {
-        self.bits.store(ptrAddr(ptr), order);
-    }
-
-    public func exchange(&const self, ptr: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> *T {
-        return (*T).fromAddr(self.bits.exchange(ptrAddr(ptr), order));
-    }
-
-    public func compareExchange(&const self, expected: *T, desired: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
-        return self.bits.compareExchange(ptrAddr(expected), ptrAddr(desired), order);
-    }
-}
-
-// ============================================================================
-// LockedMutex[T] — Data-owning Mutex with RAII guard access
+// Mutex[T] & MutexGuard[T] — Data-owning Mutex with RAII guard access
 // ============================================================================
 
 template[T: type]
 #[noncopyable]
-public struct LockedGuard {
-    private var guard: MutexGuard;
+public struct MutexGuard {
+    private var guard: RawMutexGuard;
     private var data: *T;
 
-    private func __construct__(&self, guard: MutexGuard, data: *T) -> void {
+    private func __construct__(&self, guard: RawMutexGuard, data: *T) -> void {
         self.guard = move(guard);
         self.data = data;
     }
@@ -376,36 +219,44 @@ public struct LockedGuard {
         return *self.data;
     }
 
-    public func rawGuard(&self) -> &MutexGuard {
+    public func rawGuard(&self) -> &RawMutexGuard {
         return self.guard;
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        swap(self.guard, other.guard);
+        swap(self.data, other.data);
     }
 }
 
 template[T: type]
 #[noncopyable, nonmovable]
-public struct LockedMutex {
-    private var mtx: Mutex;
+public struct Mutex {
+    private var mtx: RawMutex;
     #[mutable]
     private var data: T;
 
     comptime if (isMovable(T)) ${
         public func __construct__(&self, value: T) -> void {
-            self.mtx = Mutex();
+            self.mtx = RawMutex();
             self.data = move(value);
         }
     }
 
-    public func lock(&const self) -> LockedGuard[T] {
+    public func lock(&const self) -> MutexGuard[T] {
         var g = self.mtx.lock();
-        return LockedGuard[T](move(g), addrOf(self.data));
+        return MutexGuard[T](move(g), addrOf(self.data));
     }
 
-    public func tryLock(&const self) -> optional[LockedGuard[T]] {
+    public func tryLock(&const self) -> optional[MutexGuard[T]] {
         var g = self.mtx.tryLock();
         if (!g.hasValue()) {
-            return optional[LockedGuard[T]]();
+            return optional[MutexGuard[T]]();
         }
-        return optional[LockedGuard[T]](LockedGuard[T](g.take(), addrOf(self.data)));
+        return optional[MutexGuard[T]](MutexGuard[T](g.take(), addrOf(self.data)));
     }
 
     public func getMut(&self) -> &T {
@@ -423,6 +274,10 @@ public struct RawRwLock {
 
     public func __construct__(&self) -> void {
         self.handle = rtRwLockCreate();
+    }
+
+    func rawHandle(&const self) -> *u8 {
+        return self.handle;
     }
 
     public func readLock(&const self) -> void { rtRwLockReadLock(self.handle); }
@@ -507,51 +362,48 @@ public struct RwLockWriteGuard {
 template[T: type]
 #[noncopyable, nonmovable]
 public struct RwLock {
-    private var handle: *u8;
+    private var raw: RawRwLock;
     #[mutable]
     private var data: T;
 
     comptime if (isMovable(T)) ${
         public func __construct__(&self, value: T) -> void {
-            self.handle = rtRwLockCreate();
+            self.raw = RawRwLock();
             self.data = move(value);
         }
     }
 
     public func read(&const self) -> RwLockReadGuard[T] {
-        rtRwLockReadLock(self.handle);
-        return RwLockReadGuard[T](self.handle, addrOf(self.data));
+        self.raw.readLock();
+        return RwLockReadGuard[T](self.raw.rawHandle(), addrOf(self.data));
     }
 
     public func tryRead(&const self) -> optional[RwLockReadGuard[T]] {
-        if (!rtRwLockTryReadLock(self.handle)) {
+        if (!self.raw.tryReadLock()) {
             return optional[RwLockReadGuard[T]]();
         }
-        return optional[RwLockReadGuard[T]](RwLockReadGuard[T](self.handle, addrOf(self.data)));
+        return optional[RwLockReadGuard[T]](RwLockReadGuard[T](self.raw.rawHandle(), addrOf(self.data)));
     }
 
     public func write(&const self) -> RwLockWriteGuard[T] {
-        rtRwLockWriteLock(self.handle);
-        return RwLockWriteGuard[T](self.handle, addrOf(self.data));
+        self.raw.writeLock();
+        return RwLockWriteGuard[T](self.raw.rawHandle(), addrOf(self.data));
     }
 
     public func tryWrite(&const self) -> optional[RwLockWriteGuard[T]] {
-        if (!rtRwLockTryWriteLock(self.handle)) {
+        if (!self.raw.tryWriteLock()) {
             return optional[RwLockWriteGuard[T]]();
         }
-        return optional[RwLockWriteGuard[T]](RwLockWriteGuard[T](self.handle, addrOf(self.data)));
+        return optional[RwLockWriteGuard[T]](RwLockWriteGuard[T](self.raw.rawHandle(), addrOf(self.data)));
     }
 
-    public func __deinit__(&self) -> void {
-        if (self.handle != nullptr) {
-            rtRwLockDestroy(self.handle);
-            self.handle = nullptr;
-        }
+    public func getMut(&self) -> &T {
+        return self.data;
     }
 }
 
 // ============================================================================
-// Condvar — Condition variable paired with MutexGuard
+// Condvar — Condition variable paired with RawMutexGuard
 // ============================================================================
 
 #[noncopyable, nonmovable]
@@ -562,13 +414,17 @@ public struct Condvar {
         self.handle = rtCondvarCreate();
     }
 
-    public func wait(&const self, guard: &MutexGuard) -> void {
+    public func wait(&const self, guard: &RawMutexGuard) -> void {
         rtCondvarWait(self.handle, guard.rawMutexPtr());
     }
 
     // Returns true if notified before timeout, false if timed out.
-    public func waitTimeout(&const self, guard: &MutexGuard, timeout: Duration) -> bool {
-        return rtCondvarWaitMs(self.handle, guard.rawMutexPtr(), timeout.asMillis());
+    public func waitTimeout(&const self, guard: &RawMutexGuard, timeout: Duration) -> bool {
+        var ms = timeout.asMillis();
+        if (ms == 0 && !timeout.isZero()) {
+            ms = 1;
+        }
+        return rtCondvarWaitMs(self.handle, guard.rawMutexPtr(), ms);
     }
 
     public func notifyOne(&const self) -> void {
@@ -593,13 +449,13 @@ public struct Condvar {
 
 #[noncopyable, nonmovable]
 public struct Semaphore {
-    private var mtx: Mutex;
+    private var mtx: RawMutex;
     private var cv: Condvar;
     #[mutable]
     private var permits: usize;
 
     public func __construct__(&self, initialPermits: usize) -> void {
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
         self.cv = Condvar();
         self.permits = initialPermits;
     }
@@ -632,17 +488,14 @@ public struct Semaphore {
         var g = self.mtx.lock();
         _ = &g;
         self.permits += count;
-        if (count == 1) {
-            self.cv.notifyOne();
-        } else {
-            self.cv.notifyAll();
-        }
+        // Broadcast so multi-permit waiters (acquire(k)) are never stranded behind single-permit notifications.
+        self.cv.notifyAll();
     }
 }
 
 #[noncopyable, nonmovable]
 public struct Barrier {
-    private var mtx: Mutex;
+    private var mtx: RawMutex;
     private var cv: Condvar;
     private var total: usize;
     #[mutable]
@@ -651,7 +504,7 @@ public struct Barrier {
     private var generation: u64;
 
     public func __construct__(&self, parties: usize) -> void {
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
         self.cv = Condvar();
         self.total = if (parties == 0) cast[usize](1) else parties;
         self.arrived = 0;
@@ -678,13 +531,13 @@ public struct Barrier {
 
 #[noncopyable, nonmovable]
 public struct Latch {
-    private var mtx: Mutex;
+    private var mtx: RawMutex;
     private var cv: Condvar;
     #[mutable]
     private var count: usize;
 
     public func __construct__(&self, initialCount: usize) -> void {
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
         self.cv = Condvar();
         self.count = initialCount;
     }
@@ -717,11 +570,11 @@ public struct Latch {
 #[noncopyable, nonmovable]
 public struct Once {
     private var done: Atomic[u8];
-    private var mtx: Mutex;
+    private var mtx: RawMutex;
 
     public func __construct__(&self) -> void {
         self.done = Atomic[u8](0);
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
     }
 
     public func isCompleted(&const self) -> bool {
@@ -745,13 +598,13 @@ template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 #[noncopyable, nonmovable]
 public struct OnceCell {
     private var initFlag: Atomic[u8];
-    private var mtx: Mutex;
+    private var mtx: RawMutex;
     #[mutable]
     private var slot: MaybeUninit[T];
 
     public func __construct__(&self) -> void {
         self.initFlag = Atomic[u8](0);
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
         self.slot = MaybeUninit[T].uninit();
     }
 
@@ -801,71 +654,97 @@ public struct OnceCell {
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 #[noncopyable, nonmovable]
 public struct LazyLock {
-    private var cell: OnceCell[T];
-    private var initFn: func() -> T;
+    private var initFlag: Atomic[u8];
+    private var mtx: RawMutex;
+    #[mutable]
+    private var slot: MaybeUninit[T];
+    #[mutable]
+    private var initFn: optional[func() -> T];
 
     public func __construct__(&self, initFn: func() -> T) -> void {
-        self.cell = OnceCell[T]();
-        self.initFn = move(initFn);
+        self.initFlag = Atomic[u8](0);
+        self.mtx = RawMutex();
+        self.slot = MaybeUninit[T].uninit();
+        self.initFn = optional[func() -> T](move(initFn));
+    }
+
+    public func isInitialized(&const self) -> bool {
+        return self.initFlag.load(MemoryOrder.Acquire) != 0;
     }
 
     public func get(&const self) -> &const T {
-        return self.cell.getOrInit(self.initFn);
+        if (self.initFlag.load(MemoryOrder.Acquire) != 0) {
+            return self.slot.assumeInitRef();
+        }
+        var g = self.mtx.lock();
+        _ = &g;
+        if (self.initFlag.load(MemoryOrder.Relaxed) == 0) {
+            var fn = self.initFn.take();
+            _ = self.slot.write(fn());
+            self.initFlag.store(1, MemoryOrder.Release);
+        }
+        return self.slot.assumeInitRef();
     }
 
     public func __deref__(&const self) -> &const T {
         return self.get();
     }
+
+    public func __deinit__(&self) -> void {
+        if (self.initFlag.load(MemoryOrder.Acquire) != 0) {
+            self.slot.assumeInitDrop();
+            self.initFlag.store(0, MemoryOrder.Relaxed);
+        }
+    }
 }
 
 // ============================================================================
-// OS Threads & ThreadLocal[T]
+// OS Threads & ThreadLocalPtr
 // ============================================================================
 
-template[T: type] where (!typeInfo(T).isComptimeOnly)
-#[noncopyable]
+template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
+#[noncopyable, nonmovable]
 private struct ThreadStartCtx {
-    public var body: func() -> T;
-    public var result: optional[T];
+    #[mutable]
+    public var body: optional[func() -> T];
+    comptime if (T != void) ${
+        #[mutable]
+        public var result: optional[T];
+    }
 
     public func __construct__(&self, body: func() -> T) -> void {
-        self.body = move(body);
-        self.result = optional[T]();
+        self.body = optional[func() -> T](move(body));
+        comptime if (T != void) ${
+            self.result = optional[T]();
+        }
     }
 }
 
-template[T: type] where (!typeInfo(T).isComptimeOnly)
+template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
 #[abi("C")]
-private func threadTrampoline(rawCtx: *u8) -> void {
-    const ctx = ptrCast[*ThreadStartCtx[T]](rawCtx);
-    var res = (ctx->body)();
-    ctx->result = optional[T](move(res));
-}
-
-#[noncopyable]
-private struct VoidThreadStartCtx {
-    public var body: func() -> void;
-
-    public func __construct__(&self, body: func() -> void) -> void {
-        self.body = move(body);
+private func threadTrampoline(rawHolder: *u8) -> void {
+    const holder = ptrCast[*Arc[ThreadStartCtx[T]]](rawHolder);
+    var shared = holder->clone();
+    delete holder;
+    const ctx: &const ThreadStartCtx[T] = shared.get();
+    var body = ctx.body.take();
+    comptime if (T == void) ${
+        body();
+    } else ${
+        var res = body();
+        ctx.result = optional[T](move(res));
     }
 }
 
-#[abi("C")]
-private func voidThreadTrampoline(rawCtx: *u8) -> void {
-    const ctx = ptrCast[*VoidThreadStartCtx](rawCtx);
-    (ctx->body)();
-}
-
-template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
 #[noncopyable]
 public struct ThreadJoinHandle {
     private var handle: *u8;
-    private var ctx: *ThreadStartCtx[T];
+    private var shared: Arc[ThreadStartCtx[T]];
 
-    private func __construct__(&self, handle: *u8, ctx: *ThreadStartCtx[T]) -> void {
+    private func __construct__(&self, handle: *u8, shared: Arc[ThreadStartCtx[T]]) -> void {
         self.handle = handle;
-        self.ctx = ctx;
+        self.shared = move(shared);
     }
 
     public func isJoinable(&const self) -> bool {
@@ -875,49 +754,37 @@ public struct ThreadJoinHandle {
     public func join(self) -> T {
         var owned = move(self);
         const h = owned.handle;
-        const c = owned.ctx;
         owned.handle = nullptr;
-        owned.ctx = nullptr;
-        _ = rtThreadJoin(h);
-        var val = c->result.take();
-        delete c;
-        return val;
-    }
-
-    public func __deinit__(&self) -> void {
-        if (self.handle != nullptr) {
-            _ = rtThreadJoin(self.handle);
-            self.handle = nullptr;
-        }
-        if (self.ctx != nullptr) {
-            delete self.ctx;
-            self.ctx = nullptr;
-        }
-    }
-}
-
-#[noncopyable]
-public struct VoidThreadHandle {
-    private var handle: *u8;
-    private var ctx: *VoidThreadStartCtx;
-
-    private func __construct__(&self, handle: *u8, ctx: *VoidThreadStartCtx) -> void {
-        self.handle = handle;
-        self.ctx = ctx;
-    }
-
-    public func join(self) -> void {
-        var owned = move(self);
-        const h = owned.handle;
-        const c = owned.ctx;
-        owned.handle = nullptr;
-        owned.ctx = nullptr;
         if (h != nullptr) {
             _ = rtThreadJoin(h);
         }
-        if (c != nullptr) {
-            delete c;
+        comptime if (T == void) ${
+            return;
+        } else ${
+            return owned.shared.get().result.take();
         }
+    }
+
+    public func detach(self) -> void {
+        var owned = move(self);
+        const h = owned.handle;
+        owned.handle = nullptr;
+        if (h != nullptr) {
+            rtThreadDetach(h);
+        }
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.handle != nullptr) {
+            _ = rtThreadJoin(self.handle);
+            self.handle = nullptr;
+        }
+        self.handle = other.handle;
+        swap(self.shared, other.shared);
+        other.handle = nullptr;
     }
 
     public func __deinit__(&self) -> void {
@@ -925,27 +792,40 @@ public struct VoidThreadHandle {
             _ = rtThreadJoin(self.handle);
             self.handle = nullptr;
         }
-        if (self.ctx != nullptr) {
-            delete self.ctx;
-            self.ctx = nullptr;
-        }
     }
 }
 
+public using VoidThreadHandle = ThreadJoinHandle[void];
+
 public struct Thread {
-    template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-    public static func spawn(f: func() -> T) -> ThreadJoinHandle[T] {
-        const ctx = new ThreadStartCtx[T](move(f));
+    template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
+    public static func trySpawn(f: func() -> T) -> Result[ThreadJoinHandle[T], IoError] {
+        var shared = Arc[ThreadStartCtx[T]].make(move(f));
+        const holder = new Arc[ThreadStartCtx[T]](shared.clone());
         var err: i32 = 0;
-        const h = rtThreadSpawn(threadTrampoline[T], ptrCast[*u8](ctx), addrOf(err));
-        return ThreadJoinHandle[T](h, ctx);
+        const h = rtThreadSpawn(threadTrampoline[T], ptrCast[*u8](holder), addrOf(err));
+        if (h == nullptr) {
+            delete holder;
+            return Result[ThreadJoinHandle[T], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[ThreadJoinHandle[T], IoError].ok(ThreadJoinHandle[T](h, move(shared)));
+    }
+
+    template[T: type] where (T == void || (isMovable(T) && !typeInfo(T).isComptimeOnly))
+    public static func spawn(f: func() -> T) -> ThreadJoinHandle[T] {
+        var res = Self.trySpawn[T](move(f));
+        if (res.isErr()) {
+            panic("Thread.spawn failed: " + res.error().message());
+        }
+        return res.take();
+    }
+
+    public static func trySpawnVoid(f: func() -> void) -> Result[VoidThreadHandle, IoError] {
+        return Self.trySpawn[void](move(f));
     }
 
     public static func spawnVoid(f: func() -> void) -> VoidThreadHandle {
-        const ctx = new VoidThreadStartCtx(move(f));
-        var err: i32 = 0;
-        const h = rtThreadSpawn(voidThreadTrampoline, ptrCast[*u8](ctx), addrOf(err));
-        return VoidThreadHandle(h, ctx);
+        return Self.spawn[void](move(f));
     }
 
     public static func currentId() -> u64 {
@@ -955,28 +835,53 @@ public struct Thread {
     public static func yieldNow() -> void {
         rtThreadYield();
     }
+
+    public static func sleep(duration: Duration) -> void {
+        rtTimeSleepNs(duration.asNanos());
+    }
 }
 
 #[noncopyable]
 public struct ThreadLocalPtr {
     private var key: u64;
+    private var active: bool;
 
     public func __construct__(&self) -> void {
         self.key = rtTlsCreate();
+        self.active = true;
     }
 
     public func get(&const self) -> *u8 {
+        if (!self.active) {
+            return nullptr;
+        }
         return rtTlsGet(self.key);
     }
 
     public func set(&const self, val: *u8) -> void {
-        rtTlsSet(self.key, val);
+        if (self.active) {
+            rtTlsSet(self.key, val);
+        }
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.active) {
+            rtTlsDestroy(self.key);
+        }
+        self.key = other.key;
+        self.active = other.active;
+        other.key = 0;
+        other.active = false;
     }
 
     public func __deinit__(&self) -> void {
-        if (self.key != 0) {
+        if (self.active) {
             rtTlsDestroy(self.key);
             self.key = 0;
+            self.active = false;
         }
     }
 }
@@ -988,7 +893,7 @@ public struct ThreadLocalPtr {
 template[T: type] where (isMovable(T))
 #[noncopyable, nonmovable]
 private struct ChannelShared {
-    public var mtx: Mutex;
+    public var mtx: RawMutex;
     public var notEmpty: Condvar;
     public var notFull: Condvar;
     #[mutable]
@@ -998,27 +903,54 @@ private struct ChannelShared {
     public var closed: bool;
     #[mutable]
     public var senderCount: usize;
+    #[mutable]
+    public var receiverCount: usize;
 
     public func __construct__(&self, capacity: usize) -> void {
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
         self.notEmpty = Condvar();
         self.notFull = Condvar();
         self.queue = Deque[T]();
         self.capacity = capacity;
         self.closed = false;
         self.senderCount = 1;
+        self.receiverCount = 1;
     }
 }
 
 template[T: type] where (isMovable(T))
 public struct Sender {
     private var shared: Arc[ChannelShared[T]];
+    private var active: bool;
 
     private func __construct__(&self, shared: Arc[ChannelShared[T]]) -> void {
         self.shared = move(shared);
+        self.active = true;
+    }
+
+    private func releaseSender(&self) -> void {
+        if (!self.active) {
+            return;
+        }
+        self.active = false;
+        if (self.shared.strongCount() > 0) {
+            const s: &const ChannelShared[T] = self.shared.get();
+            var g = s.mtx.lock();
+            _ = &g;
+            if (s.senderCount > 0) {
+                s.senderCount -= 1;
+                if (s.senderCount == 0) {
+                    s.closed = true;
+                    s.notEmpty.notifyAll();
+                }
+            }
+        }
     }
 
     public func send(&const self, value: T) -> bool {
+        if (!self.active) {
+            return false;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         while (!s.closed && s.capacity > 0 && s.queue.len() >= s.capacity) {
@@ -1033,6 +965,9 @@ public struct Sender {
     }
 
     public func trySend(&const self, value: T) -> bool {
+        if (!self.active) {
+            return false;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         _ = &g;
@@ -1045,6 +980,9 @@ public struct Sender {
     }
 
     public func close(&const self) -> void {
+        if (!self.active) {
+            return;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         _ = &g;
@@ -1054,6 +992,9 @@ public struct Sender {
     }
 
     public func isClosed(&const self) -> bool {
+        if (!self.active) {
+            return true;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         _ = &g;
@@ -1062,9 +1003,11 @@ public struct Sender {
 
     public func clone(&const self) -> Self {
         const s: &const ChannelShared[T] = self.shared.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        s.senderCount += 1;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            s.senderCount += 1;
+        }
         return Self(self.shared.clone());
     }
 
@@ -1072,31 +1015,71 @@ public struct Sender {
         return self.clone();
     }
 
-    public func __deinit__(&self) -> void {
-        if (self.shared.strongCount() > 0) {
-            const s: &const ChannelShared[T] = self.shared.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.senderCount > 0) {
-                s.senderCount -= 1;
-                if (s.senderCount == 0) {
-                    s.closed = true;
-                    s.notEmpty.notifyAll();
-                }
-            }
+    public func __assign__(&self, other: &const Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
         }
+        self.releaseSender();
+        if (other.active) {
+            const s: &const ChannelShared[T] = other.shared.get();
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                s.senderCount += 1;
+            }
+            self.shared = other.shared.clone();
+            self.active = true;
+        }
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.releaseSender();
+        swap(self.shared, other.shared);
+        self.active = other.active;
+        other.active = false;
+    }
+
+    public func __deinit__(&self) -> void {
+        self.releaseSender();
     }
 }
 
 template[T: type] where (isMovable(T))
 public struct Receiver {
     private var shared: Arc[ChannelShared[T]];
+    private var active: bool;
 
     private func __construct__(&self, shared: Arc[ChannelShared[T]]) -> void {
         self.shared = move(shared);
+        self.active = true;
+    }
+
+    private func releaseReceiver(&self) -> void {
+        if (!self.active) {
+            return;
+        }
+        self.active = false;
+        if (self.shared.strongCount() > 0) {
+            const s: &const ChannelShared[T] = self.shared.get();
+            var g = s.mtx.lock();
+            _ = &g;
+            if (s.receiverCount > 0) {
+                s.receiverCount -= 1;
+                if (s.receiverCount == 0) {
+                    s.closed = true;
+                    s.notFull.notifyAll();
+                }
+            }
+        }
     }
 
     public func recv(&const self) -> optional[T] {
+        if (!self.active) {
+            return optional[T]();
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         while (s.queue.isEmpty() && !s.closed) {
@@ -1110,6 +1093,9 @@ public struct Receiver {
     }
 
     public func tryRecv(&const self) -> optional[T] {
+        if (!self.active) {
+            return optional[T]();
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         _ = &g;
@@ -1121,10 +1107,21 @@ public struct Receiver {
     }
 
     public func recvTimeout(&const self, timeout: Duration) -> optional[T] {
+        if (!self.active) {
+            return optional[T]();
+        }
         const s: &const ChannelShared[T] = self.shared.get();
+        const deadline = Instant.now().addDuration(timeout);
         var g = s.mtx.lock();
-        if (s.queue.isEmpty() && !s.closed) {
-            _ = s.notEmpty.waitTimeout(g, timeout);
+        while (s.queue.isEmpty() && !s.closed) {
+            const now = Instant.now();
+            if (now >= deadline) {
+                break;
+            }
+            const rem = deadline.durationSince(now);
+            if (!s.notEmpty.waitTimeout(g, rem)) {
+                break;
+            }
         }
         var item = s.queue.popFront();
         if (item.hasValue()) {
@@ -1134,6 +1131,9 @@ public struct Receiver {
     }
 
     public func len(&const self) -> usize {
+        if (!self.active) {
+            return 0;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         _ = &g;
@@ -1141,6 +1141,9 @@ public struct Receiver {
     }
 
     public func isClosed(&const self) -> bool {
+        if (!self.active) {
+            return true;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         var g = s.mtx.lock();
         _ = &g;
@@ -1148,11 +1151,48 @@ public struct Receiver {
     }
 
     public func clone(&const self) -> Self {
+        const s: &const ChannelShared[T] = self.shared.get();
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            s.receiverCount += 1;
+        }
         return Self(self.shared.clone());
     }
 
     public func __copy__(&const self) -> Self {
         return self.clone();
+    }
+
+    public func __assign__(&self, other: &const Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.releaseReceiver();
+        if (other.active) {
+            const s: &const ChannelShared[T] = other.shared.get();
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                s.receiverCount += 1;
+            }
+            self.shared = other.shared.clone();
+            self.active = true;
+        }
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.releaseReceiver();
+        swap(self.shared, other.shared);
+        self.active = other.active;
+        other.active = false;
+    }
+
+    public func __deinit__(&self) -> void {
+        self.releaseReceiver();
     }
 }
 
@@ -1167,7 +1207,7 @@ public func channel(capacity: usize = 0) -> tuple[Sender[T], Receiver[T]] {
 template[T: type] where (isMovable(T))
 #[noncopyable, nonmovable]
 private struct OneshotShared {
-    public var mtx: Mutex;
+    public var mtx: RawMutex;
     public var cv: Condvar;
     #[mutable]
     public var value: optional[T];
@@ -1175,7 +1215,7 @@ private struct OneshotShared {
     public var done: bool;
 
     public func __construct__(&self) -> void {
-        self.mtx = Mutex();
+        self.mtx = RawMutex();
         self.cv = Condvar();
         self.value = optional[T]();
         self.done = false;
@@ -1186,20 +1226,34 @@ template[T: type] where (isMovable(T))
 #[noncopyable]
 public struct OneshotSender {
     private var shared: Arc[OneshotShared[T]];
-    #[mutable]
-    private var sent: bool;
+    private var active: bool;
 
     private func __construct__(&self, shared: Arc[OneshotShared[T]]) -> void {
         self.shared = move(shared);
-        self.sent = false;
+        self.active = true;
     }
 
-    public func send(&const self, value: T) -> bool {
-        if (self.sent) {
+    private func closeWithoutSending(&self) -> void {
+        if (!self.active) {
+            return;
+        }
+        self.active = false;
+        if (self.shared.strongCount() > 0) {
+            const s: &const OneshotShared[T] = self.shared.get();
+            var g = s.mtx.lock();
+            _ = &g;
+            s.done = true;
+            s.cv.notifyAll();
+        }
+    }
+
+    public func send(self, value: T) -> bool {
+        var owned = move(self);
+        if (!owned.active) {
             return false;
         }
-        self.sent = true;
-        const s: &const OneshotShared[T] = self.shared.get();
+        owned.active = false;
+        const s: &const OneshotShared[T] = owned.shared.get();
         var g = s.mtx.lock();
         _ = &g;
         if (s.done) {
@@ -1211,14 +1265,18 @@ public struct OneshotSender {
         return true;
     }
 
-    public func __deinit__(&self) -> void {
-        if (!self.sent && self.shared.strongCount() > 0) {
-            const s: &const OneshotShared[T] = self.shared.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            s.done = true;
-            s.cv.notifyAll();
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
         }
+        self.closeWithoutSending();
+        swap(self.shared, other.shared);
+        self.active = other.active;
+        other.active = false;
+    }
+
+    public func __deinit__(&self) -> void {
+        self.closeWithoutSending();
     }
 }
 
@@ -1226,13 +1284,47 @@ template[T: type] where (isMovable(T))
 #[noncopyable]
 public struct OneshotReceiver {
     private var shared: Arc[OneshotShared[T]];
+    private var active: bool;
 
     private func __construct__(&self, shared: Arc[OneshotShared[T]]) -> void {
         self.shared = move(shared);
+        self.active = true;
     }
 
-    public func recv(&const self) -> optional[T] {
+    private func closeReceiver(&self) -> void {
+        if (!self.active) {
+            return;
+        }
+        self.active = false;
+        if (self.shared.strongCount() > 0) {
+            const s: &const OneshotShared[T] = self.shared.get();
+            var g = s.mtx.lock();
+            _ = &g;
+            s.done = true;
+        }
+    }
+
+    public func tryRecv(&self) -> optional[T] {
+        if (!self.active) {
+            return optional[T]();
+        }
         const s: &const OneshotShared[T] = self.shared.get();
+        var g = s.mtx.lock();
+        _ = &g;
+        if (s.value.hasValue()) {
+            self.active = false;
+            return optional[T](s.value.take());
+        }
+        return optional[T]();
+    }
+
+    public func recv(self) -> optional[T] {
+        var owned = move(self);
+        if (!owned.active) {
+            return optional[T]();
+        }
+        owned.active = false;
+        const s: &const OneshotShared[T] = owned.shared.get();
         var g = s.mtx.lock();
         while (!s.done) {
             s.cv.wait(g);
@@ -1241,6 +1333,20 @@ public struct OneshotReceiver {
             return optional[T](s.value.take());
         }
         return optional[T]();
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.closeReceiver();
+        swap(self.shared, other.shared);
+        self.active = other.active;
+        other.active = false;
+    }
+
+    public func __deinit__(&self) -> void {
+        self.closeReceiver();
     }
 }
 

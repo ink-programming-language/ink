@@ -454,11 +454,10 @@ namespace ink::sema
 
     enum class BootstrapMode : std::uint8_t
     {
-        Normal,                 // 自动加载已验证的 std.builtin 与 std.core（默认）
-        NoCore,                 // 仅加载 std.builtin，不自动引入 std.core（--no-core）
-        BuildingBuiltin,        // 工具链自举构建 std.builtin 源码本身
-        BuildingCore,           // 工具链自举构建 std.core 源码本身（仅挂载 std.builtin）
-        BuildingStdConcurrency, // 工具链构建上层标准库并发模块，允许绑定 AtomicOpIntrinsic / MutexNativeIntrinsic
+        Normal,          // 自动加载已验证的 std.builtin 与 std.core（默认）
+        NoCore,          // 仅加载 std.builtin，不自动引入 std.core（--no-core）
+        BuildingBuiltin, // 工具链自举构建 std.builtin 源码本身
+        BuildingCore,    // 工具链自举构建 std.core 源码本身（仅挂载 std.builtin）
     };
 
     enum class LintOverrideLevel : std::uint8_t
@@ -819,7 +818,7 @@ namespace ink::sema
    - 在检查 `std.builtin` 方法体前，向 `slice` / `mut_slice` 注入内建静态操作 `fromRawParts`（绑定为 `WellKnownItemKind::SliceFromRawParts` / `MutSliceFromRawParts`），通过 `TypeTable::bindBuiltinStringDef` / `bindBuiltinSliceDefs` 关联内建类型身份，并绑定[反射内建方法](#arch-sema-builtin-methods)。其余源码方法随后按常规两阶段检查与 HIR 降低处理（如 `string.len` 用目标 `usize` 位宽生成掩码，`string.bytes` 直接调用 `slice[u8].fromRawParts`）。
 4. **构建 `std.core`**（`BootstrapMode::BuildingCore`）：
    - 仅加载已验证的 `std.builtin`，关闭外部核心包自动加载。仅在 `std.core` 内部作用域绑定核心内部原语（`indexUnchecked`、`charFromU32`、`swapIntrinsic`、`defaultInitElement`、`copyInitElement`、`floatToString`、`rawAllocArray`、`rawFreeArray`、`ptrByteOffset`、`ptrAlignUp`），不导出同名公开函数。校验并绑定范围族 6 类型（`Range`、`RangeInclusive`、`RangeFrom`、`RangeTo`、`RangeToInclusive`、`RangeFull`）以及 `std.core` Prelude 函数（`swap`、`allocArray` 单参默认构造与双参拷贝构造两个重载、`freeArray`）与指针扩展。隐式 Prelude 仅开放 `WellKnownItems::isCorePreludeExport` 白名单中的 10 项（覆盖 `allocArray` 全部两个重载），不泄漏 `std.core.CharIterator` 等非 Prelude 公开声明（见 [`basic-prelude-reserved`](../../semantic/01-basic-concepts.md#basic-prelude-reserved)）。
-   - **上层标准库并发模块**。仅在 `BootstrapMode::BuildingStdConcurrency` 模式下向 [`std.concurrency`](../toolchain/ecosystem/debug.md#arch-ecosystem-std-delivery) 的私有作用域注入 `AtomicOpIntrinsic` 与 `MutexNativeIntrinsic`。内存序与锁守卫见[上层标准库身份](#arch-sema-task-items)。
+   - **上层标准库原子与并发模块**。在 `BootstrapMode::Normal` 下，仅当[保留身份](../toolchain/driver/inkc.md#arch-driver-bootstrap-identity)指明当前包为 `std.atomic` 时，向 [`std.atomic`](../toolchain/ecosystem/debug.md#arch-ecosystem-std-delivery) 私有作用域注入 `AtomicOpIntrinsic`；`std.concurrency` 直接经 `#[abi("C"), linkImport("__ink_mutex_*")]` 绑定互斥锁运行时入口并按保留身份校验锁与守卫语言项（见[上层标准库身份](#arch-sema-task-items)），不再单设并发自举模式。
    - **上层标准库集合模块**。仅在[保留身份](../toolchain/driver/inkc.md#arch-driver-bootstrap-identity)指明的 `std.collections` 定义包内，核验 [`takeBufferElement`](../../semantic/03-memory-and-ownership.md#mem-buffer-take) 的模块私有声明、模板头、完整签名与原语占位体，绑定 `TakeBufferElementIntrinsic`。沿用 `Normal` 构建，与[上层标准库项](#arch-sema-task-items)一同校验和恢复。仅按已验证的声明身份识别，不向其他模块注入，也不加入 Prelude。保留模块缺项、签名不合或声称提供该项的依赖不能恢复身份时按相应的自举或装载失败处理。
 5. **交付与按需恢复**：
    - [发布语义包](../inkmeta/schema.md#arch-inkmeta-publication)时保留已绑定的 `WellKnownItems` 表、私有字段身份与[计划内的求值体](emission.md#arch-sema-emission)，[只检查](../toolchain/workspace/scheduler.md#arch-workspace-check)时由内存适配器提供。复用前校验目标布局与依赖快照，按[驱动校验时机](driver.md#arch-sema-bootstrap-timing)经 `ModuleInterface::hydrateWellKnownItems` 在消费会话恢复绑定。
@@ -960,6 +959,10 @@ namespace ink::sema
         AsyncGeneratorNext,
         MemoryOrderEnum,
         TakeBufferElementIntrinsic,
+        RawMutexType,
+        RawMutexGuardType,
+        RawMutexLock,
+        RawMutexTryLock,
         MutexType,
         MutexLock,
         MutexTryLock,
@@ -999,10 +1002,12 @@ namespace ink::sema
 | [`std.task.Task`](../../std/task.md#任务) | `TaskType` | `TaskCtor` | — |
 | [`std.iter.Generator`](../../std/generator.md#同步生成器) | `GeneratorType` | `GeneratorCtor` | — |
 | [`std.iter.AsyncGenerator`](../../std/generator.md#异步生成器) | `AsyncGeneratorType` | `AsyncGeneratorCtor` | `AsyncGeneratorNext` 绑定 [`for await` 降低](check.md#arch-sema-generators)所调用的 `next` |
+| [`std.concurrency.RawMutexGuard`](../../std/memory.md#互斥锁) | `RawMutexGuardType` | — | — |
+| [`std.concurrency.RawMutex`](../../std/memory.md#互斥锁) | `RawMutexType` | — | `RawMutexLock`、`RawMutexTryLock` 对应 `lock`、`tryLock` |
 | [`std.concurrency.MutexGuard`](../../std/memory.md#互斥锁) | `MutexGuardType` | — | — |
 | [`std.concurrency.Mutex`](../../std/memory.md#互斥锁) | `MutexType` | — | `MutexLock`、`MutexTryLock` 对应 `lock`、`tryLock` |
-| [`std.concurrency.Atomic`](../../std/memory.md#原子值) | `AtomicType` | — | `AtomicCompareExchangeOrder`、`AtomicCompareExchangeOrders` 分别对应 `compareExchange` 的单序与双序重载 |
-| [`std.concurrency.MemoryOrder`](../../std/memory.md#内存序与线程栅栏) | `MemoryOrderEnum` | — | 按变体声明身份建立[原子操作映射](../codegen/emit.md#arch-codegen-atomics) |
+| [`std.atomic.Atomic`](../../std/memory.md#原子值) | `AtomicType` | — | `AtomicCompareExchangeOrder`、`AtomicCompareExchangeOrders` 分别对应 `compareExchange` 的单序与双序重载 |
+| [`std.atomic.MemoryOrder`](../../std/memory.md#内存序与线程栅栏) | `MemoryOrderEnum` | — | 按变体声明身份建立[原子操作映射](../codegen/emit.md#arch-codegen-atomics) |
 
 校验 `AsyncGeneratorNext` 时还要核对普通实例方法的接收者、返回类型中 `Task` 与 [`optional`](#arch-sema-core-items) 的模板身份、元素实参和占位空块。完整校验通过才允许按方法 `DefId` [构造适配器](check.md#arch-sema-generators)。保留模块中缺项、签名或占位体不符即拒绝绑定，不将空块发布为实现。用户定义的同名空块按[普通函数末尾可达性](flow.md#arch-sema-divergence)检查，非 `void` 函数落出报 `INK-S0872`。
 

@@ -246,6 +246,27 @@ namespace ink::codegen
         {
             Fn->addFnAttr(llvm::Attribute::NoReturn);
         }
+        else if (Mangled.IsExplicitFfi)
+        {
+            const auto IsNoReturnPal = [&](std::string_view SymName) -> bool
+            {
+#define INK_PAL_API(ReturnType, Name, Params)
+#define INK_PAL_API_NORETURN(ReturnType, Name, Params)                                                              \
+    if (SymName == Session.target().decorateExternalSymbol(#Name, hir::toCallingConvention(hir::AbiKind::C), true)) \
+    {                                                                                                               \
+        return true;                                                                                                \
+    }
+#include "ink/runtime/pal_api.def"
+#undef INK_PAL_API_NORETURN
+#undef INK_PAL_API
+                return false;
+            };
+            if (IsNoReturnPal(Mangled.Name))
+            {
+                Fn->addFnAttr(llvm::Attribute::NoReturn);
+                Fn->addFnAttr(llvm::Attribute::NoUnwind);
+            }
+        }
         Globals.registerDeclaredFunction(Key, Fn);
         return Fn;
     }

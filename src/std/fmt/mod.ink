@@ -1,12 +1,29 @@
 // std.fmt — StringBuilder, Formatter, variadic format/formatTo, string splitting/joining/replacing, and strconv.
 
-from std.core import Debug, Display, Result, TextSink, fromUtf8, fromUtf8Lossy;
-from std.core.util import encodeUtf8Scalar, formatSignedDecimalBytes, formatSignedRadixBytes, formatUnsignedDecimalBytes, formatUnsignedRadixBytes;
+from std.core import Debug, Display, Result, TextSink, copyNonOverlapping, fromUtf8, fromUtf8Lossy, trapCapacityOverflow;
+from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, formatSignedDecimalBytes, formatSignedRadixBytes, formatUnsignedDecimalBytes, formatUnsignedRadixBytes, hexDigit;
 from std.collections import List;
-from .strconv import ParseBoolError, ParseFloatError, ParseIntError, ParseIntErrorKind, formatBinary, formatHex, formatHexUpper, formatIntRadix, formatOctal, formatUIntRadix, parseBool, parseF32, parseF64, parseI16, parseI32, parseI64, parseI8, parseIsize, parseU16, parseU32, parseU64, parseU8, parseUsize;
+from std.unicode import isWhitespace as isUnicodeWhitespace;
+from .strconv import formatHex;
 
-#[abi("C"), linkImport("__ink_mem_copy")]
-private func rtMemCopy(dst: *u8, src: *const u8, len: usize) -> void;
+#[abi("C"), linkImport("__ink_f64_to_fixed_buf")]
+private func rtF64ToFixedBuf(val: f64, precision: usize, outBuf: *u8, outCap: usize) -> usize;
+
+private func rtF64ToFixedString(val: f64, precision: usize) -> string {
+    var stackBuf: array[u8, 128] = [0; 128];
+    const stackMut: mut_slice[u8] = stackBuf;
+    const needed = rtF64ToFixedBuf(val, precision, stackMut.asMutPtr(), 128);
+    if (needed <= 128) {
+        const view: slice[u8] = stackBuf;
+        return fromUtf8Lossy(view[0..needed]);
+    }
+    var dynBuf = List[u8].withCapacity(needed);
+    for (var i: usize = 0; i < needed; i += 1) {
+        dynBuf.push(0);
+    }
+    const written = rtF64ToFixedBuf(val, precision, dynBuf.asMutSlice().asMutPtr(), needed);
+    return fromUtf8Lossy(dynBuf.asSlice()[0..written]);
+}
 
 // ============================================================================
 // StringBuilder — Mutable amortised-O(1) UTF-8 string builder implementing TextSink
@@ -18,7 +35,7 @@ public struct StringBuilder : TextSink {
     private var count: usize;
 
     public func __construct__(&self) -> void {
-        self.buf = allocBuffer[u8](0);
+        self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         self.count = 0;
     }
 
@@ -43,7 +60,11 @@ public struct StringBuilder : TextSink {
     }
 
     public func reserve(&self, additional: usize) -> void {
-        const needed = self.count + additional;
+        const neededOpt = self.count.checkedAdd(additional);
+        if (!neededOpt.hasValue() || neededOpt.value() > cast[usize](isize.MAX)) {
+            trapCapacityOverflow();
+        }
+        const needed = neededOpt.value();
         if (needed <= self.buf.len()) {
             return;
         }
@@ -60,7 +81,7 @@ public struct StringBuilder : TextSink {
         }
         const next = allocBuffer[u8](newCap);
         if (self.count > 0) {
-            rtMemCopy(next.asMutPtr(), self.buf.asPtr(), self.count);
+            copyNonOverlapping[u8](next.asMutPtr(), self.buf.asPtr(), self.count);
         }
         if (self.buf.len() > 0) {
             freeBuffer[u8](self.buf);
@@ -84,7 +105,7 @@ public struct StringBuilder : TextSink {
             return;
         }
         self.reserve(n);
-        rtMemCopy(self.buf.asMutPtr().add(cast[isize](self.count)), bytes.asPtr(), n);
+        copyNonOverlapping[u8](self.buf.asMutPtr().add(cast[isize](self.count)), bytes.asPtr(), n);
         self.count += n;
     }
 
@@ -114,6 +135,24 @@ public struct StringBuilder : TextSink {
             _ = new[dst.add(cast[isize](i))] u8(b);
         }
         self.count += count;
+    }
+
+    public func pushRepeatChar(&self, ch: char, count: usize) -> void {
+        if (count == 0) {
+            return;
+        }
+        var tmp: array[u8, 4] = [0; 4];
+        const out: mut_slice[u8] = tmp;
+        const len = encodeUtf8Scalar(ch, out);
+        const view: slice[u8] = tmp;
+        const totalOpt = len.checkedMul(count);
+        if (!totalOpt.hasValue()) {
+            trapCapacityOverflow();
+        }
+        self.reserve(totalOpt.value());
+        for (var i: usize = 0; i < count; i += 1) {
+            self.writeBytes(view[0..len]);
+        }
     }
 
     public func pushInt(&self, v: i64) -> void {
@@ -169,14 +208,14 @@ public struct StringBuilder : TextSink {
         }
         self.buf = other.buf;
         self.count = other.count;
-        other.buf = allocBuffer[u8](0);
+        other.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         other.count = 0;
     }
 
     public func __deinit__(&self) -> void {
         if (self.buf.len() > 0) {
             freeBuffer[u8](self.buf);
-            self.buf = allocBuffer[u8](0);
+            self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         }
         self.count = 0;
     }
@@ -191,7 +230,7 @@ public enum FormatAlign {
 }
 
 public struct FormatSpec {
-    public var fill: u8;
+    public var fill: char;
     public var align: FormatAlign;
     public var signPlus: bool;
     public var alternate: bool;
@@ -202,7 +241,7 @@ public struct FormatSpec {
     public var kind: u8; // 0=default, '?'=debug, 'x', 'X', 'b', 'o', 'f'
 
     public func __construct__(&self) -> void {
-        self.fill = 32; // ' '
+        self.fill = ' ';
         self.align = FormatAlign.Default;
         self.signPlus = false;
         self.alternate = false;
@@ -225,17 +264,39 @@ private func parseAlign(b: u8) -> FormatAlign {
     return FormatAlign.Default;
 }
 
+private func saturatingParseUsizeDigits(bytes: slice[u8], pos: &usize) -> usize {
+    const n = bytes.len();
+    var acc: usize = 0;
+    while (pos < n && bytes[pos] >= 48 && bytes[pos] <= 57) {
+        const d = cast[usize](bytes[pos] - 48);
+        const mulOpt = acc.checkedMul(10);
+        if (mulOpt.hasValue()) {
+            acc = mulOpt.value().saturatingAdd(d);
+        } else {
+            acc = usize.MAX;
+        }
+        pos += 1;
+    }
+    return acc;
+}
+
 public func parseFormatSpec(specBytes: slice[u8]) -> FormatSpec {
     var spec = FormatSpec();
     const n = specBytes.len();
     var pos: usize = 0;
-    if (pos + 1 < n && isAlignChar(specBytes[pos + 1])) {
-        spec.fill = specBytes[pos];
-        spec.align = parseAlign(specBytes[pos + 1]);
-        pos += 2;
-    } elif (pos < n && isAlignChar(specBytes[pos])) {
-        spec.align = parseAlign(specBytes[pos]);
-        pos += 1;
+    if (pos < n) {
+        const firstDec = decodeUtf8Scalar(specBytes, pos);
+        if (firstDec.hasValue()) {
+            const (cp, step) = firstDec.value();
+            if (pos + step < n && isAlignChar(specBytes[pos + step])) {
+                spec.fill = char.fromU32(cp).value();
+                spec.align = parseAlign(specBytes[pos + step]);
+                pos += step + 1;
+            } elif (isAlignChar(specBytes[pos])) {
+                spec.align = parseAlign(specBytes[pos]);
+                pos += 1;
+            }
+        }
     }
     if (pos < n && specBytes[pos] == 43) { // '+'
         spec.signPlus = true;
@@ -249,17 +310,13 @@ public func parseFormatSpec(specBytes: slice[u8]) -> FormatSpec {
         spec.zeroPad = true;
         pos += 1;
     }
-    while (pos < n && specBytes[pos] >= 48 && specBytes[pos] <= 57) {
-        spec.width = spec.width * 10 + cast[usize](specBytes[pos] - 48);
-        pos += 1;
+    if (pos < n && specBytes[pos] >= 48 && specBytes[pos] <= 57) {
+        spec.width = saturatingParseUsizeDigits(specBytes, pos);
     }
     if (pos < n && specBytes[pos] == 46) { // '.'
         spec.hasPrecision = true;
         pos += 1;
-        while (pos < n && specBytes[pos] >= 48 && specBytes[pos] <= 57) {
-            spec.precision = spec.precision * 10 + cast[usize](specBytes[pos] - 48);
-            pos += 1;
-        }
+        spec.precision = saturatingParseUsizeDigits(specBytes, pos);
     }
     if (pos < n) {
         spec.kind = specBytes[pos];
@@ -268,40 +325,58 @@ public func parseFormatSpec(specBytes: slice[u8]) -> FormatSpec {
 }
 
 private func writePadded(sink: &TextSink, text: &const string, spec: &const FormatSpec, defaultRight: bool) -> void {
-    const len = text.len();
+    const len = text.charCount();
     if (spec.width <= len) {
         sink.writeStr(text);
         return;
     }
     const pad = spec.width - len;
-    const fillByte: u8 = if (spec.zeroPad && spec.align == FormatAlign.Default) cast[u8](48) else spec.fill;
+    const fillCh: char = if (spec.zeroPad && spec.align == FormatAlign.Default) '0' else spec.fill;
     var align = spec.align;
     if (align == FormatAlign.Default) {
         align = if (defaultRight) FormatAlign.Right else FormatAlign.Left;
     }
-    var fillArr: array[u8, 1] = [fillByte];
-    const fillView: slice[u8] = fillArr;
+    var fillBuf: array[u8, 4] = [0; 4];
+    const fillMut: mut_slice[u8] = fillBuf;
+    const fillLen = encodeUtf8Scalar(fillCh, fillMut);
+    const fillView: slice[u8] = fillBuf;
+    const fillSlice = fillView[0..fillLen];
     if (align == FormatAlign.Left) {
         sink.writeStr(text);
         for (var i: usize = 0; i < pad; i += 1) {
-            sink.writeBytes(fillView);
+            sink.writeBytes(fillSlice);
         }
     } elif (align == FormatAlign.Center) {
         const left = pad / 2;
         const right = pad - left;
         for (var i: usize = 0; i < left; i += 1) {
-            sink.writeBytes(fillView);
+            sink.writeBytes(fillSlice);
         }
         sink.writeStr(text);
         for (var i: usize = 0; i < right; i += 1) {
-            sink.writeBytes(fillView);
+            sink.writeBytes(fillSlice);
         }
     } else {
         for (var i: usize = 0; i < pad; i += 1) {
-            sink.writeBytes(fillView);
+            sink.writeBytes(fillSlice);
         }
         sink.writeStr(text);
     }
+}
+
+private func writeSignAwareZeroPadded(sink: &TextSink, rendered: &const string, width: usize) -> void {
+    var sb = StringBuilder.withCapacity(width);
+    const rb = rendered.bytes();
+    const pad = width - rendered.len();
+    if (rb.len() > 0 && (rb[0] == 45 || rb[0] == 43)) {
+        sb.pushByte(rb[0]);
+        sb.pushRepeat(48, pad);
+        sb.writeBytes(rb[1..rb.len()]);
+    } else {
+        sb.pushRepeat(48, pad);
+        sb.writeBytes(rb);
+    }
+    sink.writeStr(sb.toString());
 }
 
 private func formatUnsignedWithSpec(sink: &TextSink, value: u64, spec: &const FormatSpec) -> void {
@@ -326,8 +401,9 @@ private func formatUnsignedWithSpec(sink: &TextSink, value: u64, spec: &const Fo
     const out: mut_slice[u8] = tmp;
     const start = formatUnsignedRadixBytes(value, radix, upper, out);
     const view: slice[u8] = tmp;
-    const digits = fromUtf8Lossy(view[start..65]);
-    var body = prefix + digits;
+    var digitsRes = fromUtf8(view[start..65]);
+    const digits = digitsRes.take();
+    const body = prefix + digits;
     if (spec.zeroPad && spec.align == FormatAlign.Default && spec.width > body.len()) {
         var sb = StringBuilder.withCapacity(spec.width);
         sb.writeStr(prefix);
@@ -339,66 +415,52 @@ private func formatUnsignedWithSpec(sink: &TextSink, value: u64, spec: &const Fo
     writePadded(sink, body, spec, true);
 }
 
-private func formatSignedWithSpec(sink: &TextSink, value: i64, spec: &const FormatSpec) -> void {
+private func formatSignedWithSpec(sink: &TextSink, value: i64, bitWidth: u32, spec: &const FormatSpec) -> void {
     if (spec.kind == 120 || spec.kind == 88 || spec.kind == 98 || spec.kind == 111) {
-        formatUnsignedWithSpec(sink, cast[u64](value), spec);
+        const mask: u64 = (~cast[u64](0)) >> (64 - bitWidth);
+        formatUnsignedWithSpec(sink, cast[u64](value) & mask, spec);
         return;
     }
     var tmp: array[u8, 66] = [0; 66];
     const out: mut_slice[u8] = tmp;
     const start = formatSignedRadixBytes(value, 10, false, out);
     const view: slice[u8] = tmp;
-    var rendered = fromUtf8Lossy(view[start..66]);
+    var renderedRes = fromUtf8(view[start..66]);
+    var rendered = renderedRes.take();
     if (value >= 0 && spec.signPlus) {
         rendered = "+" + rendered;
     }
     if (spec.zeroPad && spec.align == FormatAlign.Default && spec.width > rendered.len()) {
-        var sb = StringBuilder.withCapacity(spec.width);
-        const rb = rendered.bytes();
-        if (rb.len() > 0 && (rb[0] == 45 || rb[0] == 43)) {
-            sb.pushByte(rb[0]);
-            sb.pushRepeat(48, spec.width - rendered.len());
-            sb.writeBytes(rb[1..rb.len()]);
-        } else {
-            sb.pushRepeat(48, spec.width - rendered.len());
-            sb.writeBytes(rb);
-        }
-        sink.writeStr(sb.toString());
+        writeSignAwareZeroPadded(sink, rendered, spec.width);
         return;
     }
     writePadded(sink, rendered, spec, true);
 }
 
-private func formatFloatFixed(value: f64, precision: usize) -> string {
-    if (value.isNan()) { return "NaN"; }
-    if (value.isInfinite()) {
-        return if (value.isSignNegative()) "-inf" else "inf";
+private func writeEscapedByte(sink: &TextSink, b: u8, escapeQuote: u8) -> void {
+    if (b == escapeQuote) {
+        var seq: array[u8, 2] = [92, escapeQuote];
+        const v: slice[u8] = seq;
+        sink.writeBytes(v);
+    } elif (b == 92) {
+        sink.writeStr("\\\\");
+    } elif (b == 10) {
+        sink.writeStr("\\n");
+    } elif (b == 13) {
+        sink.writeStr("\\r");
+    } elif (b == 9) {
+        sink.writeStr("\\t");
+    } elif (b == 0) {
+        sink.writeStr("\\0");
+    } elif (b < 0x20 || b == 0x7F) {
+        var seq: array[u8, 4] = [92, 120, hexDigit(b >> 4, false), hexDigit(b & 0x0F, false)];
+        const v: slice[u8] = seq;
+        sink.writeBytes(v);
+    } else {
+        var one: array[u8, 1] = [b];
+        const v: slice[u8] = one;
+        sink.writeBytes(v);
     }
-    var sb = StringBuilder.withCapacity(32);
-    var v = value;
-    if (v.isSignNegative()) {
-        sb.pushByte(45); // '-'
-        v = v.abs();
-    }
-    var scale: f64 = 1.0;
-    for (var i: usize = 0; i < precision; i += 1) {
-        scale = scale * 10.0;
-    }
-    const scaled = v * scale + 0.5;
-    const intTotal: u64 = cast[u64](scaled);
-    const scaleInt: u64 = cast[u64](scale);
-    const whole: u64 = intTotal / scaleInt;
-    const frac: u64 = intTotal % scaleInt;
-    sb.pushUInt(whole);
-    if (precision > 0) {
-        sb.pushByte(46); // '.'
-        const fracStr = formatUIntRadix(frac, 10, false);
-        if (fracStr.len() < precision) {
-            sb.pushRepeat(48, precision - fracStr.len());
-        }
-        sb.writeStr(fracStr);
-    }
-    return sb.toString();
 }
 
 private func writeDebugString(sink: &TextSink, s: &const string) -> void {
@@ -406,40 +468,95 @@ private func writeDebugString(sink: &TextSink, s: &const string) -> void {
     const bytes = s.bytes();
     const n = bytes.len();
     for (var i: usize = 0; i < n; i += 1) {
-        const b = bytes[i];
-        if (b == 34) {
-            sink.writeStr("\\\"");
-        } elif (b == 92) {
-            sink.writeStr("\\\\");
-        } elif (b == 10) {
-            sink.writeStr("\\n");
-        } elif (b == 13) {
-            sink.writeStr("\\r");
-        } elif (b == 9) {
-            sink.writeStr("\\t");
-        } elif (b == 0) {
-            sink.writeStr("\\0");
-        } else {
-            var one: array[u8, 1] = [b];
-            const view: slice[u8] = one;
-            sink.writeBytes(view);
-        }
+        writeEscapedByte(sink, bytes[i], 34); // '"'
     }
     sink.writeStr("\"");
 }
 
+private func writeDebugChar(sink: &TextSink, ch: char) -> void {
+    sink.writeStr("'");
+    const cp = cast[u32](ch);
+    if (cp <= 0x7F) {
+        writeEscapedByte(sink, cast[u8](cp), 39); // '\''
+    } else {
+        sink.writeStr(ch.toString());
+    }
+    sink.writeStr("'");
+}
+
+private comptime func isFmtOptionalType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                if (T == optional[retInfo.elemType.value()]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+private comptime func isFmtResultType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    var hasOk = false;
+    var hasErr = false;
+    var okT: type = void;
+    var errT: type = void;
+    const n = info.methods.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        const m = info.methods[i];
+        if (m.name == "asPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                okT = retInfo.elemType.value();
+                hasOk = true;
+            }
+        } elif (m.name == "asErrPtr" && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                errT = retInfo.elemType.value();
+                hasErr = true;
+            }
+        }
+    }
+    return hasOk && hasErr && T == Result[okT, errT];
+}
+
 template[T: type]
 public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpec) -> void {
-    comptime const kind = typeInfo(T).kind;
+    comptime const info = typeInfo(T);
+    comptime const kind = info.kind;
     comptime if (kind == TypeKind.Int) ${
-        formatSignedWithSpec(sink, cast[i64](value), spec);
+        formatSignedWithSpec(sink, cast[i64](value), T.BITS, spec);
     } elif (kind == TypeKind.UInt) ${
         formatUnsignedWithSpec(sink, cast[u64](value), spec);
     } elif (kind == TypeKind.Float) ${
         const fv: f64 = cast[f64](value);
-        var rendered: string = if (spec.hasPrecision) formatFloatFixed(fv, spec.precision) else value.toString();
-        if (fv >= 0.0 && !fv.isNan() && spec.signPlus) {
+        var rendered: string = "";
+        if (spec.hasPrecision) {
+            rendered = rtF64ToFixedString(fv, spec.precision);
+        } elif (spec.kind == 102) { // 'f'
+            rendered = rtF64ToFixedString(fv, 6);
+        } else {
+            rendered = value.toString();
+        }
+        if (!fv.isSignNegative() && !fv.isNan() && spec.signPlus) {
             rendered = "+" + rendered;
+        }
+        if (spec.zeroPad && spec.align == FormatAlign.Default && fv.isFinite() && spec.width > rendered.len()) {
+            writeSignAwareZeroPadded(sink, rendered, spec.width);
+            return;
         }
         writePadded(sink, rendered, spec, true);
     } elif (kind == TypeKind.Bool) ${
@@ -448,9 +565,7 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
     } elif (kind == TypeKind.Char) ${
         if (spec.kind == 63) { // '?'
             var sb = StringBuilder.withCapacity(8);
-            sb.pushByte(39);
-            sb.pushChar(value);
-            sb.pushByte(39);
+            writeDebugChar(sb, value);
             writePadded(sink, sb.toString(), spec, false);
         } else {
             writePadded(sink, value.toString(), spec, false);
@@ -471,6 +586,57 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
             const s = "0x" + formatHex(cast[u64](addr));
             writePadded(sink, s, spec, false);
         }
+    } elif (kind == TypeKind.Enum) ${
+        var matched: string = "";
+        var found = false;
+        comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
+            comptime const v = info.variants[i];
+            if (!found) {
+                comptime if (v.discriminant.isSigned) ${
+                    if (cast[i64](value) == comptime(v.discriminant.signedVal)) {
+                        matched = comptime(v.name);
+                        found = true;
+                    }
+                } else ${
+                    if (cast[u64](value) == comptime(v.discriminant.unsignedVal)) {
+                        matched = comptime(v.name);
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (!found) {
+            matched = cast[i64](value).toString();
+        }
+        writePadded(sink, matched, spec, false);
+    } elif (kind == TypeKind.Array || kind == TypeKind.Slice || kind == TypeKind.MutSlice) ${
+        var sb = StringBuilder.withCapacity(32);
+        var elemSpec = FormatSpec();
+        elemSpec.kind = 63; // '?'
+        sb.writeStr("[");
+        const n = value.len();
+        for (var i: usize = 0; i < n; i += 1) {
+            if (i > 0) { sb.writeStr(", "); }
+            formatValue(sb, value.getUnchecked(i), elemSpec);
+        }
+        sb.writeStr("]");
+        writePadded(sink, sb.toString(), spec, false);
+    } elif (kind == TypeKind.Tuple) ${
+        var sb = StringBuilder.withCapacity(32);
+        var elemSpec = FormatSpec();
+        elemSpec.kind = 63; // '?'
+        sb.writeStr("(");
+        comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
+            comptime if (i > 0) ${
+                sb.writeStr(", ");
+            }
+            formatValue(sb, value[i], elemSpec);
+        }
+        comptime if (info.tupleElems.len() == 1) ${
+            sb.writeStr(",");
+        }
+        sb.writeStr(")");
+        writePadded(sink, sb.toString(), spec, false);
     } elif (T is Debug && T is Display) ${
         var sb = StringBuilder.withCapacity(32);
         if (spec.kind == 63) {
@@ -486,6 +652,34 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
     } elif (T is Debug) ${
         var sb = StringBuilder.withCapacity(32);
         value.debugTo(sb);
+        writePadded(sink, sb.toString(), spec, false);
+    } elif (isFmtOptionalType(T)) ${
+        var sb = StringBuilder.withCapacity(24);
+        if (value.hasValue()) {
+            var elemSpec = FormatSpec();
+            elemSpec.kind = 63;
+            sb.writeStr("Some(");
+            formatValue(sb, value.value(), elemSpec);
+            sb.writeStr(")");
+        } else {
+            sb.writeStr("None");
+        }
+        writePadded(sink, sb.toString(), spec, false);
+    } elif (isFmtResultType(T)) ${
+        var sb = StringBuilder.withCapacity(24);
+        var elemSpec = FormatSpec();
+        elemSpec.kind = 63;
+        if (value.isOk()) {
+            sb.writeStr("Ok(");
+            formatValue(sb, value.value(), elemSpec);
+            sb.writeStr(")");
+        } elif (value.isErr()) {
+            sb.writeStr("Err(");
+            formatValue(sb, value.error(), elemSpec);
+            sb.writeStr(")");
+        } else {
+            sb.writeStr("Empty");
+        }
         writePadded(sink, sb.toString(), spec, false);
     } else ${
         writePadded(sink, "<value>", spec, false);
@@ -523,27 +717,44 @@ public func formatTo(sink: &TextSink, fmtStr: &const string, args: &const Ts...)
                 }
             }
             var argIdx: usize = nextAuto;
+            var validPlaceholder = true;
             if (colonPos > 0) {
                 var parsed: usize = 0;
-                var allDigits = true;
                 for (var k: usize = 0; k < colonPos; k += 1) {
                     if (inner[k] >= 48 && inner[k] <= 57) {
-                        parsed = parsed * 10 + cast[usize](inner[k] - 48);
+                        const mulOpt = parsed.checkedMul(10);
+                        if (!mulOpt.hasValue()) {
+                            validPlaceholder = false;
+                            break;
+                        }
+                        const addOpt = mulOpt.value().checkedAdd(cast[usize](inner[k] - 48));
+                        if (!addOpt.hasValue()) {
+                            validPlaceholder = false;
+                            break;
+                        }
+                        parsed = addOpt.value();
                     } else {
-                        allDigits = false;
+                        validPlaceholder = false;
                         break;
                     }
                 }
-                if (allDigits) {
+                if (validPlaceholder) {
                     argIdx = parsed;
                 }
             } else {
                 nextAuto += 1;
             }
+            if (!validPlaceholder) {
+                sink.writeBytes(bytes[pos..(end + 1)]);
+                pos = end + 1;
+                continue;
+            }
             var spec = FormatSpec();
             if (colonPos < inner.len()) {
                 spec = parseFormatSpec(inner[(colonPos + 1)..inner.len()]);
             }
+            _ = argIdx;
+            _ = &spec;
             comptime for (var idx: usize = 0; idx < packLen(Ts); idx += 1) {
                 if (idx == argIdx) {
                     formatValue(sink, args...[idx], spec);
@@ -603,14 +814,16 @@ public func split(s: &const string, delim: &const string) -> List[string] {
             }
         }
         if (matched) {
-            out.push(fromUtf8Lossy(hay[start..i]));
+            var part = s.sliceUtf8(start, i);
+            out.push(if (part.isOk()) part.take() else fromUtf8Lossy(hay[start..i]));
             i += sLen;
             start = i;
         } else {
             i += 1;
         }
     }
-    out.push(fromUtf8Lossy(hay[start..hLen]));
+    var tail = s.sliceUtf8(start, hLen);
+    out.push(if (tail.isOk()) tail.take() else fromUtf8Lossy(hay[start..hLen]));
     return out;
 }
 
@@ -625,17 +838,26 @@ public func splitWhitespace(s: &const string) -> List[string] {
     const n = bytes.len();
     var i: usize = 0;
     while (i < n) {
-        while (i < n && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13 || bytes[i] == 12 || bytes[i] == 11)) {
-            i += 1;
+        while (i < n) {
+            const dec = decodeUtf8Scalar(bytes, i);
+            if (!dec.hasValue()) { break; }
+            const (cp, w) = dec.value();
+            if (!isUnicodeWhitespace(char.fromU32(cp).value())) { break; }
+            i += w;
         }
         if (i >= n) {
             break;
         }
         const start = i;
-        while (i < n && !(bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13 || bytes[i] == 12 || bytes[i] == 11)) {
-            i += 1;
+        while (i < n) {
+            const dec = decodeUtf8Scalar(bytes, i);
+            if (!dec.hasValue()) { i += 1; continue; }
+            const (cp, w) = dec.value();
+            if (isUnicodeWhitespace(char.fromU32(cp).value())) { break; }
+            i += w;
         }
-        out.push(fromUtf8Lossy(bytes[start..i]));
+        var part = s.sliceUtf8(start, i);
+        out.push(if (part.isOk()) part.take() else fromUtf8Lossy(bytes[start..i]));
     }
     return out;
 }
@@ -655,7 +877,8 @@ public func lines(s: &const string) -> List[string] {
             if (end > start && bytes[end - 1] == 13) { // '\r'
                 end -= 1;
             }
-            out.push(fromUtf8Lossy(bytes[start..end]));
+            var part = s.sliceUtf8(start, end);
+            out.push(if (part.isOk()) part.take() else fromUtf8Lossy(bytes[start..end]));
             i += 1;
             start = i;
         } else {
@@ -663,7 +886,8 @@ public func lines(s: &const string) -> List[string] {
         }
     }
     if (start < n) {
-        out.push(fromUtf8Lossy(bytes[start..n]));
+        var part = s.sliceUtf8(start, n);
+        out.push(if (part.isOk()) part.take() else fromUtf8Lossy(bytes[start..n]));
     }
     return out;
 }
@@ -675,10 +899,13 @@ public func join(items: slice[string], sep: &const string) -> string {
     }
     var totalLen: usize = 0;
     for (var i: usize = 0; i < n; i += 1) {
-        totalLen += items.getUnchecked(i).len();
+        totalLen = totalLen.saturatingAdd(items.getUnchecked(i).len());
     }
     if (n > 1) {
-        totalLen += sep.len() * (n - 1);
+        const sepTotal = sep.len().checkedMul(n - 1);
+        if (sepTotal.hasValue()) {
+            totalLen = totalLen.saturatingAdd(sepTotal.value());
+        }
     }
     var sb = StringBuilder.withCapacity(totalLen);
     for (var i: usize = 0; i < n; i += 1) {

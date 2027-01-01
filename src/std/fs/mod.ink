@@ -1,8 +1,9 @@
 // std.fs — Cross-platform filesystem operations, RAII File, Metadata, OpenOptions, and directory traversal.
 
-from std.core import Result, fromUtf8, fromUtf8Lossy;
+from std.core import Result, fromUtf8Lossy, zeroed;
+from std.platform import isWindowsHost;
 from std.collections import List;
-from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, Seeker, Writer, readAll, writeAll;
+from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, Seeker, Writer, checkOsSize, checkOsUnit, queryPalString, readAll, readToString as ioReadToString, writeAll;
 from std.path import PathBuf;
 from std.time import SystemTime;
 
@@ -29,6 +30,12 @@ private struct RawFsMetadata {
     public var pad2: u32;
 }
 
+comptime {
+    if (typeInfo(RawFsMetadata).size.value() != 64) {
+        compileError("RawFsMetadata ABI layout mismatch: expected 64 bytes matching pal_fs.c InkFsMetadata");
+    }
+}
+
 #[abi("C"), linkImport("__ink_fs_open")]
 private func rtFsOpen(pathPtr: *const u8, pathLen: usize, flags: u32, mode: u32, outErr: *i32) -> i64;
 
@@ -43,9 +50,6 @@ private func rtFsWrite(handle: i64, buf: *const u8, len: usize, outErr: *i32) ->
 
 #[abi("C"), linkImport("__ink_fs_seek")]
 private func rtFsSeek(handle: i64, offset: i64, whence: u32, outErr: *i32) -> i64;
-
-#[abi("C"), linkImport("__ink_fs_flush")]
-private func rtFsFlush(handle: i64, outErr: *i32) -> i32;
 
 #[abi("C"), linkImport("__ink_fs_sync")]
 private func rtFsSync(handle: i64, dataOnly: u8, outErr: *i32) -> i32;
@@ -195,6 +199,10 @@ public struct OpenOptions {
     }
 }
 
+private func closedFileError() -> IoError {
+    return IoError(IoErrorKind.InvalidInput, "file is closed");
+}
+
 #[noncopyable]
 public struct File : Reader, Writer, Seeker, Closer {
     private var handle: i64;
@@ -225,13 +233,8 @@ public struct File : Reader, Writer, Seeker, Closer {
         return opts.open(path);
     }
 
-    public func isOpen(&const self) -> bool {
-        return self.handle >= 0;
-    }
-
-    public func rawHandle(&const self) -> i64 {
-        return self.handle;
-    }
+    public func isOpen(&const self) -> bool { return self.handle >= 0; }
+    public func rawHandle(&const self) -> i64 { return self.handle; }
 
     public func intoRawHandle(self) -> i64 {
         var owned = move(self);
@@ -241,39 +244,21 @@ public struct File : Reader, Writer, Seeker, Closer {
     }
 
     public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
-        if (self.handle < 0) {
-            return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
-        if (buf.len() == 0) {
-            return Result[usize, IoError].ok(0);
-        }
+        if (self.handle < 0) { return Result[usize, IoError].err(closedFileError()); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
         var err: i32 = 0;
-        const n = rtFsRead(self.handle, buf.asMutPtr(), buf.len(), addrOf(err));
-        if (n < 0) {
-            return Result[usize, IoError].err(IoError.fromOsError(err));
-        }
-        return Result[usize, IoError].ok(cast[usize](n));
+        return checkOsSize(rtFsRead(self.handle, buf.asMutPtr(), buf.len(), addrOf(err)), err);
     }
 
     public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
-        if (self.handle < 0) {
-            return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
-        if (buf.len() == 0) {
-            return Result[usize, IoError].ok(0);
-        }
+        if (self.handle < 0) { return Result[usize, IoError].err(closedFileError()); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
         var err: i32 = 0;
-        const n = rtFsWrite(self.handle, buf.asPtr(), buf.len(), addrOf(err));
-        if (n < 0) {
-            return Result[usize, IoError].err(IoError.fromOsError(err));
-        }
-        return Result[usize, IoError].ok(cast[usize](n));
+        return checkOsSize(rtFsWrite(self.handle, buf.asPtr(), buf.len(), addrOf(err)), err);
     }
 
     public func seek(&self, pos: SeekFrom) -> Result[u64, IoError] {
-        if (self.handle < 0) {
-            return Result[u64, IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
+        if (self.handle < 0) { return Result[u64, IoError].err(closedFileError()); }
         var err: i32 = 0;
         const next = rtFsSeek(self.handle, pos.offset, cast[u32](pos.origin), addrOf(err));
         if (next < 0) {
@@ -283,54 +268,31 @@ public struct File : Reader, Writer, Seeker, Closer {
     }
 
     public func flush(&self) -> Result[tuple[], IoError] {
-        if (self.handle < 0) {
-            return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
-        var err: i32 = 0;
-        if (rtFsFlush(self.handle, addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
+        if (self.handle < 0) { return Result[tuple[], IoError].err(closedFileError()); }
         return Result[tuple[], IoError].ok(());
     }
 
     public func syncAll(&self) -> Result[tuple[], IoError] {
-        if (self.handle < 0) {
-            return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
+        if (self.handle < 0) { return Result[tuple[], IoError].err(closedFileError()); }
         var err: i32 = 0;
-        if (rtFsSync(self.handle, 0, addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
+        return checkOsUnit(rtFsSync(self.handle, 0, addrOf(err)), err);
     }
 
     public func syncData(&self) -> Result[tuple[], IoError] {
-        if (self.handle < 0) {
-            return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
+        if (self.handle < 0) { return Result[tuple[], IoError].err(closedFileError()); }
         var err: i32 = 0;
-        if (rtFsSync(self.handle, 1, addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
+        return checkOsUnit(rtFsSync(self.handle, 1, addrOf(err)), err);
     }
 
     public func setLen(&self, size: u64) -> Result[tuple[], IoError] {
-        if (self.handle < 0) {
-            return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
+        if (self.handle < 0) { return Result[tuple[], IoError].err(closedFileError()); }
         var err: i32 = 0;
-        if (rtFsSetLen(self.handle, size, addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
+        return checkOsUnit(rtFsSetLen(self.handle, size, addrOf(err)), err);
     }
 
     public func metadata(&const self) -> Result[Metadata, IoError] {
-        if (self.handle < 0) {
-            return Result[Metadata, IoError].err(IoError(IoErrorKind.InvalidInput, "file is closed"));
-        }
-        var raw = RawFsMetadata(size = 0, fileType = 0, readonly = 0, modifiedSecs = 0, modifiedNanos = 0, pad0 = 0, createdSecs = 0, createdNanos = 0, pad1 = 0, accessedSecs = 0, accessedNanos = 0, pad2 = 0);
+        if (self.handle < 0) { return Result[Metadata, IoError].err(closedFileError()); }
+        var raw = zeroed[RawFsMetadata]();
         var err: i32 = 0;
         if (rtFsFstat(self.handle, ptrCast[*u8](addrOf(raw)), addrOf(err)) != 0) {
             return Result[Metadata, IoError].err(IoError.fromOsError(err));
@@ -345,10 +307,7 @@ public struct File : Reader, Writer, Seeker, Closer {
         const h = self.handle;
         self.handle = -1;
         var err: i32 = 0;
-        if (rtFsClose(h, addrOf(err)) != 0) {
-            return Result[tuple[], IoError].err(IoError.fromOsError(err));
-        }
-        return Result[tuple[], IoError].ok(());
+        return checkOsUnit(rtFsClose(h, addrOf(err)), err);
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -406,7 +365,7 @@ public struct ReadDir {
             const status = rtFsDirNext(self.iter, buf.asMutPtr(), cap, addrOf(outLen), addrOf(ft), addrOf(err));
             if (status == -2 && outLen > cap) {
                 freeBuffer[u8](buf);
-                cap = outLen + 16;
+                cap = outLen.saturatingAdd(16);
                 continue;
             }
             if (status == 0) {
@@ -435,7 +394,7 @@ public struct ReadDir {
             rtFsDirClose(self.iter);
         }
         self.iter = other.iter;
-        self.baseDir = other.baseDir;
+        swap(self.baseDir, other.baseDir);
         other.iter = nullptr;
     }
 
@@ -461,16 +420,12 @@ public func readFile(path: &const string) -> Result[List[u8], IoError] {
 }
 
 public func readToString(path: &const string) -> Result[string, IoError] {
-    var raw = readFile(path);
-    if (raw.isErr()) {
-        return Result[string, IoError].err(raw.takeError());
+    var fRes = File.open(path);
+    if (fRes.isErr()) {
+        return Result[string, IoError].err(fRes.takeError());
     }
-    const bytes = raw.take();
-    var parsed = fromUtf8(bytes.asSlice());
-    if (parsed.isErr()) {
-        return Result[string, IoError].err(IoError(IoErrorKind.InvalidData, parsed.error().message()));
-    }
-    return Result[string, IoError].ok(parsed.take());
+    var file = fRes.take();
+    return ioReadToString(file);
 }
 
 public func writeFile(path: &const string, data: slice[u8]) -> Result[tuple[], IoError] {
@@ -497,29 +452,19 @@ public func appendFile(path: &const string, data: slice[u8]) -> Result[tuple[], 
     return writeAll(file, data);
 }
 
-public func metadata(path: &const string) -> Result[Metadata, IoError] {
+private func statPath(path: &const string, followLinks: u8) -> Result[Metadata, IoError] {
     const pb = path.bytes();
-    var raw = RawFsMetadata(size = 0, fileType = 0, readonly = 0, modifiedSecs = 0, modifiedNanos = 0, pad0 = 0, createdSecs = 0, createdNanos = 0, pad1 = 0, accessedSecs = 0, accessedNanos = 0, pad2 = 0);
+    var raw = zeroed[RawFsMetadata]();
     var err: i32 = 0;
-    if (rtFsStat(pb.asPtr(), pb.len(), 1, ptrCast[*u8](addrOf(raw)), addrOf(err)) != 0) {
+    if (rtFsStat(pb.asPtr(), pb.len(), followLinks, ptrCast[*u8](addrOf(raw)), addrOf(err)) != 0) {
         return Result[Metadata, IoError].err(IoError.fromOsError(err));
     }
     return Result[Metadata, IoError].ok(Metadata.fromRaw(raw));
 }
 
-public func symlinkMetadata(path: &const string) -> Result[Metadata, IoError] {
-    const pb = path.bytes();
-    var raw = RawFsMetadata(size = 0, fileType = 0, readonly = 0, modifiedSecs = 0, modifiedNanos = 0, pad0 = 0, createdSecs = 0, createdNanos = 0, pad1 = 0, accessedSecs = 0, accessedNanos = 0, pad2 = 0);
-    var err: i32 = 0;
-    if (rtFsStat(pb.asPtr(), pb.len(), 0, ptrCast[*u8](addrOf(raw)), addrOf(err)) != 0) {
-        return Result[Metadata, IoError].err(IoError.fromOsError(err));
-    }
-    return Result[Metadata, IoError].ok(Metadata.fromRaw(raw));
-}
-
-public func exists(path: &const string) -> bool {
-    return metadata(path).isOk();
-}
+public func metadata(path: &const string) -> Result[Metadata, IoError] { return statPath(path, 1); }
+public func symlinkMetadata(path: &const string) -> Result[Metadata, IoError] { return statPath(path, 0); }
+public func exists(path: &const string) -> bool { return metadata(path).isOk(); }
 
 public func isFile(path: &const string) -> bool {
     const m = metadata(path);
@@ -534,14 +479,14 @@ public func isDir(path: &const string) -> bool {
 public func createDir(path: &const string) -> Result[tuple[], IoError] {
     const pb = path.bytes();
     var err: i32 = 0;
-    if (rtFsMkdir(pb.asPtr(), pb.len(), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
-    }
-    return Result[tuple[], IoError].ok(());
+    return checkOsUnit(rtFsMkdir(pb.asPtr(), pb.len(), addrOf(err)), err);
 }
 
 public func createDirAll(path: &const string) -> Result[tuple[], IoError] {
-    if (path.isEmpty() || isDir(path)) {
+    if (path.isEmpty()) {
+        return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "failed to create directory with empty path"));
+    }
+    if (isDir(path)) {
         return Result[tuple[], IoError].ok(());
     }
     var firstTry = createDir(path);
@@ -550,6 +495,9 @@ public func createDirAll(path: &const string) -> Result[tuple[], IoError] {
     }
     if (firstTry.error().kind == IoErrorKind.AlreadyExists && isDir(path)) {
         return Result[tuple[], IoError].ok(());
+    }
+    if (firstTry.error().kind != IoErrorKind.NotFound) {
+        return firstTry;
     }
     const parentOpt = PathBuf(path).parent();
     if (parentOpt.hasValue() && !parentOpt.value().isEmpty()) {
@@ -571,19 +519,26 @@ public func createDirAll(path: &const string) -> Result[tuple[], IoError] {
 public func removeFile(path: &const string) -> Result[tuple[], IoError] {
     const pb = path.bytes();
     var err: i32 = 0;
-    if (rtFsRemoveFile(pb.asPtr(), pb.len(), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
-    }
-    return Result[tuple[], IoError].ok(());
+    return checkOsUnit(rtFsRemoveFile(pb.asPtr(), pb.len(), addrOf(err)), err);
 }
 
 public func removeDir(path: &const string) -> Result[tuple[], IoError] {
     const pb = path.bytes();
     var err: i32 = 0;
-    if (rtFsRemoveDir(pb.asPtr(), pb.len(), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
+    return checkOsUnit(rtFsRemoveDir(pb.asPtr(), pb.len(), addrOf(err)), err);
+}
+
+private func removeSymlinkEntry(path: &const string) -> Result[tuple[], IoError] {
+    var rf = removeFile(path);
+    if (rf.isOk() || !isWindowsHost()) {
+        return rf;
     }
-    return Result[tuple[], IoError].ok(());
+    // Windows directory symlinks and junctions require RemoveDirectoryW rather than DeleteFileW.
+    var rd = removeDir(path);
+    if (rd.isOk()) {
+        return rd;
+    }
+    return rf;
 }
 
 public func readDir(path: &const string) -> Result[ReadDir, IoError] {
@@ -597,6 +552,14 @@ public func readDir(path: &const string) -> Result[ReadDir, IoError] {
 }
 
 public func removeDirAll(path: &const string) -> Result[tuple[], IoError] {
+    // Never follow a root symlink into an external directory tree.
+    var rootMeta = symlinkMetadata(path);
+    if (rootMeta.isErr()) {
+        return Result[tuple[], IoError].err(rootMeta.takeError());
+    }
+    if (rootMeta.value().isSymlink()) {
+        return removeSymlinkEntry(path);
+    }
     var iterRes = readDir(path);
     if (iterRes.isErr()) {
         return Result[tuple[], IoError].err(iterRes.takeError());
@@ -613,7 +576,12 @@ public func removeDirAll(path: &const string) -> Result[tuple[], IoError] {
         }
         const entry = entryRes.take();
         const childPath = entry.path.toString();
-        if (entry.isDir() && !entry.isSymlink()) {
+        if (entry.isSymlink()) {
+            var rl = removeSymlinkEntry(childPath);
+            if (rl.isErr()) {
+                return rl;
+            }
+        } elif (entry.isDir()) {
             var sub = removeDirAll(childPath);
             if (sub.isErr()) {
                 return sub;
@@ -632,86 +600,48 @@ public func rename(oldPath: &const string, newPath: &const string) -> Result[tup
     const ob = oldPath.bytes();
     const nb = newPath.bytes();
     var err: i32 = 0;
-    if (rtFsRename(ob.asPtr(), ob.len(), nb.asPtr(), nb.len(), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
-    }
-    return Result[tuple[], IoError].ok(());
+    return checkOsUnit(rtFsRename(ob.asPtr(), ob.len(), nb.asPtr(), nb.len(), addrOf(err)), err);
 }
 
 public func copyFile(srcPath: &const string, dstPath: &const string) -> Result[tuple[], IoError] {
     const sb = srcPath.bytes();
     const db = dstPath.bytes();
     var err: i32 = 0;
-    if (rtFsCopy(sb.asPtr(), sb.len(), db.asPtr(), db.len(), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
-    }
-    return Result[tuple[], IoError].ok(());
+    return checkOsUnit(rtFsCopy(sb.asPtr(), sb.len(), db.asPtr(), db.len(), addrOf(err)), err);
 }
 
 public func symlink(target: &const string, linkPath: &const string, isDirLink: bool = false) -> Result[tuple[], IoError] {
     const tb = target.bytes();
     const lb = linkPath.bytes();
     var err: i32 = 0;
-    if (rtFsSymlink(tb.asPtr(), tb.len(), lb.asPtr(), lb.len(), if (isDirLink) cast[u8](1) else cast[u8](0), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
-    }
-    return Result[tuple[], IoError].ok(());
+    return checkOsUnit(rtFsSymlink(tb.asPtr(), tb.len(), lb.asPtr(), lb.len(), if (isDirLink) cast[u8](1) else cast[u8](0), addrOf(err)), err);
 }
 
 public func hardLink(srcPath: &const string, dstPath: &const string) -> Result[tuple[], IoError] {
     const sb = srcPath.bytes();
     const db = dstPath.bytes();
     var err: i32 = 0;
-    if (rtFsHardLink(sb.asPtr(), sb.len(), db.asPtr(), db.len(), addrOf(err)) != 0) {
-        return Result[tuple[], IoError].err(IoError.fromOsError(err));
-    }
-    return Result[tuple[], IoError].ok(());
+    return checkOsUnit(rtFsHardLink(sb.asPtr(), sb.len(), db.asPtr(), db.len(), addrOf(err)), err);
 }
 
 public func readLink(path: &const string) -> Result[PathBuf, IoError] {
     const pb = path.bytes();
-    var cap: usize = 512;
-    while (true) {
-        const buf = allocBuffer[u8](cap);
-        var outLen: usize = 0;
-        var err: i32 = 0;
-        const status = rtFsReadLink(pb.asPtr(), pb.len(), buf.asMutPtr(), cap, addrOf(outLen), addrOf(err));
-        if (status == -1 && outLen > cap) {
-            freeBuffer[u8](buf);
-            cap = outLen + 16;
-            continue;
-        }
-        if (status != 1) {
-            freeBuffer[u8](buf);
-            return Result[PathBuf, IoError].err(IoError.fromOsError(err));
-        }
-        const view: slice[u8] = buf;
-        const out = PathBuf(fromUtf8Lossy(view[0..outLen]));
-        freeBuffer[u8](buf);
-        return Result[PathBuf, IoError].ok(move(out));
+    var r = queryPalString(lambda[pb](buf: *u8, cap: usize, outLen: *usize, outErr: *i32) -> i32 {
+        return rtFsReadLink(pb.asPtr(), pb.len(), buf, cap, outLen, outErr);
+    }, 512);
+    if (r.isErr()) {
+        return Result[PathBuf, IoError].err(r.takeError());
     }
+    return Result[PathBuf, IoError].ok(PathBuf(r.take()));
 }
 
 public func canonicalize(path: &const string) -> Result[PathBuf, IoError] {
     const pb = path.bytes();
-    var cap: usize = 512;
-    while (true) {
-        const buf = allocBuffer[u8](cap);
-        var outLen: usize = 0;
-        var err: i32 = 0;
-        const status = rtFsCanonicalize(pb.asPtr(), pb.len(), buf.asMutPtr(), cap, addrOf(outLen), addrOf(err));
-        if (status == -1 && outLen > cap) {
-            freeBuffer[u8](buf);
-            cap = outLen + 16;
-            continue;
-        }
-        if (status != 1) {
-            freeBuffer[u8](buf);
-            return Result[PathBuf, IoError].err(IoError.fromOsError(err));
-        }
-        const view: slice[u8] = buf;
-        const out = PathBuf(fromUtf8Lossy(view[0..outLen]));
-        freeBuffer[u8](buf);
-        return Result[PathBuf, IoError].ok(move(out));
+    var r = queryPalString(lambda[pb](buf: *u8, cap: usize, outLen: *usize, outErr: *i32) -> i32 {
+        return rtFsCanonicalize(pb.asPtr(), pb.len(), buf, cap, outLen, outErr);
+    }, 512);
+    if (r.isErr()) {
+        return Result[PathBuf, IoError].err(r.takeError());
     }
+    return Result[PathBuf, IoError].ok(PathBuf(r.take()));
 }

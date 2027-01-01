@@ -1,9 +1,13 @@
-// std.task — Task handle, local & multi-thread executors, combinators, Duration timers, CancellationToken, AsyncNotify, AsyncSemaphore, AsyncMutex, AsyncChannel, and ThreadPool.
+// std.task — Task handle, LocalExecutor, cooperative M:N MultiThreadExecutor & MtJoinHandle, combinators, nanosecond Duration/Instant timers, OS I/O reactor wait, CompletionSource/fromCallback, and ThreadPool.
+// Async synchronization primitives live in std.task.sync; async channels & oneshot live in std.task.channel.
 
-from std.collections import Deque, List;
-from std.memory import Arc;
+from std.core import trapContractAssertion;
+from std.platform import cpuCount;
 from std.time import Duration, Instant;
-from std.concurrency import Atomic, MemoryOrder, Mutex, Sender, Thread, VoidThreadHandle, channel;
+
+// ============================================================================
+// Runtime C ABI bindings
+// ============================================================================
 
 private using NativeAction = #[abi("C")] func(*u8) -> void;
 
@@ -28,11 +32,47 @@ private func rtExecutorTick(exec: *u8) -> u8;
 #[abi("C"), linkImport("__ink_executor_request_cancel")]
 private func rtExecutorRequestCancel(exec: *u8) -> void;
 
+#[abi("C"), linkImport("__ink_mt_executor_create")]
+private func rtMtExecutorCreate(workers: usize) -> *u8;
+
+#[abi("C"), linkImport("__ink_mt_executor_shutdown")]
+private func rtMtExecutorShutdown(exec: *u8) -> void;
+
+#[abi("C"), linkImport("__ink_mt_executor_destroy")]
+private func rtMtExecutorDestroy(exec: *u8) -> void;
+
+#[abi("C"), linkImport("__ink_mt_executor_spawn")]
+private func rtMtExecutorSpawn(exec: *u8, frame: *u8, dispatch: *const u8, resSize: usize, resAlign: usize, resDrop: NativeAction) -> *u8;
+
+#[abi("C"), linkImport("__ink_mt_executor_block_on")]
+private func rtMtExecutorBlockOn(exec: *u8, frame: *u8, dispatch: *const u8, out: *u8) -> void;
+
+#[abi("C"), linkImport("__ink_mt_handle_request_cancel")]
+private func rtMtHandleRequestCancel(handle: *u8) -> void;
+
+#[abi("C"), linkImport("__ink_mt_handle_join")]
+private func rtMtHandleJoin(handle: *u8, out: *u8) -> u8;
+
+#[abi("C"), linkImport("__ink_mt_handle_wait_create")]
+private func rtMtHandleWaitCreate(handle: *u8, outFrame: **u8, outDispatch: **const u8) -> void;
+
+#[abi("C"), linkImport("__ink_mt_handle_destroy")]
+private func rtMtHandleDestroy(handle: *u8) -> void;
+
 #[abi("C"), linkImport("__ink_yield_now_create")]
 private func rtYieldNowCreate(outFrame: **u8, outDispatch: **const u8) -> void;
 
 #[abi("C"), linkImport("__ink_sleep_create")]
 private func rtSleepCreate(ms: u64, outFrame: **u8, outDispatch: **const u8) -> void;
+
+#[abi("C"), linkImport("__ink_sleep_ns_create")]
+private func rtSleepNsCreate(nanos: u64, outFrame: **u8, outDispatch: **const u8) -> void;
+
+#[abi("C"), linkImport("__ink_sleep_until_ns_create")]
+private func rtSleepUntilNsCreate(deadlineNs: u64, outFrame: **u8, outDispatch: **const u8) -> void;
+
+#[abi("C"), linkImport("__ink_net_wait_ready_create")]
+private func rtNetWaitReadyCreate(sock: i64, events: u32, outFrame: **u8, outDispatch: **const u8) -> void;
 
 #[abi("C"), linkImport("__ink_group_create")]
 private func rtGroupCreate() -> *u8;
@@ -73,6 +113,9 @@ private func rtJoinRelease(state: *u8) -> void;
 #[abi("C"), linkImport("__ink_timeout_create")]
 private func rtTimeoutCreate(frame: *u8, dispatch: *const u8, ms: u64, resSize: usize, resAlign: usize, resDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
 
+#[abi("C"), linkImport("__ink_timeout_ns_create")]
+private func rtTimeoutNsCreate(frame: *u8, dispatch: *const u8, nanos: u64, resSize: usize, resAlign: usize, resDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
+
 #[abi("C"), linkImport("__ink_completion_source_retain")]
 private func rtCompletionRetain(state: *u8) -> *u8;
 
@@ -92,7 +135,7 @@ private func rtCompletionConfirmStopped(state: *u8) -> void;
 private func rtCallbackTaskCreate(context: *u8, start: #[abi("C")] func(*u8, *u8, **u8, *NativeAction, *NativeAction) -> void, drop: NativeAction, size: usize, align: usize, resultDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
 
 #[abi("C"), linkImport("__ink_threadpool_submit_create")]
-private func rtThreadPoolSubmit(pool: *u8, entry: *u8, input: *u8, inputSize: usize, inputAlign: usize, inputDrop: NativeAction, size: usize, align: usize, resultDrop: NativeAction, invoke: #[abi("C")] func(*u8, *u8, *u8) -> void, outFrame: **u8, outDispatch: **const u8) -> void;
+private func rtThreadPoolSubmit(pool: *u8, input: *u8, inputSize: usize, inputAlign: usize, inputDrop: NativeAction, size: usize, align: usize, resultDrop: NativeAction, invoke: #[abi("C")] func(*u8, *u8) -> void, outFrame: **u8, outDispatch: **const u8) -> void;
 
 #[abi("C"), linkImport("__ink_threadpool_create")]
 private func rtThreadPoolCreate(workers: usize) -> *u8;
@@ -100,12 +143,12 @@ private func rtThreadPoolCreate(workers: usize) -> *u8;
 #[abi("C"), linkImport("__ink_threadpool_destroy")]
 private func rtThreadPoolDestroy(pool: *u8) -> void;
 
-private comptime const ContractAssertion: u32 = 11;
 private comptime const RunStateCompleted: u8 = 1;
 private comptime const RunStateCancelled: u8 = 2;
 
-#[abi("C"), linkImport("__ink_trap")]
-private func rtTrap(code: u32) -> void;
+// ============================================================================
+// Private slot layout helpers
+// ============================================================================
 
 template[T: type]
 private comptime func isRefType() -> bool {
@@ -170,6 +213,10 @@ private func takeSlot(slot: *u8) -> T {
     }
 }
 
+// ============================================================================
+// Task[T] — Well-known coroutine handle bound by compiler sema
+// ============================================================================
+
 template[T: type]
 #[noncopyable]
 public struct Task {
@@ -202,6 +249,10 @@ public struct Task {
         }
     }
 }
+
+// ============================================================================
+// LocalExecutor & run[T]
+// ============================================================================
 
 template[T: type]
 public func run(task: Task[T]) -> T {
@@ -258,6 +309,17 @@ public struct LocalExecutor {
         rtExecutorRequestCancel(self.state);
     }
 
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.state != nullptr) {
+            rtExecutorDestroy(self.state);
+        }
+        self.state = other.state;
+        other.state = nullptr;
+    }
+
     public func __deinit__(&self) -> void {
         if (self.state != nullptr) {
             rtExecutorDestroy(self.state);
@@ -266,10 +328,21 @@ public struct LocalExecutor {
     }
 }
 
+// ============================================================================
+// Timers & OS I/O Reactor readiness primitive
+// ============================================================================
+
 public func yieldNow() -> Task[void] {
     var f: *u8 = nullptr;
     var d: *const u8 = nullptr;
     rtYieldNowCreate(addrOf(f), addrOf(d));
+    return Task[void](f, d);
+}
+
+public func sleep(duration: Duration) -> Task[void] {
+    var f: *u8 = nullptr;
+    var d: *const u8 = nullptr;
+    rtSleepNsCreate(duration.asNanos(), addrOf(f), addrOf(d));
     return Task[void](f, d);
 }
 
@@ -280,16 +353,19 @@ public func sleep(milliseconds: u64) -> Task[void] {
     return Task[void](f, d);
 }
 
+public func sleepMillis(milliseconds: u64) -> Task[void] {
+    return sleep(milliseconds);
+}
+
 public func sleepDuration(duration: Duration) -> Task[void] {
-    return sleep(duration.asMillis());
+    return sleep(duration);
 }
 
 public func sleepUntil(deadline: Instant) -> Task[void] {
-    const now = Instant.now();
-    if (deadline <= now) {
-        return yieldNow();
-    }
-    return sleep(deadline.durationSince(now).asMillis());
+    var f: *u8 = nullptr;
+    var d: *const u8 = nullptr;
+    rtSleepUntilNsCreate(deadline.asRawNanos(), addrOf(f), addrOf(d));
+    return Task[void](f, d);
 }
 
 public struct Interval {
@@ -311,6 +387,35 @@ public struct Interval {
         return sleepUntil(target);
     }
 }
+
+#[repr("C")]
+public struct IoReadyResult {
+    public var revents: u32;
+    public var osErr: i32;
+
+    public func __construct__(&self, revents: u32 = 0, osErr: i32 = 0) -> void {
+        self.revents = revents;
+        self.osErr = osErr;
+    }
+}
+
+comptime {
+    if (typeInfo(IoReadyResult).size.value() != 8) {
+        compileError("IoReadyResult ABI layout mismatch: expected 8 bytes matching task_reactor.c InkNetWaitResult");
+    }
+}
+
+// Reactor-backed non-blocking socket readiness task (events: 1 = read, 2 = write).
+public func waitIoReady(sock: i64, events: u32) -> Task[IoReadyResult] {
+    var f: *u8 = nullptr;
+    var d: *const u8 = nullptr;
+    rtNetWaitReadyCreate(sock, events, addrOf(f), addrOf(d));
+    return Task[IoReadyResult](f, d);
+}
+
+// ============================================================================
+// Structured concurrency combinators: join, TaskGroup, JoinHandle, race, timeout
+// ============================================================================
 
 template[T: type]
 private func addBranch(state: *u8, task: Task[T]) -> void {
@@ -407,6 +512,27 @@ public struct JoinHandle {
         }
     }
 
+    public func wait(self) -> Task[T] {
+        var owned = move(self);
+        const st = owned.state;
+        owned.state = nullptr;
+        var f: *u8 = nullptr;
+        var d: *const u8 = nullptr;
+        rtJoinHandleWaitCreate(st, addrOf(f), addrOf(d));
+        return Task[T](f, d);
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.state != nullptr) {
+            rtJoinHandleDestroy(self.state);
+        }
+        self.state = other.state;
+        other.state = nullptr;
+    }
+
     public func __deinit__(&self) -> void {
         if (self.state != nullptr) {
             rtJoinHandleDestroy(self.state);
@@ -417,21 +543,17 @@ public struct JoinHandle {
 
 template[T: type]
 public func wait(handle: JoinHandle[T]) -> Task[T] {
-    const st = handle.state;
-    handle.state = nullptr;
-    var f: *u8 = nullptr;
-    var d: *const u8 = nullptr;
-    rtJoinHandleWaitCreate(st, addrOf(f), addrOf(d));
-    return Task[T](f, d);
+    return move(handle).wait();
 }
 
 template[T: type]
 private func consumeResult(state: &*u8) -> T {
-    const slot = state;
-    state = nullptr;
     comptime if (T == void) ${
+        state = nullptr;
         return;
     } else ${
+        const slot = state;
+        state = nullptr;
         return takeSlot[T](slot);
     }
 }
@@ -481,7 +603,7 @@ public struct TimeoutResult {
 
     public func take(self) -> T {
         if (self.state == nullptr) {
-            rtTrap(ContractAssertion);
+            trapContractAssertion();
         }
         return consumeResult[T](self.state);
     }
@@ -489,6 +611,16 @@ public struct TimeoutResult {
     public func __deinit__(&self) -> void {
         discardResult[T](self.state);
     }
+}
+
+template[T: type]
+public func timeout(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] {
+    const (f, d) = task.intoRawParts();
+    var outF: *u8 = nullptr;
+    var outD: *const u8 = nullptr;
+    const layout = slotLayout[T]();
+    rtTimeoutNsCreate(f, d, duration.asNanos(), layout.size, layout.align, layout.drop, addrOf(outF), addrOf(outD));
+    return Task[TimeoutResult[T]](outF, outD);
 }
 
 template[T: type]
@@ -502,9 +634,18 @@ public func timeout(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] 
 }
 
 template[T: type]
-public func timeoutDuration(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] {
-    return timeout[T](move(task), duration.asMillis());
+public func timeoutMillis(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] {
+    return timeout[T](move(task), milliseconds);
 }
+
+template[T: type]
+public func timeoutDuration(task: Task[T], duration: Duration) -> Task[TimeoutResult[T]] {
+    return timeout[T](move(task), duration);
+}
+
+// ============================================================================
+// CompletionSource[T] & fromCallback[T]
+// ============================================================================
 
 template[T: type]
 public struct CompletionSource {
@@ -543,14 +684,31 @@ public struct CompletionSource {
     }
 
     comptime if (T == void) ${
-        public func complete(&const self) -> void {
+        // Returns true if this call published completion, false if already completed or cancelled.
+        public func complete(&const self) -> bool {
             var slot: *u8 = nullptr;
             if (rtCompletionTryAcquire(self.state, addrOf(slot)) != 0) {
                 rtCompletionFinishPublish(self.state);
+                return true;
             }
+            return false;
         }
     } else ${
-        public func complete(&const self, value: T) -> void {
+        comptime if (isMovable(T) && !isRefType[T]()) ${
+            // Attempts to publish `value`. Returns None on success, or Some(value) if already completed/cancelled.
+            public func tryComplete(&const self, value: T) -> optional[T] {
+                var slot: *u8 = nullptr;
+                if (rtCompletionTryAcquire(self.state, addrOf(slot)) != 0) {
+                    _ = new[ptrCast[*T](slot)] T(move(value));
+                    rtCompletionFinishPublish(self.state);
+                    return optional[T]();
+                }
+                return optional[T](move(value));
+            }
+        }
+
+        // Returns true if this call published completion, false if already completed or cancelled.
+        public func complete(&const self, value: T) -> bool {
             var slot: *u8 = nullptr;
             if (rtCompletionTryAcquire(self.state, addrOf(slot)) != 0) {
                 comptime if (isRefType[T]()) ${
@@ -559,7 +717,9 @@ public struct CompletionSource {
                     _ = new[ptrCast[*T](slot)] T(move(value));
                 }
                 rtCompletionFinishPublish(self.state);
+                return true;
             }
+            return false;
         }
     }
 
@@ -606,12 +766,16 @@ public func fromCallback(start: func(CompletionSource[T]) -> func() -> void) -> 
     return Task[T](f, d);
 }
 
+// ============================================================================
+// ThreadPool — Blocking/CPU offload pool returning Task[R]
+// ============================================================================
+
 template[A: type, R: type]
 private using JobPayload = tuple[func_ptr(A) -> R, A];
 
 template[A: type, R: type]
 #[abi("C"), allow(manual_move)]
-private func invokeJob(_: *u8, slot: *u8, output: *u8) -> void {
+private func invokeJob(slot: *u8, output: *u8) -> void {
     var (entry, input) = move(*ptrCast[*JobPayload[A, R]](slot));
     comptime if (R == void) ${
         entry(move(input));
@@ -624,10 +788,12 @@ private func invokeJob(_: *u8, slot: *u8, output: *u8) -> void {
 
 template[R: type] where (!typeInfo(R).isComptimeOnly)
 #[abi("C"), allow(manual_move)]
-private func invokeClosureJob(_: *u8, slot: *u8, output: *u8) -> void {
+private func invokeClosureJob(slot: *u8, output: *u8) -> void {
     var f = move(*ptrCast[*func() -> R](slot));
     comptime if (R == void) ${
         f();
+    } elif (isRefType[R]()) ${
+        _ = new[ptrCast[*tuple[R]](output)] tuple[R]((f(),));
     } else ${
         _ = new[ptrCast[*R](output)] R(f());
     }
@@ -637,21 +803,22 @@ private func invokeClosureJob(_: *u8, slot: *u8, output: *u8) -> void {
 public struct ThreadPool {
     private var state: *u8;
 
-    public func __construct__(&self, workers: usize) -> void {
-        self.state = rtThreadPoolCreate(workers);
+    public func __construct__(&self, workers: usize = 0) -> void {
+        const n = if (workers == 0) cpuCount() else workers;
+        self.state = rtThreadPoolCreate(if (n == 0) cast[usize](1) else n);
     }
 
     template[A: type, R: type] where (isMovable(A))
     public func submit(&self, entry: func_ptr(A) -> R, input: A) -> Task[R] {
         if (entry == nullptr) {
-            rtTrap(ContractAssertion);
+            trapContractAssertion();
         }
         var payload = ResultSlot[JobPayload[A, R]](value = (entry, move(input)));
         const inputLayout = slotLayout[JobPayload[A, R]]();
         const resultLayout = slotLayout[R]();
         var f: *u8 = nullptr;
         var d: *const u8 = nullptr;
-        rtThreadPoolSubmit(self.state, self.state, ptrCast[*u8](addrOf(payload.value)), inputLayout.size, inputLayout.align, inputLayout.drop, resultLayout.size, resultLayout.align, resultLayout.drop, invokeJob[A, R], addrOf(f), addrOf(d));
+        rtThreadPoolSubmit(self.state, ptrCast[*u8](addrOf(payload.value)), inputLayout.size, inputLayout.align, inputLayout.drop, resultLayout.size, resultLayout.align, resultLayout.drop, invokeJob[A, R], addrOf(f), addrOf(d));
         return Task[R](f, d);
     }
 
@@ -662,8 +829,19 @@ public struct ThreadPool {
         const resultLayout = slotLayout[R]();
         var f: *u8 = nullptr;
         var d: *const u8 = nullptr;
-        rtThreadPoolSubmit(self.state, self.state, ptrCast[*u8](addrOf(payload.value)), inputLayout.size, inputLayout.align, inputLayout.drop, resultLayout.size, resultLayout.align, resultLayout.drop, invokeClosureJob[R], addrOf(f), addrOf(d));
+        rtThreadPoolSubmit(self.state, ptrCast[*u8](addrOf(payload.value)), inputLayout.size, inputLayout.align, inputLayout.drop, resultLayout.size, resultLayout.align, resultLayout.drop, invokeClosureJob[R], addrOf(f), addrOf(d));
         return Task[R](f, d);
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.state != nullptr) {
+            rtThreadPoolDestroy(self.state);
+        }
+        self.state = other.state;
+        other.state = nullptr;
     }
 
     public func __deinit__(&self) -> void {
@@ -675,685 +853,150 @@ public struct ThreadPool {
 }
 
 // ============================================================================
-// CancellationSource & CancellationToken — Cooperative async cancellation
+// MtJoinHandle[T] & MultiThreadExecutor — Cooperative M:N multi-threaded executor
 // ============================================================================
 
-#[noncopyable, nonmovable]
-private struct CancelState {
-    public var mtx: Mutex;
-    public var cancelled: Atomic[u8];
-    #[mutable]
-    public var waiters: List[CompletionSource[void]];
-
-    public func __construct__(&self) -> void {
-        self.mtx = Mutex();
-        self.cancelled = Atomic[u8](0);
-        self.waiters = List[CompletionSource[void]]();
-    }
-}
-
-public struct CancellationToken {
-    private var state: Arc[CancelState];
-
-    private func __construct__(&self, state: Arc[CancelState]) -> void {
-        self.state = move(state);
-    }
-
-    public func isCancelled(&const self) -> bool {
-        return self.state.get().cancelled.load(MemoryOrder.Acquire) != 0;
-    }
-
-    public func cancelled(&const self) -> Task[void] {
-        const st = self.state.clone();
-        return fromCallback[void](lambda[st = move(st)](src: CompletionSource[void]) -> func() -> void {
-            const s: &const CancelState = st.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.cancelled.load(MemoryOrder.Acquire) != 0) {
-                src.complete();
-            } else {
-                s.waiters.push(src);
-            }
-            return lambda[src = move(src)]() -> void {
-                src.confirmStopped();
-            };
-        });
-    }
-
-    public func clone(&const self) -> Self {
-        return Self(self.state.clone());
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
-    }
-}
-
-public struct CancellationSource {
-    private var state: Arc[CancelState];
-
-    public func __construct__(&self) -> void {
-        self.state = Arc[CancelState].make();
-    }
-
-    private func __construct__(&self, existing: Arc[CancelState]) -> void {
-        self.state = move(existing);
-    }
-
-    public func token(&const self) -> CancellationToken {
-        return CancellationToken(self.state.clone());
-    }
-
-    public func isCancelled(&const self) -> bool {
-        return self.state.get().cancelled.load(MemoryOrder.Acquire) != 0;
-    }
-
-    public func cancel(&const self) -> void {
-        const s: &const CancelState = self.state.get();
-        var toWake = List[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.cancelled.exchange(1, MemoryOrder.AcqRel) != 0) {
-                return;
-            }
-            while (!s.waiters.isEmpty()) {
-                var w = s.waiters.pop();
-                toWake.push(w.take());
-            }
-        }
-        for (var i: usize = 0; i < toWake.len(); i += 1) {
-            toWake[i].complete();
-        }
-    }
-
-    public func clone(&const self) -> Self {
-        return Self(self.state.clone());
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
-    }
-}
-
-// ============================================================================
-// AsyncNotify — Single/broadcast async task notification primitive
-// ============================================================================
-
-#[noncopyable, nonmovable]
-private struct NotifyState {
-    public var mtx: Mutex;
-    #[mutable]
-    public var storedPermits: usize;
-    #[mutable]
-    public var waiters: Deque[CompletionSource[void]];
-
-    public func __construct__(&self) -> void {
-        self.mtx = Mutex();
-        self.storedPermits = 0;
-        self.waiters = Deque[CompletionSource[void]]();
-    }
-}
-
-public struct AsyncNotify {
-    private var state: Arc[NotifyState];
-
-    public func __construct__(&self) -> void {
-        self.state = Arc[NotifyState].make();
-    }
-
-    private func __construct__(&self, existing: Arc[NotifyState]) -> void {
-        self.state = move(existing);
-    }
-
-    public func notifyOne(&const self) -> void {
-        const s: &const NotifyState = self.state.get();
-        var waiter = optional[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            if (!s.waiters.isEmpty()) {
-                waiter = s.waiters.popFront();
-            } else {
-                s.storedPermits = 1;
-            }
-        }
-        if (waiter.hasValue()) {
-            waiter.value().complete();
-        }
-    }
-
-    public func notifyAll(&const self) -> void {
-        const s: &const NotifyState = self.state.get();
-        var toWake = List[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            while (!s.waiters.isEmpty()) {
-                var w = s.waiters.popFront();
-                toWake.push(w.take());
-            }
-        }
-        for (var i: usize = 0; i < toWake.len(); i += 1) {
-            toWake[i].complete();
-        }
-    }
-
-    public func notified(&const self) -> Task[void] {
-        const st = self.state.clone();
-        return fromCallback[void](lambda[st = move(st)](src: CompletionSource[void]) -> func() -> void {
-            const s: &const NotifyState = st.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.storedPermits > 0) {
-                s.storedPermits -= 1;
-                src.complete();
-            } else {
-                s.waiters.pushBack(src);
-            }
-            return lambda[src = move(src)]() -> void {
-                src.confirmStopped();
-            };
-        });
-    }
-
-    public func clone(&const self) -> Self {
-        return Self(self.state.clone());
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
-    }
-}
-
-// ============================================================================
-// AsyncSemaphore & AsyncMutex[T] — Non-blocking async synchronization
-// ============================================================================
-
-#[noncopyable, nonmovable]
-private struct AsyncSemState {
-    public var mtx: Mutex;
-    #[mutable]
-    public var permits: usize;
-    #[mutable]
-    public var waiters: Deque[CompletionSource[void]];
-
-    public func __construct__(&self, permits: usize) -> void {
-        self.mtx = Mutex();
-        self.permits = permits;
-        self.waiters = Deque[CompletionSource[void]]();
-    }
-}
-
+template[T: type]
 #[noncopyable]
-public struct AsyncSemaphorePermit {
-    private var state: Arc[AsyncSemState];
-    private var active: bool;
+public struct MtJoinHandle {
+    private var handle: *u8;
 
-    private func __construct__(&self, state: Arc[AsyncSemState]) -> void {
-        self.state = move(state);
-        self.active = true;
+    private func __construct__(&self, handle: *u8) -> void {
+        self.handle = handle;
     }
 
-    public func release(self) -> void {
+    public func requestCancel(&const self) -> void {
+        if (self.handle != nullptr) {
+            rtMtHandleRequestCancel(self.handle);
+        }
+    }
+
+    // Cooperatively await completion of the spawned task from inside any async task.
+    public func wait(self) -> Task[T] {
         var owned = move(self);
-        owned.dropPermit();
+        const h = owned.handle;
+        owned.handle = nullptr;
+        var f: *u8 = nullptr;
+        var d: *const u8 = nullptr;
+        rtMtHandleWaitCreate(h, addrOf(f), addrOf(d));
+        return Task[T](f, d);
     }
 
-    private func dropPermit(&self) -> void {
-        if (!self.active) {
-            return;
-        }
-        self.active = false;
-        const s: &const AsyncSemState = self.state.get();
-        var waiter = optional[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            if (!s.waiters.isEmpty()) {
-                waiter = s.waiters.popFront();
-            } else {
-                s.permits += 1;
-            }
-        }
-        if (waiter.hasValue()) {
-            waiter.value().complete();
-        }
-    }
-
-    public func __deinit__(&self) -> void {
-        self.dropPermit();
-    }
-}
-
-public struct AsyncSemaphore {
-    private var state: Arc[AsyncSemState];
-
-    public func __construct__(&self, permits: usize) -> void {
-        self.state = Arc[AsyncSemState].make(permits);
-    }
-
-    private func __construct__(&self, existing: Arc[AsyncSemState]) -> void {
-        self.state = move(existing);
-    }
-
-    public func available(&const self) -> usize {
-        const s: &const AsyncSemState = self.state.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        return s.permits;
-    }
-
-    public func tryAcquire(&const self) -> optional[AsyncSemaphorePermit] {
-        const s: &const AsyncSemState = self.state.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        if (s.permits == 0) {
-            return optional[AsyncSemaphorePermit]();
-        }
-        s.permits -= 1;
-        return optional[AsyncSemaphorePermit](AsyncSemaphorePermit(self.state.clone()));
-    }
-
-    public async func acquire(&const self) -> Task[AsyncSemaphorePermit] {
-        const st = self.state.clone();
-        await fromCallback[void](lambda[st = move(st)](src: CompletionSource[void]) -> func() -> void {
-            const s: &const AsyncSemState = st.get();
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.permits > 0) {
-                s.permits -= 1;
-                src.complete();
-            } else {
-                s.waiters.pushBack(src);
-            }
-            return lambda[src = move(src)]() -> void {
-                src.confirmStopped();
-            };
-        });
-        return AsyncSemaphorePermit(self.state.clone());
-    }
-
-    public func clone(&const self) -> Self {
-        return Self(self.state.clone());
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
-    }
-}
-
-template[T: type] where (isMovable(T))
-#[noncopyable, nonmovable]
-private struct AsyncMutexInner {
-    public var sem: AsyncSemaphore;
-    #[mutable]
-    public var data: T;
-
-    public func __construct__(&self, value: T) -> void {
-        self.sem = AsyncSemaphore(1);
-        self.data = move(value);
-    }
-}
-
-template[T: type] where (isMovable(T))
-#[noncopyable]
-public struct AsyncMutexGuard {
-    private var permit: AsyncSemaphorePermit;
-    private var inner: Arc[AsyncMutexInner[T]];
-
-    private func __construct__(&self, permit: AsyncSemaphorePermit, inner: Arc[AsyncMutexInner[T]]) -> void {
-        self.permit = move(permit);
-        self.inner = move(inner);
-    }
-
-    public func get(&const self) -> &const T {
-        return self.inner.get().data;
-    }
-
-    public func getMut(&self) -> &T {
-        return self.inner.get().data;
-    }
-
-    public func __deref__(&const self) -> &const T {
-        return self.inner.get().data;
-    }
-
-    public func __deref__(&self) -> &T {
-        return self.inner.get().data;
-    }
-}
-
-template[T: type] where (isMovable(T))
-public struct AsyncMutex {
-    private var inner: Arc[AsyncMutexInner[T]];
-
-    public func __construct__(&self, value: T) -> void {
-        self.inner = Arc[AsyncMutexInner[T]].make(move(value));
-    }
-
-    private func __construct__(&self, existing: Arc[AsyncMutexInner[T]], _tag: u8) -> void {
-        self.inner = move(existing);
-    }
-
-    public async func lock(&const self) -> Task[AsyncMutexGuard[T]] {
-        var permit = await self.inner.get().sem.acquire();
-        return AsyncMutexGuard[T](move(permit), self.inner.clone());
-    }
-
-    public func tryLock(&const self) -> optional[AsyncMutexGuard[T]] {
-        var permit = self.inner.get().sem.tryAcquire();
-        if (!permit.hasValue()) {
-            return optional[AsyncMutexGuard[T]]();
-        }
-        return optional[AsyncMutexGuard[T]](AsyncMutexGuard[T](permit.take(), self.inner.clone()));
-    }
-
-    public func clone(&const self) -> Self {
-        return Self(self.inner.clone(), 0);
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
-    }
-}
-
-// ============================================================================
-// AsyncChannel[T] — Async MPMC channel (bounded/unbounded) + AsyncOneshot[T]
-// ============================================================================
-
-template[T: type] where (isMovable(T))
-#[noncopyable, nonmovable]
-private struct AsyncChanState {
-    public var mtx: Mutex;
-    #[mutable]
-    public var queue: Deque[T];
-    public var capacity: usize;
-    #[mutable]
-    public var closed: bool;
-    #[mutable]
-    public var senderCount: usize;
-    #[mutable]
-    public var recvWaiters: Deque[CompletionSource[void]];
-    #[mutable]
-    public var sendWaiters: Deque[CompletionSource[void]];
-
-    public func __construct__(&self, capacity: usize) -> void {
-        self.mtx = Mutex();
-        self.queue = Deque[T]();
-        self.capacity = capacity;
-        self.closed = false;
-        self.senderCount = 1;
-        self.recvWaiters = Deque[CompletionSource[void]]();
-        self.sendWaiters = Deque[CompletionSource[void]]();
-    }
-}
-
-template[T: type] where (isMovable(T))
-public struct AsyncSender {
-    private var state: Arc[AsyncChanState[T]];
-
-    private func __construct__(&self, state: Arc[AsyncChanState[T]]) -> void {
-        self.state = move(state);
-    }
-
-    public func trySend(&const self, value: T) -> bool {
-        const s: &const AsyncChanState[T] = self.state.get();
-        var wake = optional[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            if (s.closed || (s.capacity > 0 && s.queue.len() >= s.capacity)) {
+    // Blocking join from an external (non-worker) OS thread.
+    // Returns true/Some(val) if the task completed normally, false/None if cancelled.
+    comptime if (T == void) ${
+        public func join(self) -> bool {
+            var owned = move(self);
+            const h = owned.handle;
+            owned.handle = nullptr;
+            if (h == nullptr) {
                 return false;
             }
-            s.queue.pushBack(move(value));
-            if (!s.recvWaiters.isEmpty()) {
-                wake = s.recvWaiters.popFront();
+            const ok = rtMtHandleJoin(h, nullptr) != 0;
+            rtMtHandleDestroy(h);
+            return ok;
+        }
+    } elif (!isRefType[T]()) ${
+        public func join(self) -> optional[T] {
+            var owned = move(self);
+            const h = owned.handle;
+            owned.handle = nullptr;
+            if (h == nullptr) {
+                return optional[T]();
             }
-        }
-        if (wake.hasValue()) {
-            wake.value().complete();
-        }
-        return true;
-    }
-
-    public async func send(&const self, value: T) -> Task[bool] {
-        var pending = optional[T](move(value));
-        while (true) {
-            const s: &const AsyncChanState[T] = self.state.get();
-            var wake = optional[CompletionSource[void]]();
-            var needWait = false;
-            {
-                var g = s.mtx.lock();
-                _ = &g;
-                if (s.closed) {
-                    return false;
-                }
-                if (s.capacity == 0 || s.queue.len() < s.capacity) {
-                    s.queue.pushBack(pending.take());
-                    if (!s.recvWaiters.isEmpty()) {
-                        wake = s.recvWaiters.popFront();
-                    }
-                } else {
-                    needWait = true;
-                }
+            var out = ResultSlot[T]();
+            const ok = rtMtHandleJoin(h, ptrCast[*u8](addrOf(out.value))) != 0;
+            rtMtHandleDestroy(h);
+            if (!ok) {
+                return optional[T]();
             }
-            if (!needWait) {
-                if (wake.hasValue()) {
-                    wake.value().complete();
-                }
-                return true;
-            }
-            const st = self.state.clone();
-            await fromCallback[void](lambda[st = move(st)](src: CompletionSource[void]) -> func() -> void {
-                const sh: &const AsyncChanState[T] = st.get();
-                var g = sh.mtx.lock();
-                _ = &g;
-                if (sh.closed || sh.capacity == 0 || sh.queue.len() < sh.capacity) {
-                    src.complete();
-                } else {
-                    sh.sendWaiters.pushBack(src);
-                }
-                return lambda[src = move(src)]() -> void {
-                    src.confirmStopped();
-                };
-            });
+            return optional[T](move(out).value);
         }
     }
 
-    public func close(&const self) -> void {
-        const s: &const AsyncChanState[T] = self.state.get();
-        var toWake = List[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            s.closed = true;
-            while (!s.recvWaiters.isEmpty()) { var w = s.recvWaiters.popFront(); toWake.push(w.take()); }
-            while (!s.sendWaiters.isEmpty()) { var w = s.sendWaiters.popFront(); toWake.push(w.take()); }
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
         }
-        for (var i: usize = 0; i < toWake.len(); i += 1) {
-            toWake[i].complete();
+        if (self.handle != nullptr) {
+            rtMtHandleDestroy(self.handle);
         }
-    }
-
-    public func clone(&const self) -> Self {
-        const s: &const AsyncChanState[T] = self.state.get();
-        var g = s.mtx.lock();
-        _ = &g;
-        s.senderCount += 1;
-        return Self(self.state.clone());
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
+        self.handle = other.handle;
+        other.handle = nullptr;
     }
 
     public func __deinit__(&self) -> void {
-        if (self.state.strongCount() > 0) {
-            const s: &const AsyncChanState[T] = self.state.get();
-            var toWake = List[CompletionSource[void]]();
-            {
-                var g = s.mtx.lock();
-                _ = &g;
-                if (s.senderCount > 0) {
-                    s.senderCount -= 1;
-                    if (s.senderCount == 0) {
-                        s.closed = true;
-                        while (!s.recvWaiters.isEmpty()) { var w = s.recvWaiters.popFront(); toWake.push(w.take()); }
-                    }
-                }
-            }
-            for (var i: usize = 0; i < toWake.len(); i += 1) {
-                toWake[i].complete();
-            }
+        if (self.handle != nullptr) {
+            rtMtHandleDestroy(self.handle);
+            self.handle = nullptr;
         }
     }
 }
-
-template[T: type] where (isMovable(T))
-public struct AsyncReceiver {
-    private var state: Arc[AsyncChanState[T]];
-
-    private func __construct__(&self, state: Arc[AsyncChanState[T]]) -> void {
-        self.state = move(state);
-    }
-
-    public func tryRecv(&const self) -> optional[T] {
-        const s: &const AsyncChanState[T] = self.state.get();
-        var item = optional[T]();
-        var wake = optional[CompletionSource[void]]();
-        {
-            var g = s.mtx.lock();
-            _ = &g;
-            item = s.queue.popFront();
-            if (item.hasValue() && !s.sendWaiters.isEmpty()) {
-                wake = s.sendWaiters.popFront();
-            }
-        }
-        if (wake.hasValue()) {
-            wake.value().complete();
-        }
-        return item;
-    }
-
-    public async func recv(&const self) -> Task[optional[T]] {
-        while (true) {
-            const s: &const AsyncChanState[T] = self.state.get();
-            var item = optional[T]();
-            var wake = optional[CompletionSource[void]]();
-            var isClosed = false;
-            {
-                var g = s.mtx.lock();
-                _ = &g;
-                item = s.queue.popFront();
-                if (item.hasValue()) {
-                    if (!s.sendWaiters.isEmpty()) {
-                        wake = s.sendWaiters.popFront();
-                    }
-                } elif (s.closed) {
-                    isClosed = true;
-                }
-            }
-            if (wake.hasValue()) {
-                wake.value().complete();
-            }
-            if (item.hasValue()) {
-                return item;
-            }
-            if (isClosed) {
-                return optional[T]();
-            }
-            const st = self.state.clone();
-            await fromCallback[void](lambda[st = move(st)](src: CompletionSource[void]) -> func() -> void {
-                const sh: &const AsyncChanState[T] = st.get();
-                var g = sh.mtx.lock();
-                _ = &g;
-                if (!sh.queue.isEmpty() || sh.closed) {
-                    src.complete();
-                } else {
-                    sh.recvWaiters.pushBack(src);
-                }
-                return lambda[src = move(src)]() -> void {
-                    src.confirmStopped();
-                };
-            });
-        }
-    }
-
-    public func clone(&const self) -> Self {
-        return Self(self.state.clone());
-    }
-
-    public func __copy__(&const self) -> Self {
-        return self.clone();
-    }
-}
-
-template[T: type] where (isMovable(T))
-public func asyncChannel(capacity: usize = 0) -> tuple[AsyncSender[T], AsyncReceiver[T]] {
-    var st = Arc[AsyncChanState[T]].make(capacity);
-    var rx = AsyncReceiver[T](st.clone());
-    var tx = AsyncSender[T](move(st));
-    return (move(tx), move(rx));
-}
-
-template[T: type] where (isMovable(T))
-public func asyncOneshot() -> tuple[AsyncSender[T], AsyncReceiver[T]] {
-    return asyncChannel[T](1);
-}
-
-// ============================================================================
-// MultiThreadExecutor — Worker-thread pool executing independent Tasks in parallel
-// ============================================================================
 
 #[noncopyable]
 public struct MultiThreadExecutor {
-    private var sender: Sender[Task[void]];
-    private var workers: List[VoidThreadHandle];
+    private var state: *u8;
+    private var workers: usize;
 
-    public func __construct__(&self, workerCount: usize = 2) -> void {
-        const count = if (workerCount == 0) cast[usize](1) else workerCount;
-        var (tx, rx) = channel[Task[void]](0);
-        self.sender = move(tx);
-        self.workers = List[VoidThreadHandle].withCapacity(count);
-        for (var i: usize = 0; i < count; i += 1) {
-            const workerRx = rx.clone();
-            var handle = Thread.spawnVoid(lambda[workerRx = move(workerRx)]() -> void {
-                var exec = LocalExecutor();
-                while (true) {
-                    var nextTask = workerRx.recv();
-                    if (!nextTask.hasValue()) {
-                        break;
-                    }
-                    exec.run[void](nextTask.take());
-                }
-            });
-            self.workers.push(move(handle));
-        }
+    public func __construct__(&self, workerCount: usize = 0) -> void {
+        const n = if (workerCount == 0) cpuCount() else workerCount;
+        const actual = if (n == 0) cast[usize](1) else n;
+        self.state = rtMtExecutorCreate(actual);
+        self.workers = actual;
     }
 
     public func workerCount(&const self) -> usize {
-        return self.workers.len();
+        return self.workers;
     }
 
-    public func spawn(&const self, task: Task[void]) -> void {
-        _ = self.sender.send(move(task));
+    template[T: type]
+    public func spawn(&const self, task: Task[T]) -> MtJoinHandle[T] {
+        const (f, d) = task.intoRawParts();
+        const layout = slotLayout[T]();
+        const h = rtMtExecutorSpawn(self.state, f, d, layout.size, layout.align, layout.drop);
+        return MtJoinHandle[T](h);
     }
 
     template[T: type]
     public func blockOn(&const self, task: Task[T]) -> T {
-        return run[T](move(task));
-    }
-
-    public func shutdown(&self) -> void {
-        self.sender.close();
-        while (!self.workers.isEmpty()) {
-            var w = self.workers.pop();
-            w.take().join();
+        const (f, d) = task.intoRawParts();
+        comptime if (T == void) ${
+            rtMtExecutorBlockOn(self.state, f, d, nullptr);
+            return;
+        } elif (isRefType[T]()) ${
+            var out = ResultSlot[tuple[T]]();
+            rtMtExecutorBlockOn(self.state, f, d, ptrCast[*u8](addrOf(out.value)));
+            return out.value[0];
+        } else ${
+            var out = ResultSlot[T]();
+            rtMtExecutorBlockOn(self.state, f, d, ptrCast[*u8](addrOf(out.value)));
+            return move(out).value;
         }
     }
 
+    public func shutdown(&self) -> void {
+        if (self.state != nullptr) {
+            rtMtExecutorShutdown(self.state);
+        }
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        if (self.state != nullptr) {
+            rtMtExecutorDestroy(self.state);
+        }
+        self.state = other.state;
+        self.workers = other.workers;
+        other.state = nullptr;
+        other.workers = 0;
+    }
+
     public func __deinit__(&self) -> void {
-        self.shutdown();
+        if (self.state != nullptr) {
+            rtMtExecutorDestroy(self.state);
+            self.state = nullptr;
+        }
     }
 }

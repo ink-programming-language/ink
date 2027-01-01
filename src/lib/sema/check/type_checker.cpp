@@ -582,6 +582,31 @@ namespace ink::sema
                             SubOp = hir::HirAtomicOpKind::CompareExchange;
                             ExpectedArgs = 5U;
                         }
+                        else if (WK == WellKnownItemKind::AtomicFetchAddIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchAdd;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFetchSubIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchSub;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFetchAndIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchAnd;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFetchOrIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchOr;
+                            ExpectedArgs = 3U;
+                        }
+                        else if (WK == WellKnownItemKind::AtomicFetchXorIntrinsic)
+                        {
+                            SubOp = hir::HirAtomicOpKind::FetchXor;
+                            ExpectedArgs = 3U;
+                        }
                         else if (WK == WellKnownItemKind::AtomicFenceIntrinsic)
                         {
                             SubOp = hir::HirAtomicOpKind::Fence;
@@ -592,7 +617,7 @@ namespace ink::sema
                         const std::size_t ActualTypeArgs = InstanceKey ? InstanceKey->CanonicalArgs.size() : 0U;
                         if (!SubOp || ActualTypeArgs != ExpectedTypeArgs || (NeedsTypeArg && !Target.TargetType.valid()) || IntrArgs.size() != ExpectedArgs)
                         {
-                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::ConcurrencyModulePath, "atomic intrinsic signature mismatch");
+                            Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapMethodSignatureMismatch>(State.Source, Header->Origin.Span, hir::intrinsicKindName(*CoreOp), core::AtomicModulePath, "atomic intrinsic signature mismatch");
                             return nullptr;
                         }
                         Target.SubOp = *SubOp;

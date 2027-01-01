@@ -199,7 +199,7 @@ cmake --build <build-dir> --config Release --target ink_runtime
 
 基础两包就绪后，由[发行构建器](../driver/inkc.md#arch-driver-std-builder)继续构建上层包。更新上游代后复验并重建受影响的依赖者。发布前按[独立 C 构建](#arch-ecosystem-runtime-build)重建包含新增入口的运行库，重新组装并核验[发行清单](#arch-ecosystem-sysroot-delivery)。工程按[标准库依赖声明](../workspace/manifest.md#arch-workspace-std-dependencies)选择所需包，安装范围不决定名称可见性。
 
-验收时按 [`BuildingStdConcurrency`](../../sema/driver.md#arch-sema-bootstrap-timing) 核对[私有原语](../../sema/session.md#arch-sema-core-items)在并发模块中可用、普通包不能直接访问。对照[互斥锁降低](../../codegen/emit.md#arch-codegen-atomics)检查 Ink 内联存储与目标 C 实现的尺寸和对齐。移走标准库源码和暂存目录，用干净安装的目标逐包复测导入、链接和运行，核对路径、配套产物和实际调用的入口。跨线程行为按[原子与锁的降低验收](../../codegen/emit.md#arch-codegen-atomics)复测。
+验收时按[发行构建身份](../driver/inkc.md#arch-driver-bootstrap-identity)核对[原子私有原语](../../sema/session.md#arch-sema-core-items)仅在 `std.atomic` 中可用、`std.concurrency` 正确绑定锁与守卫语言项、普通包不能直接访问私有原语。对照[互斥锁降低](../../codegen/emit.md#arch-codegen-atomics)检查 Ink 内联存储与目标 C 实现的尺寸和对齐。移走标准库源码和暂存目录，用干净安装的目标逐包复测导入、链接和运行，核对路径、配套产物和实际调用的入口。跨线程行为按[原子与锁的降低验收](../../codegen/emit.md#arch-codegen-atomics)复测。
 
 以[发行构建身份](../driver/inkc.md#arch-driver-bootstrap-identity)编译 `std.collections`，检查[缓冲区内部取出操作](../../../semantic/03-memory-and-ownership.md#mem-buffer-take)在库内的解析和来自已发布模板的实例化。换成普通包、其他标准库包和仅伪造包名的请求分别复验，不能取得该私有入口。
 

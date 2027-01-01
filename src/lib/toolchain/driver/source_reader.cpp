@@ -80,8 +80,6 @@ namespace ink::toolchain::driver
                 return CheckBootstrapMode(core::BuiltinModulePath);
             case DriverBootstrapMode::BuildingCore:
                 return CheckBootstrapMode(core::CoreModulePath);
-            case DriverBootstrapMode::BuildingStdConcurrency:
-                return CheckBootstrapMode(core::ConcurrencyModulePath);
             case DriverBootstrapMode::Normal:
             case DriverBootstrapMode::NoCore:
                 break;
@@ -93,7 +91,7 @@ namespace ink::toolchain::driver
                 const bool ValidPrefix = Full.starts_with(Prefix);
                 const std::string_view Sub = ValidPrefix ? Full.substr(Prefix.size()) : std::string_view{};
                 const auto Normalized = ValidPrefix ? frontend::preprocessor::normalizePreprocessorKey(Sub, false) : std::expected<std::string, frontend::preprocessor::PreprocessorKeyError>{std::unexpected(frontend::preprocessor::PreprocessorKeyError{})};
-                const bool DedicatedModeOnly = Full == core::BuiltinModulePath || Full == core::CoreModulePath || Full == core::ConcurrencyModulePath;
+                const bool DedicatedModeOnly = Full == core::BuiltinModulePath || Full == core::CoreModulePath;
                 INK_RETURN_UNEXPECTED_IF(!ValidPrefix || !Normalized || *Normalized != Sub || *Normalized == core::DirectoryModuleName || DedicatedModeOnly, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "invalid standard library package identity '" + std::string(Full) + "'"));
                 INK_RETURN_UNEXPECTED_IF(Request.PackageName.has_value() && *Request.PackageName != Full, core::makeDiagnostic<core::DiagnosticKind::DriverInvalidArgument>({}, "--package-name", "explicit package name does not match standard library identity '" + std::string(Full) + "'"));
                 return std::string(Full);

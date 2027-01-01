@@ -12,12 +12,12 @@ namespace ink::core
     inline constexpr auto BuiltinModule = BuiltinModulePath.substr(BuiltinPackage.size() + 1U);
     inline constexpr std::string_view CoreModulePath = "std.core";
     inline constexpr auto CoreModule = CoreModulePath.substr(BuiltinPackage.size() + 1U);
+    inline constexpr std::string_view AtomicModulePath = "std.atomic";
+    inline constexpr std::string_view PlatformModulePath = "std.platform";
     inline constexpr std::string_view ConcurrencyModulePath = "std.concurrency";
     inline constexpr std::string_view TaskModulePath = "std.task";
     inline constexpr std::string_view IterModulePath = "std.iter";
     inline constexpr std::string_view CollectionsModulePath = "std.collections";
-    inline constexpr std::string_view MathModulePath = "std.math";
-    inline constexpr std::string_view MemoryModulePath = "std.memory";
 
     inline constexpr std::string_view DirectoryModuleFile = "mod.ink";
     inline constexpr auto DirectoryModuleName = DirectoryModuleFile.substr(0, DirectoryModuleFile.find('.'));

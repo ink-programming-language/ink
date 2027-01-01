@@ -124,6 +124,7 @@ public struct IoError : Error {
     public var osCode: i32;
     public var msg: string;
     public static func fromOsError(osErr: i32) -> Self { /* ... */ }
+    public func rawOsError(&const self) -> optional[i32] { /* ... */ }
 }
 
 public enum SeekOrigin {
@@ -159,6 +160,10 @@ public interface BufRead : Reader {
     func readLine(&self) -> Result[optional[string], IoError];
 }
 
+// 非拥有借用适配器，配合泛型 BufReader[R] / BufWriter[W] / LimitReader[R] 使用
+public struct BorrowedReader : Reader { /* ... */ }
+public struct BorrowedWriter : Writer { /* ... */ }
+
 public func writeAll(dst: &Writer, data: slice[u8]) -> Result[tuple[], IoError] { /* ... */ }
 public func readExact(src: &Reader, buf: mut_slice[u8]) -> Result[tuple[], IoError] { /* ... */ }
 public func readAll(src: &Reader) -> Result[List[u8], IoError] { /* ... */ }
@@ -192,23 +197,34 @@ public func printFmt(fmtStr: &const string, args: &const Ts...) -> void { /* ...
 template[Ts: type...]
 public func printlnFmt(fmtStr: &const string, args: &const Ts...) -> void { /* ... */ }
 template[Ts: type...]
+public func eprintFmt(fmtStr: &const string, args: &const Ts...) -> void { /* ... */ }
+template[Ts: type...]
 public func eprintlnFmt(fmtStr: &const string, args: &const Ts...) -> void { /* ... */ }
 
 #[noncopyable]
 public struct ByteBuffer : Reader, Writer, Seeker { /* ... */ }
 public struct Cursor : Reader, Seeker { /* ... */ }
-#[noncopyable]
-public struct BufReader : BufRead { /* ... */ }
-#[noncopyable]
-public struct BufWriter : Writer { /* ... */ }
-public struct LimitReader : Reader { /* ... */ }
+
+template[R: type] where (isMovable(R)) #[noncopyable]
+public struct BufReader : BufRead { /* getRef, getMut, intoInner */ }
+public func bufReaderRef(inner: &Reader, capacity: usize = 8192) -> BufReader[BorrowedReader] { /* ... */ }
+
+template[W: type] where (isMovable(W)) #[noncopyable]
+public struct BufWriter : Writer { /* getRef, getMut, intoInner -> Result[W, IoError] */ }
+public func bufWriterRef(inner: &Writer, capacity: usize = 8192) -> BufWriter[BorrowedWriter] { /* ... */ }
+
+template[R: type] where (isMovable(R))
+public struct LimitReader : Reader { /* limit, getRef, getMut, intoInner */ }
+public func limitReaderRef(inner: &Reader, limit: u64) -> LimitReader[BorrowedReader] { /* ... */ }
+
 public struct Discard : Writer { /* ... */ }
 public struct Empty : Reader { /* ... */ }
 ```
 
 - `writeAll`、`readExact`、`readAll` 与 `copy` 在遇到 `IoErrorKind.Interrupted` 时自动重试；写入零字节返回 `IoErrorKind.WriteZero`，读取提前遇到流尾时 `readExact` 返回 `IoErrorKind.UnexpectedEof`。
-- `BufReader.readLine` 读取一行 UTF-8 文本并去除结尾的 `\n`（以及紧邻其前的 `\r`）；到达流尾且无未读字节时返回无值。
-- `BufWriter.__deinit__` 析构时尝试刷新缓冲并释放内部缓冲区。
+- `BufReader[R]`、`BufWriter[W]` 与 `LimitReader[R]` 独占底层流并在构造时检查流接口实现；若需包装借用流，使用 `bufReaderRef`/`bufWriterRef`/`limitReaderRef`。
+- `BufReader[R].readLine` 读取一行 UTF-8 文本并去除结尾的 `\n`（以及紧邻其前的 `\r`）；到达流尾且无未读字节时返回无值。
+- `BufWriter[W]` 在刷新遇到部分写入失败时保留尚未写出的尾部字节；析构时尝试刷新缓冲并释放内部缓冲区。
 
 ## 散列（std.hash）
 
@@ -218,6 +234,7 @@ public struct Empty : Reader { /* ... */ }
 public func defaultSeed() -> u64 { /* ... */ }
 public func mixHash64(v: u64) -> u64 { /* ... */ }
 public func combineHash(seed: u64, value: u64) -> u64 { /* ... */ }
+public func randomHashKeys() -> tuple[u64, u64] { /* ... */ }
 
 public struct FnvHasher : Hasher {
     public func __construct__(&self, seed: u64 = 0xCBF29CE484222325) -> void { /* ... */ }
@@ -244,6 +261,8 @@ template[T: type]
 public func hashInto(value: &const T, hasher: &Hasher) -> void { /* ... */ }
 template[T: type]
 public func hashValue(value: &const T) -> u64 { /* ... */ }
+template[T: type]
+public func hashValueWithKeys(value: &const T, k0: u64, k1: u64) -> u64 { /* ... */ }
 template[T: type]
 public func hashValueKeyed(value: &const T) -> u64 { /* ... */ }
 template[T: type]

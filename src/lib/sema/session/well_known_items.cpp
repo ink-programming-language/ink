@@ -422,6 +422,11 @@ namespace ink::sema
         case WellKnownItemKind::AtomicStoreIntrinsic:
         case WellKnownItemKind::AtomicExchangeIntrinsic:
         case WellKnownItemKind::AtomicCompareExchangeIntrinsic:
+        case WellKnownItemKind::AtomicFetchAddIntrinsic:
+        case WellKnownItemKind::AtomicFetchSubIntrinsic:
+        case WellKnownItemKind::AtomicFetchAndIntrinsic:
+        case WellKnownItemKind::AtomicFetchOrIntrinsic:
+        case WellKnownItemKind::AtomicFetchXorIntrinsic:
         case WellKnownItemKind::AtomicFenceIntrinsic:
             return hir::HirIntrinsicKind::AtomicOp;
         default:
@@ -475,6 +480,53 @@ namespace ink::sema
         const auto Found = ReverseBindings.find(Def);
         INK_RETURN_IF(Found == ReverseBindings.end(), std::nullopt);
         return Found->second;
+    }
+
+    void WellKnownItems::syncTypeTableBindings(SemaSession& Session)
+    {
+        const auto& Items = Session.wellKnownItems();
+        if (const auto StrDef = Items.tryGet(WellKnownItemKind::StringType))
+        {
+            Session.typeTable().bindBuiltinStringDef(*StrDef);
+        }
+        const auto SliceDef = Items.tryGet(WellKnownItemKind::SliceType);
+        const auto MutSliceDef = Items.tryGet(WellKnownItemKind::MutSliceType);
+        if (SliceDef && MutSliceDef)
+        {
+            Session.typeTable().bindBuiltinSliceDefs(*SliceDef, *MutSliceDef);
+        }
+        if (const auto TaskDef = Items.tryGet(WellKnownItemKind::TaskType))
+        {
+            Session.typeTable().bindTaskTemplate(*TaskDef);
+        }
+        if (const auto GenDef = Items.tryGet(WellKnownItemKind::GeneratorType))
+        {
+            Session.typeTable().bindGeneratorTemplate(*GenDef, hir::GeneratorKind::Sync);
+        }
+        if (const auto AsyncGenDef = Items.tryGet(WellKnownItemKind::AsyncGeneratorType))
+        {
+            Session.typeTable().bindGeneratorTemplate(*AsyncGenDef, hir::GeneratorKind::Async);
+        }
+        for (std::size_t KindIdx = 0U; KindIdx < static_cast<std::size_t>(WellKnownItemKind::Count); ++KindIdx)
+        {
+            const auto Kind = static_cast<WellKnownItemKind>(KindIdx);
+            const auto Def = Items.tryGet(Kind);
+            if (!Def.has_value())
+            {
+                continue;
+            }
+            if (isComptimeOnlyBuiltinKind(Kind))
+            {
+                const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
+                Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsComptimeOnly);
+            }
+            else if (isRuntimeReflectHandleKind(Kind))
+            {
+                Session.typeTable().bindRuntimeReflectHandle(*Def);
+                const hir::TypeId Nom = Session.typeTable().internNominal(*Def, hir::TypeFlags::None);
+                Session.typeTable().updateNominalFlags(Nom, hir::TypeFlags::IsUnmanaged | hir::TypeFlags::HasTrivialDrop);
+            }
+        }
     }
 
     bool WellKnownItems::verifyBuiltinModuleBindings(SemaSession& Session, ModuleId BuiltinModule) const

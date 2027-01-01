@@ -793,37 +793,58 @@ namespace ink::inkmeta
                 }
             }
         }
-        if (ActiveTypeDecoding.empty() && (!DeferredDeclHydrations.empty() || !DeferredLayoutHydrations.empty()))
+        if (auto DrainRes = drainDeferredHydrations(Session); !DrainRes)
         {
-            while (!DeferredDeclHydrations.empty() || !DeferredLayoutHydrations.empty())
-            {
-                while (!DeferredDeclHydrations.empty())
+            return std::unexpected(std::move(DrainRes.error()));
+        }
+        return Result;
+    }
+
+    std::expected<void, MetaError> PackageMetadataStore::drainDeferredHydrations(sema::SemaSession& Session)
+    {
+        if (!ActiveTypeDecoding.empty() || !ActiveShapeHydration.empty() || !ActiveDetailHydration.empty() || !ActiveDeclResolving.empty() || DrainingDeferredHydrations)
+        {
+            return {};
+        }
+        DrainingDeferredHydrations = true;
+        struct ScopedDrainGuard final
+        {
+                bool& Flag;
+
+                ~ScopedDrainGuard()
                 {
-                    const auto [PendingRef, PendingDef] = DeferredDeclHydrations.back();
-                    DeferredDeclHydrations.pop_back();
-                    if (!HydratedDeclDetails.contains(PendingRef.RecordIndex))
+                    Flag = false;
+                }
+        };
+        const ScopedDrainGuard DrainGuard{DrainingDeferredHydrations};
+        while (!DeferredDeclHydrations.empty() || !DeferredLayoutHydrations.empty())
+        {
+            while (!DeferredDeclHydrations.empty())
+            {
+                const auto [PendingRef, PendingDef] = DeferredDeclHydrations.back();
+                DeferredDeclHydrations.pop_back();
+                if (!HydratedDeclDetails.contains(PendingRef.RecordIndex))
+                {
+                    if (auto Res = decodeOrGetDeclHeader(Session, PendingRef, PendingDef); !Res)
                     {
-                        if (auto Res = decodeOrGetDeclHeader(Session, PendingRef, PendingDef); !Res)
-                        {
-                            return std::unexpected(std::move(Res.error()));
-                        }
+                        return std::unexpected(std::move(Res.error()));
                     }
                 }
-                while (!DeferredLayoutHydrations.empty())
+            }
+            while (!DeferredLayoutHydrations.empty())
+            {
+                const auto [PendingType, PendingLayoutRef] = DeferredLayoutHydrations.back();
+                DeferredLayoutHydrations.pop_back();
+                if (Session.findComputedLayout(PendingType) == nullptr)
                 {
-                    const auto [PendingType, PendingLayoutRef] = DeferredLayoutHydrations.back();
-                    DeferredLayoutHydrations.pop_back();
-                    if (Session.findComputedLayout(PendingType) == nullptr)
+                    if (auto LRes = decodeOrGetTypeLayout(Session, PendingType, PendingLayoutRef); !LRes)
                     {
-                        if (auto LRes = decodeOrGetTypeLayout(Session, PendingType, PendingLayoutRef); !LRes)
-                        {
-                            return std::unexpected(std::move(LRes.error()));
-                        }
+                        return std::unexpected(std::move(LRes.error()));
                     }
                 }
             }
         }
-        return Result;
+        return {};
     }
 
     std::expected<hir::ConstValId, MetaError> PackageMetadataStore::decodeOrGetConstVal(sema::SemaSession& Session, LocalRef ValueRecordRef)

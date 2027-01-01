@@ -62,7 +62,6 @@ namespace ink::sema
         NoCore,
         BuildingBuiltin,
         BuildingCore,
-        BuildingStdConcurrency,
     };
 
     struct UnitTestEntry

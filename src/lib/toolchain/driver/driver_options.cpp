@@ -16,7 +16,6 @@ namespace ink::toolchain::driver
         constexpr core::EnumEntry<DriverBootstrapMode> BootstrapCliModes[] = {
             {DriverBootstrapMode::BuildingBuiltin, "builtin"},
             {DriverBootstrapMode::BuildingCore, "core"},
-            {DriverBootstrapMode::BuildingStdConcurrency, "std-concurrency"},
         };
 
         constexpr core::EnumEntry<DriverBootstrapMode> BootstrapModeNames[] = {
@@ -24,7 +23,6 @@ namespace ink::toolchain::driver
             {DriverBootstrapMode::NoCore, "no-core"},
             {DriverBootstrapMode::BuildingBuiltin, "builtin"},
             {DriverBootstrapMode::BuildingCore, "core"},
-            {DriverBootstrapMode::BuildingStdConcurrency, "std-concurrency"},
         };
 
         constexpr EmitKind LinkOutputs[] = {EmitKind::Link};

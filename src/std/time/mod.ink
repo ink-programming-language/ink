@@ -1,6 +1,7 @@
-// std.time — Duration, Instant, SystemTime, UTC DateTime (RFC 3339), and blocking sleep.
+// std.time — Duration, Instant, SystemTime, and UTC DateTime (RFC 3339).
+// Blocking thread sleep lives in std.concurrency.Thread.sleep(Duration).
 
-from std.core import Display, Error, Result, TextSink;
+from std.core import Display, Error, Result, TextSink, trapWithCode;
 from std.fmt import StringBuilder;
 
 private func satMulU64(a: u64, b: u64) -> u64 {
@@ -25,20 +26,39 @@ private func parseAsciiDigits(bytes: slice[u8], start: usize, len: usize) -> opt
     return optional[u32](acc);
 }
 
+private func pushFractionNanos(sb: &StringBuilder, nanos: u32) -> void {
+    if (nanos == 0) {
+        return;
+    }
+    sb.pushByte(46); // '.'
+    var v = nanos % 1000000000;
+    var digits: array[u8, 9] = [48; 9];
+    var i: usize = 9;
+    while (i > 0) {
+        i -= 1;
+        digits[i] = cast[u8](48 + (v % 10));
+        v = v / 10;
+    }
+    var end: usize = 9;
+    while (end > 1 && digits[end - 1] == 48) {
+        end -= 1;
+    }
+    const view: slice[u8] = digits;
+    sb.writeBytes(view[0..end]);
+}
+
 #[abi("C"), linkImport("__ink_time_monotonic_ns")]
 private func rtMonotonicNs() -> u64;
 
 #[abi("C"), linkImport("__ink_time_system_now")]
 private func rtSystemNow(outSecs: *i64, outNanos: *u32) -> void;
 
-#[abi("C"), linkImport("__ink_time_sleep_ns")]
-private func rtSleepNs(nanos: u64) -> void;
-
 private comptime const NanosPerSec: u64 = 1000000000;
 private comptime const NanosPerMilli: u64 = 1000000;
 private comptime const NanosPerMicro: u64 = 1000;
 private comptime const MillisPerSec: u64 = 1000;
 private comptime const MicrosPerSec: u64 = 1000000;
+private comptime const TrapDivideByZero: u32 = 1;
 
 // ============================================================================
 // Duration — Non-negative time span with nanosecond precision
@@ -49,6 +69,7 @@ public struct Duration : Display {
     private var nanos: u32;
 
     public static comptime const ZERO: Duration = Duration(secs = 0, nanos = 0);
+    public static comptime const MAX: Duration = Duration(secs = u64.MAX, nanos = 999999999);
 
     public func __construct__(&self, secs: u64 = 0, nanos: u32 = 0) -> void {
         const extra = cast[u64](nanos) / NanosPerSec;
@@ -76,9 +97,13 @@ public struct Duration : Display {
         if (secs <= 0.0 || secs.isNan()) {
             return Self.ZERO;
         }
+        if (!secs.isFinite() || secs >= 18446744073709551616.0) {
+            return Self.MAX;
+        }
         const whole = cast[u64](secs);
         const frac = secs - cast[f64](whole);
-        const ns = cast[u32](frac * 1000000000.0);
+        const nsF = frac * 1000000000.0;
+        const ns = if (nsF <= 0.0) cast[u32](0) elif (nsF >= 1000000000.0) cast[u32](999999999) else cast[u32](nsF);
         return Self(secs = whole, nanos = ns);
     }
 
@@ -86,21 +111,10 @@ public struct Duration : Display {
         return self.secs == 0 && self.nanos == 0;
     }
 
-    public func asSecs(&const self) -> u64 {
-        return self.secs;
-    }
-
-    public func subsecMillis(&const self) -> u32 {
-        return self.nanos / 1000000;
-    }
-
-    public func subsecMicros(&const self) -> u32 {
-        return self.nanos / 1000;
-    }
-
-    public func subsecNanos(&const self) -> u32 {
-        return self.nanos;
-    }
+    public func asSecs(&const self) -> u64 { return self.secs; }
+    public func subsecMillis(&const self) -> u32 { return self.nanos / 1000000; }
+    public func subsecMicros(&const self) -> u32 { return self.nanos / 1000; }
+    public func subsecNanos(&const self) -> u32 { return self.nanos; }
 
     public func asMillis(&const self) -> u64 {
         return satMulU64(self.secs, MillisPerSec).saturatingAdd(cast[u64](self.nanos / 1000000));
@@ -151,7 +165,7 @@ public struct Duration : Display {
         if (res.hasValue()) {
             return res.value();
         }
-        return Duration(secs = u64.MAX, nanos = 999999999);
+        return Self.MAX;
     }
 
     public func saturatingSub(&const self, rhs: Duration) -> Duration {
@@ -170,24 +184,27 @@ public struct Duration : Display {
         return Duration(secs = satMulU64(self.secs, f).saturatingAdd(carry), nanos = remNanos);
     }
 
-    public func div(&const self, divisor: u32) -> Duration {
+    public func checkedDiv(&const self, divisor: u32) -> optional[Duration] {
         if (divisor == 0) {
-            return Self.ZERO;
+            return optional[Duration]();
         }
         const d = cast[u64](divisor);
         const s = self.secs / d;
         const remSecs = self.secs % d;
         const ns = (remSecs * NanosPerSec + cast[u64](self.nanos)) / d;
-        return Duration(secs = s, nanos = cast[u32](ns));
+        return optional[Duration](Duration(secs = s, nanos = cast[u32](ns)));
     }
 
-    public func __add__(&const self, rhs: Duration) -> Duration {
-        return self.saturatingAdd(rhs);
+    public func div(&const self, divisor: u32) -> Duration {
+        const r = self.checkedDiv(divisor);
+        if (!r.hasValue()) {
+            trapWithCode(TrapDivideByZero);
+        }
+        return r.value();
     }
 
-    public func __sub__(&const self, rhs: Duration) -> Duration {
-        return self.saturatingSub(rhs);
-    }
+    public func __add__(&const self, rhs: Duration) -> Duration { return self.saturatingAdd(rhs); }
+    public func __sub__(&const self, rhs: Duration) -> Duration { return self.saturatingSub(rhs); }
 
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.secs == other.secs && self.nanos == other.nanos;
@@ -200,38 +217,16 @@ public struct Duration : Display {
         return self.nanos < other.nanos;
     }
 
-    public func __le__(&const self, other: &const Self) -> bool {
-        return !(other < self);
-    }
-
-    public func __gt__(&const self, other: &const Self) -> bool {
-        return other < self;
-    }
-
-    public func __ge__(&const self, other: &const Self) -> bool {
-        return !(self < other);
-    }
+    public func __le__(&const self, other: &const Self) -> bool { return !(other < self); }
+    public func __gt__(&const self, other: &const Self) -> bool { return other < self; }
+    public func __ge__(&const self, other: &const Self) -> bool { return !(self < other); }
 
     public func formatTo(&const self, out: &TextSink) -> void {
         if (self.secs > 0) {
             out.writeStr(self.secs.toString());
             if (self.nanos > 0) {
                 var sb = StringBuilder.withCapacity(12);
-                sb.pushByte(46); // '.'
-                var v = self.nanos;
-                var digits: array[u8, 9] = [48; 9];
-                var i: usize = 9;
-                while (i > 0) {
-                    i -= 1;
-                    digits[i] = cast[u8](48 + (v % 10));
-                    v = v / 10;
-                }
-                var end: usize = 9;
-                while (end > 1 && digits[end - 1] == 48) {
-                    end -= 1;
-                }
-                const view: slice[u8] = digits;
-                sb.writeBytes(view[0..end]);
+                pushFractionNanos(sb, self.nanos);
                 out.writeStr(sb.toString());
             }
             out.writeStr("s");
@@ -252,7 +247,7 @@ public struct Duration : Display {
 // Instant — Monotonic non-decreasing clock for measuring elapsed time
 // ============================================================================
 
-public struct Instant {
+public struct Instant : Display {
     private var ticksNs: u64;
 
     private func __construct__(&self, ticksNs: u64) -> void {
@@ -294,25 +289,17 @@ public struct Instant {
         return Instant(self.ticksNs.saturatingSub(d.asNanos()));
     }
 
-    public func __eq__(&const self, other: &const Self) -> bool {
-        return self.ticksNs == other.ticksNs;
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Instant(");
+        out.writeStr(self.ticksNs.toString());
+        out.writeStr("ns)");
     }
 
-    public func __lt__(&const self, other: &const Self) -> bool {
-        return self.ticksNs < other.ticksNs;
-    }
-
-    public func __le__(&const self, other: &const Self) -> bool {
-        return self.ticksNs <= other.ticksNs;
-    }
-
-    public func __gt__(&const self, other: &const Self) -> bool {
-        return self.ticksNs > other.ticksNs;
-    }
-
-    public func __ge__(&const self, other: &const Self) -> bool {
-        return self.ticksNs >= other.ticksNs;
-    }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.ticksNs == other.ticksNs; }
+    public func __lt__(&const self, other: &const Self) -> bool { return self.ticksNs < other.ticksNs; }
+    public func __le__(&const self, other: &const Self) -> bool { return self.ticksNs <= other.ticksNs; }
+    public func __gt__(&const self, other: &const Self) -> bool { return self.ticksNs > other.ticksNs; }
+    public func __ge__(&const self, other: &const Self) -> bool { return self.ticksNs >= other.ticksNs; }
 }
 
 // ============================================================================
@@ -326,13 +313,8 @@ public struct ParseTimeError : Error {
         self.msg = move(msg);
     }
 
-    public func message(&const self) -> string {
-        return self.msg;
-    }
-
-    public func code(&const self) -> i32 {
-        return 1;
-    }
+    public func message(&const self) -> string { return self.msg; }
+    public func code(&const self) -> i32 { return 1; }
 }
 
 public func isLeapYear(year: i32) -> bool {
@@ -381,13 +363,16 @@ public struct DateTime : Display {
         self.hour = hour;
         self.minute = minute;
         self.second = second;
-        self.nanosecond = nanosecond;
+        self.nanosecond = nanosecond % 1000000000;
     }
 
-    // Howard Hinnant civil-from-days algorithm (exact for all proleptic Gregorian dates).
+    // Howard Hinnant civil-from-days algorithm (carries nanos >= 1e9 into unixSecs).
     public static func fromUnixTimestamp(unixSecs: i64, nanos: u32 = 0) -> Self {
-        const days = floorDivI64(unixSecs, 86400);
-        const rem = unixSecs - days * 86400;
+        const carrySecs = cast[i64](nanos / 1000000000);
+        const normSecs = unixSecs.saturatingAdd(carrySecs);
+        const normNanos = nanos % 1000000000;
+        const days = floorDivI64(normSecs, 86400);
+        const rem = normSecs - days * 86400;
         const z = days + 719468;
         const era = floorDivI64(z, 146097);
         const doe = cast[u64](z - era * 146097);
@@ -401,7 +386,7 @@ public struct DateTime : Display {
         const hour = cast[u32](rem / 3600);
         const minute = cast[u32]((rem % 3600) / 60);
         const second = cast[u32](rem % 60);
-        return Self(year = year, month = cast[u32](m), day = cast[u32](d), hour = hour, minute = minute, second = second, nanosecond = nanos % 1000000000);
+        return Self(year = year, month = cast[u32](m), day = cast[u32](d), hour = hour, minute = minute, second = second, nanosecond = normNanos);
     }
 
     // Howard Hinnant days-from-civil algorithm.
@@ -425,7 +410,8 @@ public struct DateTime : Display {
         var sb = StringBuilder.withCapacity(32);
         if (self.year < 0) {
             sb.pushByte(45);
-            pushPaddedU32(sb, cast[u32](-self.year), 4);
+            const absYear: u32 = cast[u32](0 - cast[i64](self.year));
+            pushPaddedU32(sb, absYear, 4);
         } else {
             pushPaddedU32(sb, cast[u32](self.year), 4);
         }
@@ -439,29 +425,12 @@ public struct DateTime : Display {
         pushPaddedU32(sb, self.minute, 2);
         sb.pushByte(58);
         pushPaddedU32(sb, self.second, 2);
-        if (self.nanosecond > 0) {
-            sb.pushByte(46); // '.'
-            var v = self.nanosecond;
-            var digits: array[u8, 9] = [48; 9];
-            var i: usize = 9;
-            while (i > 0) {
-                i -= 1;
-                digits[i] = cast[u8](48 + (v % 10));
-                v = v / 10;
-            }
-            var end: usize = 9;
-            while (end > 1 && digits[end - 1] == 48) {
-                end -= 1;
-            }
-            const view: slice[u8] = digits;
-            sb.writeBytes(view[0..end]);
-        }
+        pushFractionNanos(sb, self.nanosecond);
         sb.pushByte(90); // 'Z'
         return sb.toString();
     }
 
     public static func parseRfc3339(text: &const string) -> Result[DateTime, ParseTimeError] {
-        // Accepts YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)
         const bytes = text.bytes();
         const n = bytes.len();
         if (n < 20) {
@@ -530,10 +499,8 @@ public struct DateTime : Display {
         if (pos != n) {
             return Result[DateTime, ParseTimeError].err(ParseTimeError("trailing characters in RFC 3339"));
         }
+        // Normalize unconditionally through UTC Unix seconds so leap seconds and +00:00 vs Z behave identically.
         const dt = DateTime(year = year, month = month, day = day, hour = hour, minute = minute, second = second, nanosecond = nanos);
-        if (tzOffsetSecs == 0) {
-            return Result[DateTime, ParseTimeError].ok(dt);
-        }
         const utcSecs = dt.toUnixSeconds() - tzOffsetSecs;
         return Result[DateTime, ParseTimeError].ok(DateTime.fromUnixTimestamp(utcSecs, nanos));
     }
@@ -545,6 +512,20 @@ public struct DateTime : Display {
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.year == other.year && self.month == other.month && self.day == other.day && self.hour == other.hour && self.minute == other.minute && self.second == other.second && self.nanosecond == other.nanosecond;
     }
+
+    public func __lt__(&const self, other: &const Self) -> bool {
+        if (self.year != other.year) { return self.year < other.year; }
+        if (self.month != other.month) { return self.month < other.month; }
+        if (self.day != other.day) { return self.day < other.day; }
+        if (self.hour != other.hour) { return self.hour < other.hour; }
+        if (self.minute != other.minute) { return self.minute < other.minute; }
+        if (self.second != other.second) { return self.second < other.second; }
+        return self.nanosecond < other.nanosecond;
+    }
+
+    public func __le__(&const self, other: &const Self) -> bool { return !(other < self); }
+    public func __gt__(&const self, other: &const Self) -> bool { return other < self; }
+    public func __ge__(&const self, other: &const Self) -> bool { return !(self < other); }
 }
 
 // ============================================================================
@@ -558,7 +539,8 @@ public struct SystemTime {
     public static comptime const UNIX_EPOCH: SystemTime = SystemTime(secs = 0, nanos = 0);
 
     public func __construct__(&self, secs: i64 = 0, nanos: u32 = 0) -> void {
-        self.secs = secs;
+        const carry = cast[i64](nanos / 1000000000);
+        self.secs = secs.saturatingAdd(carry);
         self.nanos = nanos % 1000000000;
     }
 
@@ -573,22 +555,63 @@ public struct SystemTime {
         return Self(secs = secs, nanos = nanos);
     }
 
-    public func unixSeconds(&const self) -> i64 {
-        return self.secs;
-    }
-
-    public func subsecNanos(&const self) -> u32 {
-        return self.nanos;
-    }
+    public func unixSeconds(&const self) -> i64 { return self.secs; }
+    public func subsecNanos(&const self) -> u32 { return self.nanos; }
 
     public func durationSince(&const self, earlier: SystemTime) -> optional[Duration] {
         if (self.secs < earlier.secs || (self.secs == earlier.secs && self.nanos < earlier.nanos)) {
             return optional[Duration]();
         }
+        // Unsigned subtraction handles full i64 range without signed overflow across epoch 0.
+        const diffSecs: u64 = cast[u64](self.secs).wrappingSub(cast[u64](earlier.secs));
         if (self.nanos >= earlier.nanos) {
-            return optional[Duration](Duration(secs = cast[u64](self.secs - earlier.secs), nanos = self.nanos - earlier.nanos));
+            return optional[Duration](Duration(secs = diffSecs, nanos = self.nanos - earlier.nanos));
         }
-        return optional[Duration](Duration(secs = cast[u64](self.secs - earlier.secs - 1), nanos = cast[u32](cast[u64](self.nanos) + NanosPerSec - cast[u64](earlier.nanos))));
+        return optional[Duration](Duration(secs = diffSecs - 1, nanos = cast[u32](cast[u64](self.nanos) + NanosPerSec - cast[u64](earlier.nanos))));
+    }
+
+    public func elapsed(&const self) -> optional[Duration] {
+        return Self.now().durationSince(self);
+    }
+
+    public func addDuration(&const self, d: Duration) -> optional[SystemTime] {
+        var totalNanos = cast[u64](self.nanos) + cast[u64](d.subsecNanos());
+        var carry: u64 = 0;
+        if (totalNanos >= NanosPerSec) {
+            totalNanos -= NanosPerSec;
+            carry = 1;
+        }
+        const addSecsOpt = d.asSecs().checkedAdd(carry);
+        if (!addSecsOpt.hasValue()) {
+            return optional[SystemTime]();
+        }
+        const maxDelta: u64 = cast[u64](i64.MAX).wrappingSub(cast[u64](self.secs));
+        if (addSecsOpt.value() > maxDelta) {
+            return optional[SystemTime]();
+        }
+        const newSecs: i64 = cast[i64](cast[u64](self.secs).wrappingAdd(addSecsOpt.value()));
+        return optional[SystemTime](SystemTime(secs = newSecs, nanos = cast[u32](totalNanos)));
+    }
+
+    public func subDuration(&const self, d: Duration) -> optional[SystemTime] {
+        var borrow: u64 = 0;
+        var newNanos: u32 = 0;
+        if (self.nanos >= d.subsecNanos()) {
+            newNanos = self.nanos - d.subsecNanos();
+        } else {
+            borrow = 1;
+            newNanos = cast[u32](cast[u64](self.nanos) + NanosPerSec - cast[u64](d.subsecNanos()));
+        }
+        const subSecsOpt = d.asSecs().checkedAdd(borrow);
+        if (!subSecsOpt.hasValue()) {
+            return optional[SystemTime]();
+        }
+        const maxDelta: u64 = cast[u64](self.secs).wrappingSub(cast[u64](i64.MIN));
+        if (subSecsOpt.value() > maxDelta) {
+            return optional[SystemTime]();
+        }
+        const newSecs: i64 = cast[i64](cast[u64](self.secs).wrappingSub(subSecsOpt.value()));
+        return optional[SystemTime](SystemTime(secs = newSecs, nanos = newNanos));
     }
 
     public func toUtcDateTime(&const self) -> DateTime {
@@ -609,14 +632,4 @@ public struct SystemTime {
     public func __le__(&const self, other: &const Self) -> bool { return !(other < self); }
     public func __gt__(&const self, other: &const Self) -> bool { return other < self; }
     public func __ge__(&const self, other: &const Self) -> bool { return !(self < other); }
-}
-
-// ============================================================================
-// Blocking thread sleep
-// ============================================================================
-
-public func sleep(d: Duration) -> void {
-    if (!d.isZero()) {
-        rtSleepNs(d.asNanos());
-    }
 }

@@ -1,0 +1,1604 @@
+#include "ink/runtime/runtime.h"
+#include "os_sync.h"
+#include "pal_internal.h"
+#include "pal_utf.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <wchar.h>
+#else
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
+#endif
+
+uint32_t __ink_proc_pid(void)
+{
+#if defined(_WIN32)
+    return (uint32_t)GetCurrentProcessId();
+#else
+    return (uint32_t)getpid();
+#endif
+}
+
+void __ink_proc_exit(int32_t Code)
+{
+    __ink_exit_service_drain();
+    exit(Code);
+}
+
+void __ink_proc_abort(void)
+{
+    abort();
+}
+
+typedef struct InkChildProcess
+{
+#if defined(_WIN32)
+        HANDLE ProcessHandle;
+        DWORD Pid;
+#else
+        pid_t Pid;
+#endif
+        bool Exited;
+        int32_t ExitCode;
+} InkChildProcess;
+
+#if defined(_WIN32)
+static bool appendQuotedWinArg(PalWideBuf* Buf, const wchar_t* Arg)
+{
+    const size_t ArgLen = wcslen(Arg);
+    bool NeedQuotes = (ArgLen == 0U);
+    for (size_t I = 0U; I < ArgLen && !NeedQuotes; ++I)
+    {
+        if (Arg[I] == L' ' || Arg[I] == L'\t' || Arg[I] == L'"')
+        {
+            NeedQuotes = true;
+        }
+    }
+    if (Buf->Len > 0U && !palWideBufPush(Buf, L' '))
+    {
+        return false;
+    }
+    if (!NeedQuotes)
+    {
+        return palWideBufAppend(Buf, Arg, ArgLen);
+    }
+    if (!palWideBufPush(Buf, L'"'))
+    {
+        return false;
+    }
+    size_t Slashes = 0U;
+    for (size_t I = 0U; I < ArgLen; ++I)
+    {
+        if (Arg[I] == L'\\')
+        {
+            ++Slashes;
+        }
+        else if (Arg[I] == L'"')
+        {
+            for (size_t K = 0U; K < Slashes * 2U + 1U; ++K)
+            {
+                if (!palWideBufPush(Buf, L'\\'))
+                {
+                    return false;
+                }
+            }
+            if (!palWideBufPush(Buf, L'"'))
+            {
+                return false;
+            }
+            Slashes = 0U;
+        }
+        else
+        {
+            for (size_t K = 0U; K < Slashes; ++K)
+            {
+                if (!palWideBufPush(Buf, L'\\'))
+                {
+                    return false;
+                }
+            }
+            if (!palWideBufPush(Buf, Arg[I]))
+            {
+                return false;
+            }
+            Slashes = 0U;
+        }
+    }
+    for (size_t K = 0U; K < Slashes * 2U; ++K)
+    {
+        if (!palWideBufPush(Buf, L'\\'))
+        {
+            return false;
+        }
+    }
+    return palWideBufPush(Buf, L'"');
+}
+
+typedef struct WinEnvEntry
+{
+        wchar_t* Key;
+        wchar_t* Val;
+} WinEnvEntry;
+
+static int compareWinEnvEntry(const void* A, const void* B)
+{
+    const WinEnvEntry* Left = (const WinEnvEntry*)A;
+    const WinEnvEntry* Right = (const WinEnvEntry*)B;
+    return _wcsicmp(Left->Key, Right->Key);
+}
+
+static bool winEnvSetEntry(WinEnvEntry** Entries, size_t* Count, size_t* Cap, wchar_t* Key, wchar_t* Val)
+{
+    for (size_t I = 0U; I < *Count; ++I)
+    {
+        if (_wcsicmp((*Entries)[I].Key, Key) == 0)
+        {
+            free((*Entries)[I].Key);
+            free((*Entries)[I].Val);
+            (*Entries)[I].Key = Key;
+            (*Entries)[I].Val = Val;
+            return true;
+        }
+    }
+    if (*Count == *Cap)
+    {
+        const size_t Next = *Cap == 0U ? 32U : *Cap * 2U;
+        if (Next < *Cap || Next > SIZE_MAX / sizeof(WinEnvEntry))
+        {
+            free(Key);
+            free(Val);
+            return false;
+        }
+        WinEnvEntry* Grown = (WinEnvEntry*)realloc(*Entries, Next * sizeof(WinEnvEntry));
+        if (Grown == NULL)
+        {
+            free(Key);
+            free(Val);
+            return false;
+        }
+        *Entries = Grown;
+        *Cap = Next;
+    }
+    (*Entries)[*Count].Key = Key;
+    (*Entries)[*Count].Val = Val;
+    ++(*Count);
+    return true;
+}
+
+static wchar_t* buildWinEnvBlock(uint8_t ClearEnv, const uint8_t* const* EnvKeyPtrs, const size_t* EnvKeyLens, const uint8_t* const* EnvValPtrs, const size_t* EnvValLens, size_t EnvCount, int32_t* OutErr)
+{
+    WinEnvEntry* Entries = NULL;
+    size_t Count = 0U;
+    size_t Cap = 0U;
+    bool Ok = true;
+
+    if (ClearEnv == 0U)
+    {
+        LPWCH CurBlock = GetEnvironmentStringsW();
+        if (CurBlock != NULL)
+        {
+            const wchar_t* P = CurBlock;
+            while (*P != L'\0' && Ok)
+            {
+                const size_t ELen = wcslen(P);
+                // Preserve drive-CWD entries (leading '=') verbatim by searching from P + 1.
+                const wchar_t* Eq = wcschr(P + 1, L'=');
+                if (Eq != NULL)
+                {
+                    const size_t KL = (size_t)(Eq - P);
+                    const size_t VL = ELen - KL - 1U;
+                    wchar_t* K = (wchar_t*)malloc((KL + 1U) * sizeof(wchar_t));
+                    wchar_t* V = (wchar_t*)malloc((VL + 1U) * sizeof(wchar_t));
+                    if (K == NULL || V == NULL)
+                    {
+                        free(K);
+                        free(V);
+                        palSetErr(OutErr, INK_OS_ENOMEM);
+                        Ok = false;
+                    }
+                    else
+                    {
+                        memcpy(K, P, KL * sizeof(wchar_t));
+                        K[KL] = L'\0';
+                        memcpy(V, Eq + 1, VL * sizeof(wchar_t));
+                        V[VL] = L'\0';
+                        if (!winEnvSetEntry(&Entries, &Count, &Cap, K, V))
+                        {
+                            palSetErr(OutErr, INK_OS_ENOMEM);
+                            Ok = false;
+                        }
+                    }
+                }
+                P += ELen + 1U;
+            }
+            FreeEnvironmentStringsW(CurBlock);
+        }
+    }
+
+    for (size_t I = 0U; I < EnvCount && Ok; ++I)
+    {
+        wchar_t* KW = palUtf8ToWideAlloc(EnvKeyPtrs[I], EnvKeyLens[I]);
+        if (KW == NULL)
+        {
+            palSetErr(OutErr, INK_OS_EINVAL);
+            Ok = false;
+            break;
+        }
+        if (EnvValPtrs[I] == NULL && EnvValLens[I] == SIZE_MAX)
+        {
+            for (size_t J = 0U; J < Count; ++J)
+            {
+                if (_wcsicmp(Entries[J].Key, KW) == 0)
+                {
+                    free(Entries[J].Key);
+                    free(Entries[J].Val);
+                    Entries[J] = Entries[Count - 1U];
+                    --Count;
+                    break;
+                }
+            }
+            free(KW);
+            continue;
+        }
+        wchar_t* VW = palUtf8ToWideAlloc(EnvValPtrs[I], EnvValLens[I]);
+        if (VW == NULL)
+        {
+            free(KW);
+            palSetErr(OutErr, INK_OS_EINVAL);
+            Ok = false;
+            break;
+        }
+        if (!winEnvSetEntry(&Entries, &Count, &Cap, KW, VW))
+        {
+            palSetErr(OutErr, INK_OS_ENOMEM);
+            Ok = false;
+            break;
+        }
+    }
+
+    PalWideBuf Out = {NULL, 0U, 0U};
+    if (Ok)
+    {
+        if (Count > 1U)
+        {
+            qsort(Entries, Count, sizeof(WinEnvEntry), compareWinEnvEntry);
+        }
+        for (size_t I = 0U; I < Count && Ok; ++I)
+        {
+            Ok = palWideBufAppend(&Out, Entries[I].Key, wcslen(Entries[I].Key)) && palWideBufPush(&Out, L'=') && palWideBufAppend(&Out, Entries[I].Val, wcslen(Entries[I].Val)) && palWideBufPush(&Out, L'\0');
+        }
+        // Windows requires a double-NUL terminated block even when empty.
+        if (Ok && Count == 0U)
+        {
+            Ok = palWideBufPush(&Out, L'\0');
+        }
+        Ok = Ok && palWideBufPush(&Out, L'\0');
+        if (!Ok)
+        {
+            palSetErr(OutErr, INK_OS_ENOMEM);
+            palWideBufFree(&Out);
+        }
+    }
+
+    for (size_t I = 0U; I < Count; ++I)
+    {
+        free(Entries[I].Key);
+        free(Entries[I].Val);
+    }
+    free(Entries);
+    return Ok ? Out.Data : NULL;
+}
+#else
+static bool posixEnvPush(char*** Envp, size_t* Count, size_t* Cap, char* Entry)
+{
+    const char* Eq = strchr(Entry, '=');
+    const size_t KeyLen = Eq != NULL ? (size_t)(Eq - Entry) : strlen(Entry);
+    for (size_t I = 0U; I < *Count; ++I)
+    {
+        const char* Existing = (*Envp)[I];
+        if (strncmp(Existing, Entry, KeyLen) == 0 && Existing[KeyLen] == '=')
+        {
+            free((*Envp)[I]);
+            (*Envp)[I] = Entry;
+            return true;
+        }
+    }
+    if (*Count + 2U > *Cap)
+    {
+        const size_t Next = *Cap == 0U ? 32U : *Cap * 2U;
+        if (Next < *Cap || Next > SIZE_MAX / sizeof(char*))
+        {
+            free(Entry);
+            return false;
+        }
+        char** Grown = (char**)realloc(*Envp, Next * sizeof(char*));
+        if (Grown == NULL)
+        {
+            free(Entry);
+            return false;
+        }
+        *Envp = Grown;
+        *Cap = Next;
+    }
+    (*Envp)[*Count] = Entry;
+    ++(*Count);
+    (*Envp)[*Count] = NULL;
+    return true;
+}
+
+static void posixEnvFree(char** Envp)
+{
+    if (Envp == NULL)
+    {
+        return;
+    }
+    for (size_t I = 0U; Envp[I] != NULL; ++I)
+    {
+        free(Envp[I]);
+    }
+    free(Envp);
+}
+
+static char** buildPosixEnvp(uint8_t ClearEnv, const uint8_t* const* EnvKeyPtrs, const size_t* EnvKeyLens, const uint8_t* const* EnvValPtrs, const size_t* EnvValLens, size_t EnvCount, int32_t* OutErr)
+{
+    char** Envp = (char**)calloc(1U, sizeof(char*));
+    if (Envp == NULL)
+    {
+        palSetErr(OutErr, ENOMEM);
+        return NULL;
+    }
+    size_t Count = 0U;
+    size_t Cap = 1U;
+
+    if (ClearEnv == 0U)
+    {
+        palEnvLock();
+#if defined(__APPLE__)
+        char** Cur = *_NSGetEnviron();
+#else
+        char** Cur = environ;
+#endif
+        bool Ok = true;
+        if (Cur != NULL)
+        {
+            for (size_t I = 0U; Cur[I] != NULL; ++I)
+            {
+                const size_t Len = strlen(Cur[I]);
+                char* Copy = (char*)malloc(Len + 1U);
+                if (Copy == NULL)
+                {
+                    palSetErr(OutErr, ENOMEM);
+                    Ok = false;
+                    break;
+                }
+                memcpy(Copy, Cur[I], Len + 1U);
+                if (!posixEnvPush(&Envp, &Count, &Cap, Copy))
+                {
+                    palSetErr(OutErr, ENOMEM);
+                    Ok = false;
+                    break;
+                }
+            }
+        }
+        palEnvUnlock();
+        if (!Ok)
+        {
+            posixEnvFree(Envp);
+            return NULL;
+        }
+    }
+
+    for (size_t I = 0U; I < EnvCount; ++I)
+    {
+        char* K = palUtf8ToCStrAlloc(EnvKeyPtrs[I], EnvKeyLens[I]);
+        if (K == NULL)
+        {
+            posixEnvFree(Envp);
+            palSetErr(OutErr, EINVAL);
+            return NULL;
+        }
+        const size_t KL = strlen(K);
+        if (EnvValPtrs[I] == NULL && EnvValLens[I] == SIZE_MAX)
+        {
+            for (size_t J = 0U; J < Count; ++J)
+            {
+                if (strncmp(Envp[J], K, KL) == 0 && Envp[J][KL] == '=')
+                {
+                    free(Envp[J]);
+                    Envp[J] = Envp[Count - 1U];
+                    --Count;
+                    Envp[Count] = NULL;
+                    break;
+                }
+            }
+            free(K);
+            continue;
+        }
+        char* V = palUtf8ToCStrAlloc(EnvValPtrs[I], EnvValLens[I]);
+        if (V == NULL)
+        {
+            free(K);
+            posixEnvFree(Envp);
+            palSetErr(OutErr, EINVAL);
+            return NULL;
+        }
+        const size_t VL = strlen(V);
+        char* Pair = (char*)malloc(KL + VL + 2U);
+        if (Pair == NULL)
+        {
+            free(K);
+            free(V);
+            posixEnvFree(Envp);
+            palSetErr(OutErr, ENOMEM);
+            return NULL;
+        }
+        memcpy(Pair, K, KL);
+        Pair[KL] = '=';
+        memcpy(Pair + KL + 1U, V, VL + 1U);
+        bool Replaced = false;
+        for (size_t J = 0U; J < Count; ++J)
+        {
+            if (strncmp(Envp[J], K, KL) == 0 && Envp[J][KL] == '=')
+            {
+                free(Envp[J]);
+                Envp[J] = Pair;
+                Replaced = true;
+                break;
+            }
+        }
+        free(K);
+        free(V);
+        if (!Replaced && !posixEnvPush(&Envp, &Count, &Cap, Pair))
+        {
+            free(Pair);
+            posixEnvFree(Envp);
+            palSetErr(OutErr, ENOMEM);
+            return NULL;
+        }
+    }
+    return Envp;
+}
+
+static int posixCreateCloexecPipe(int PipeFds[2])
+{
+    if (pipe(PipeFds) != 0)
+    {
+        return -1;
+    }
+    palSetCloexec(PipeFds[0]);
+    palSetCloexec(PipeFds[1]);
+    return 0;
+}
+
+// Move a child fd above STDERR_FILENO so dup2 onto 0/1/2 never clobbers it.
+static int posixMoveFdAboveStdio(int Fd)
+{
+    if (Fd < 0 || Fd > STDERR_FILENO)
+    {
+        return Fd;
+    }
+    const int Moved = fcntl(Fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (Moved >= 0)
+    {
+        close(Fd);
+        return Moved;
+    }
+    return Fd;
+}
+
+// Async-signal-safe PATH lookup + execve using a stack buffer (no heap allocation after fork).
+static void posixExecWithEnv(const char* Prog, char* const* Argv, char* const* Envp)
+{
+    if (strchr(Prog, '/') != NULL)
+    {
+        execve(Prog, Argv, Envp);
+        return;
+    }
+    const char* PathVal = NULL;
+    for (size_t I = 0U; Envp != NULL && Envp[I] != NULL; ++I)
+    {
+        if (strncmp(Envp[I], "PATH=", 5U) == 0)
+        {
+            PathVal = Envp[I] + 5;
+            break;
+        }
+    }
+    if (PathVal == NULL)
+    {
+        PathVal = "/usr/bin:/bin";
+    }
+    const size_t ProgLen = strlen(Prog);
+    int SavedErr = ENOENT;
+    const char* P = PathVal;
+    char Candidate[4096];
+    for (;;)
+    {
+        const char* Colon = strchr(P, ':');
+        const size_t DirLen = Colon != NULL ? (size_t)(Colon - P) : strlen(P);
+        if (DirLen == 0U)
+        {
+            if (ProgLen + 2U < sizeof(Candidate))
+            {
+                Candidate[0] = '.';
+                Candidate[1] = '/';
+                memcpy(Candidate + 2U, Prog, ProgLen + 1U);
+                execve(Candidate, Argv, Envp);
+                if (errno != ENOENT && errno != ENOTDIR)
+                {
+                    SavedErr = errno;
+                }
+            }
+        }
+        else if (DirLen + 1U + ProgLen + 1U <= sizeof(Candidate))
+        {
+            memcpy(Candidate, P, DirLen);
+            size_t Pos = DirLen;
+            if (Candidate[Pos - 1U] != '/')
+            {
+                Candidate[Pos++] = '/';
+            }
+            memcpy(Candidate + Pos, Prog, ProgLen + 1U);
+            execve(Candidate, Argv, Envp);
+            if (errno != ENOENT && errno != ENOTDIR)
+            {
+                SavedErr = errno;
+            }
+        }
+        if (Colon == NULL)
+        {
+            break;
+        }
+        P = Colon + 1;
+    }
+    errno = SavedErr;
+}
+#endif
+
+void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* const* ArgPtrs, const size_t* ArgLens, size_t ArgCount, const uint8_t* CwdPtr, size_t CwdLen, const uint8_t* const* EnvKeyPtrs, const size_t* EnvKeyLens, const uint8_t* const* EnvValPtrs, const size_t* EnvValLens, size_t EnvCount, uint8_t ClearEnv, uint32_t StdinMode, uint32_t StdoutMode, uint32_t StderrMode, int64_t* OutStdin, int64_t* OutStdout, int64_t* OutStderr, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (OutStdin != NULL)
+    {
+        *OutStdin = -1;
+    }
+    if (OutStdout != NULL)
+    {
+        *OutStdout = -1;
+    }
+    if (OutStderr != NULL)
+    {
+        *OutStderr = -1;
+    }
+    if (ProgPtr == NULL || ProgLen == 0U || (ArgCount > 0U && (ArgPtrs == NULL || ArgLens == NULL)) || (EnvCount > 0U && (EnvKeyPtrs == NULL || EnvKeyLens == NULL || EnvValPtrs == NULL || EnvValLens == NULL)) || (CwdLen > 0U && CwdPtr == NULL) || StdinMode > INK_STDIO_PIPED || StdoutMode > INK_STDIO_PIPED || StderrMode > INK_STDIO_PIPED)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return NULL;
+    }
+#if defined(_WIN32)
+    wchar_t* ProgW = palUtf8ToWideAlloc(ProgPtr, ProgLen);
+    if (ProgW == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return NULL;
+    }
+    PalWideBuf CmdBuf = {NULL, 0U, 0U};
+    bool CmdOk = appendQuotedWinArg(&CmdBuf, ProgW);
+    free(ProgW);
+    for (size_t I = 0U; I < ArgCount && CmdOk; ++I)
+    {
+        wchar_t* ArgW = palUtf8ToWideAlloc(ArgPtrs[I], ArgLens[I]);
+        if (ArgW == NULL)
+        {
+            palWideBufFree(&CmdBuf);
+            palSetErr(OutErr, INK_OS_EINVAL);
+            return NULL;
+        }
+        CmdOk = appendQuotedWinArg(&CmdBuf, ArgW);
+        free(ArgW);
+    }
+    CmdOk = CmdOk && palWideBufPush(&CmdBuf, L'\0');
+    if (!CmdOk)
+    {
+        palWideBufFree(&CmdBuf);
+        palSetErr(OutErr, INK_OS_ENOMEM);
+        return NULL;
+    }
+
+    wchar_t* CwdW = NULL;
+    if (CwdLen > 0U)
+    {
+        CwdW = palUtf8ToWideAlloc(CwdPtr, CwdLen);
+        if (CwdW == NULL)
+        {
+            palWideBufFree(&CmdBuf);
+            palSetErr(OutErr, INK_OS_EINVAL);
+            return NULL;
+        }
+    }
+
+    wchar_t* EnvBlock = NULL;
+    if (ClearEnv != 0U || EnvCount > 0U)
+    {
+        int32_t EnvErr = 0;
+        EnvBlock = buildWinEnvBlock(ClearEnv, EnvKeyPtrs, EnvKeyLens, EnvValPtrs, EnvValLens, EnvCount, &EnvErr);
+        if (EnvBlock == NULL)
+        {
+            palWideBufFree(&CmdBuf);
+            free(CwdW);
+            palSetErr(OutErr, EnvErr != 0 ? EnvErr : INK_OS_ENOMEM);
+            return NULL;
+        }
+    }
+
+    SECURITY_ATTRIBUTES Sa;
+    memset(&Sa, 0, sizeof(Sa));
+    Sa.nLength = sizeof(Sa);
+    Sa.bInheritHandle = TRUE;
+
+    HANDLE ChildIn = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE ChildOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE ChildErr = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE CloseInParent[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+    size_t CloseCount = 0U;
+    HANDLE ParentInWrite = INVALID_HANDLE_VALUE;
+    HANDLE ParentOutRead = INVALID_HANDLE_VALUE;
+    HANDLE ParentErrRead = INVALID_HANDLE_VALUE;
+    DWORD SetupErr = 0U;
+
+    const bool CustomStdio = (StdinMode != INK_STDIO_INHERIT || StdoutMode != INK_STDIO_INHERIT || StderrMode != INK_STDIO_INHERIT);
+    if (StdinMode == INK_STDIO_NULL)
+    {
+        ChildIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &Sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (ChildIn == INVALID_HANDLE_VALUE)
+        {
+            SetupErr = GetLastError();
+            goto win_cleanup_fail;
+        }
+        CloseInParent[CloseCount++] = ChildIn;
+    }
+    else if (StdinMode == INK_STDIO_PIPED)
+    {
+        HANDLE Rd = NULL;
+        HANDLE Wr = NULL;
+        if (!CreatePipe(&Rd, &Wr, &Sa, 0))
+        {
+            SetupErr = GetLastError();
+            goto win_cleanup_fail;
+        }
+        SetHandleInformation(Wr, HANDLE_FLAG_INHERIT, 0);
+        ChildIn = Rd;
+        ParentInWrite = Wr;
+        CloseInParent[CloseCount++] = Rd;
+    }
+
+    if (StdoutMode == INK_STDIO_NULL)
+    {
+        ChildOut = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &Sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (ChildOut == INVALID_HANDLE_VALUE)
+        {
+            SetupErr = GetLastError();
+            goto win_cleanup_fail;
+        }
+        CloseInParent[CloseCount++] = ChildOut;
+    }
+    else if (StdoutMode == INK_STDIO_PIPED)
+    {
+        HANDLE Rd = NULL;
+        HANDLE Wr = NULL;
+        if (!CreatePipe(&Rd, &Wr, &Sa, 0))
+        {
+            SetupErr = GetLastError();
+            goto win_cleanup_fail;
+        }
+        SetHandleInformation(Rd, HANDLE_FLAG_INHERIT, 0);
+        ChildOut = Wr;
+        ParentOutRead = Rd;
+        CloseInParent[CloseCount++] = Wr;
+    }
+
+    if (StderrMode == INK_STDIO_NULL)
+    {
+        ChildErr = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &Sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (ChildErr == INVALID_HANDLE_VALUE)
+        {
+            SetupErr = GetLastError();
+            goto win_cleanup_fail;
+        }
+        CloseInParent[CloseCount++] = ChildErr;
+    }
+    else if (StderrMode == INK_STDIO_PIPED)
+    {
+        HANDLE Rd = NULL;
+        HANDLE Wr = NULL;
+        if (!CreatePipe(&Rd, &Wr, &Sa, 0))
+        {
+            SetupErr = GetLastError();
+            goto win_cleanup_fail;
+        }
+        SetHandleInformation(Rd, HANDLE_FLAG_INHERIT, 0);
+        ChildErr = Wr;
+        ParentErrRead = Rd;
+        CloseInParent[CloseCount++] = Wr;
+    }
+
+    STARTUPINFOW Si;
+    memset(&Si, 0, sizeof(Si));
+    Si.cb = sizeof(Si);
+    if (CustomStdio)
+    {
+        Si.dwFlags = STARTF_USESTDHANDLES;
+        Si.hStdInput = ChildIn;
+        Si.hStdOutput = ChildOut;
+        Si.hStdError = ChildErr;
+    }
+    PROCESS_INFORMATION Pi;
+    memset(&Pi, 0, sizeof(Pi));
+    DWORD Flags = CREATE_UNICODE_ENVIRONMENT;
+    if (CustomStdio)
+    {
+        Flags |= CREATE_NO_WINDOW;
+    }
+    const BOOL Ok = CreateProcessW(NULL, CmdBuf.Data, NULL, NULL, CustomStdio ? TRUE : FALSE, Flags, EnvBlock, CwdW, &Si, &Pi);
+    if (!Ok)
+    {
+        SetupErr = GetLastError();
+        goto win_cleanup_fail;
+    }
+
+    palWideBufFree(&CmdBuf);
+    free(CwdW);
+    free(EnvBlock);
+    for (size_t I = 0U; I < CloseCount; ++I)
+    {
+        if (CloseInParent[I] != NULL && CloseInParent[I] != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(CloseInParent[I]);
+        }
+    }
+    CloseHandle(Pi.hThread);
+
+    InkChildProcess* Child = (InkChildProcess*)calloc(1U, sizeof(InkChildProcess));
+    if (Child == NULL)
+    {
+        CloseHandle(Pi.hProcess);
+        if (ParentInWrite != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(ParentInWrite);
+        }
+        if (ParentOutRead != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(ParentOutRead);
+        }
+        if (ParentErrRead != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(ParentErrRead);
+        }
+        palSetErr(OutErr, INK_OS_ENOMEM);
+        return NULL;
+    }
+    if (OutStdin != NULL && ParentInWrite != INVALID_HANDLE_VALUE)
+    {
+        *OutStdin = palHandleToI64(ParentInWrite);
+    }
+    else if (ParentInWrite != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(ParentInWrite);
+    }
+    if (OutStdout != NULL && ParentOutRead != INVALID_HANDLE_VALUE)
+    {
+        *OutStdout = palHandleToI64(ParentOutRead);
+    }
+    else if (ParentOutRead != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(ParentOutRead);
+    }
+    if (OutStderr != NULL && ParentErrRead != INVALID_HANDLE_VALUE)
+    {
+        *OutStderr = palHandleToI64(ParentErrRead);
+    }
+    else if (ParentErrRead != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(ParentErrRead);
+    }
+    Child->ProcessHandle = Pi.hProcess;
+    Child->Pid = Pi.dwProcessId;
+    return Child;
+
+win_cleanup_fail:
+    palWideBufFree(&CmdBuf);
+    free(CwdW);
+    free(EnvBlock);
+    for (size_t I = 0U; I < CloseCount; ++I)
+    {
+        if (CloseInParent[I] != NULL && CloseInParent[I] != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(CloseInParent[I]);
+        }
+    }
+    if (ParentInWrite != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(ParentInWrite);
+    }
+    if (ParentOutRead != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(ParentOutRead);
+    }
+    if (ParentErrRead != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(ParentErrRead);
+    }
+    palSetErr(OutErr, (int32_t)SetupErr);
+    return NULL;
+#else
+    char* Prog = palUtf8ToCStrAlloc(ProgPtr, ProgLen);
+    if (Prog == NULL)
+    {
+        palSetErr(OutErr, EINVAL);
+        return NULL;
+    }
+    char** Argv = (char**)calloc(ArgCount + 2U, sizeof(char*));
+    if (Argv == NULL)
+    {
+        free(Prog);
+        palSetErr(OutErr, ENOMEM);
+        return NULL;
+    }
+    Argv[0] = Prog;
+    for (size_t I = 0U; I < ArgCount; ++I)
+    {
+        Argv[I + 1U] = palUtf8ToCStrAlloc(ArgPtrs[I], ArgLens[I]);
+        if (Argv[I + 1U] == NULL)
+        {
+            for (size_t J = 0U; J <= I; ++J)
+            {
+                free(Argv[J]);
+            }
+            free(Argv);
+            palSetErr(OutErr, EINVAL);
+            return NULL;
+        }
+    }
+    char* Cwd = NULL;
+    if (CwdLen > 0U)
+    {
+        Cwd = palUtf8ToCStrAlloc(CwdPtr, CwdLen);
+        if (Cwd == NULL)
+        {
+            for (size_t I = 0U; I <= ArgCount; ++I)
+            {
+                free(Argv[I]);
+            }
+            free(Argv);
+            palSetErr(OutErr, EINVAL);
+            return NULL;
+        }
+    }
+
+    int32_t EnvErr = 0;
+    char** Envp = buildPosixEnvp(ClearEnv, EnvKeyPtrs, EnvKeyLens, EnvValPtrs, EnvValLens, EnvCount, &EnvErr);
+    if (Envp == NULL)
+    {
+        for (size_t I = 0U; I <= ArgCount; ++I)
+        {
+            free(Argv[I]);
+        }
+        free(Argv);
+        free(Cwd);
+        palSetErr(OutErr, EnvErr != 0 ? EnvErr : ENOMEM);
+        return NULL;
+    }
+
+    int InPipe[2] = {-1, -1};
+    int OutPipe[2] = {-1, -1};
+    int ErrPipe[2] = {-1, -1};
+    int ExecErrPipe[2] = {-1, -1};
+    if (posixCreateCloexecPipe(ExecErrPipe) != 0)
+    {
+        palSetErr(OutErr, errno);
+        goto posix_cleanup_fail;
+    }
+    if (StdinMode == INK_STDIO_PIPED && posixCreateCloexecPipe(InPipe) != 0)
+    {
+        palSetErr(OutErr, errno);
+        goto posix_cleanup_fail;
+    }
+    if (StdoutMode == INK_STDIO_PIPED && posixCreateCloexecPipe(OutPipe) != 0)
+    {
+        palSetErr(OutErr, errno);
+        goto posix_cleanup_fail;
+    }
+    if (StderrMode == INK_STDIO_PIPED && posixCreateCloexecPipe(ErrPipe) != 0)
+    {
+        palSetErr(OutErr, errno);
+        goto posix_cleanup_fail;
+    }
+
+    const pid_t Pid = fork();
+    if (Pid < 0)
+    {
+        palSetErr(OutErr, errno);
+        goto posix_cleanup_fail;
+    }
+    if (Pid == 0)
+    {
+        close(ExecErrPipe[0]);
+        int ChildErrWr = posixMoveFdAboveStdio(ExecErrPipe[1]);
+        int ChildInRd = StdinMode == INK_STDIO_PIPED ? posixMoveFdAboveStdio(InPipe[0]) : -1;
+        int ChildOutWr = StdoutMode == INK_STDIO_PIPED ? posixMoveFdAboveStdio(OutPipe[1]) : -1;
+        int ChildErrPipeWr = StderrMode == INK_STDIO_PIPED ? posixMoveFdAboveStdio(ErrPipe[1]) : -1;
+        if (InPipe[1] >= 0)
+        {
+            close(InPipe[1]);
+        }
+        if (OutPipe[0] >= 0)
+        {
+            close(OutPipe[0]);
+        }
+        if (ErrPipe[0] >= 0)
+        {
+            close(ErrPipe[0]);
+        }
+
+        if (StdinMode == INK_STDIO_NULL)
+        {
+            const int NullFd = open("/dev/null", O_RDONLY);
+            if (NullFd < 0 || dup2(NullFd, STDIN_FILENO) < 0)
+            {
+                const int Err = errno;
+                (void)write(ChildErrWr, &Err, sizeof(Err));
+                _exit(127);
+            }
+            if (NullFd != STDIN_FILENO)
+            {
+                close(NullFd);
+            }
+        }
+        else if (StdinMode == INK_STDIO_PIPED)
+        {
+            if (dup2(ChildInRd, STDIN_FILENO) < 0)
+            {
+                const int Err = errno;
+                (void)write(ChildErrWr, &Err, sizeof(Err));
+                _exit(127);
+            }
+            close(ChildInRd);
+        }
+
+        if (StdoutMode == INK_STDIO_NULL)
+        {
+            const int NullFd = open("/dev/null", O_WRONLY);
+            if (NullFd < 0 || dup2(NullFd, STDOUT_FILENO) < 0)
+            {
+                const int Err = errno;
+                (void)write(ChildErrWr, &Err, sizeof(Err));
+                _exit(127);
+            }
+            if (NullFd != STDOUT_FILENO)
+            {
+                close(NullFd);
+            }
+        }
+        else if (StdoutMode == INK_STDIO_PIPED)
+        {
+            if (dup2(ChildOutWr, STDOUT_FILENO) < 0)
+            {
+                const int Err = errno;
+                (void)write(ChildErrWr, &Err, sizeof(Err));
+                _exit(127);
+            }
+            close(ChildOutWr);
+        }
+
+        if (StderrMode == INK_STDIO_NULL)
+        {
+            const int NullFd = open("/dev/null", O_WRONLY);
+            if (NullFd < 0 || dup2(NullFd, STDERR_FILENO) < 0)
+            {
+                const int Err = errno;
+                (void)write(ChildErrWr, &Err, sizeof(Err));
+                _exit(127);
+            }
+            if (NullFd != STDERR_FILENO)
+            {
+                close(NullFd);
+            }
+        }
+        else if (StderrMode == INK_STDIO_PIPED)
+        {
+            if (dup2(ChildErrPipeWr, STDERR_FILENO) < 0)
+            {
+                const int Err = errno;
+                (void)write(ChildErrWr, &Err, sizeof(Err));
+                _exit(127);
+            }
+            close(ChildErrPipeWr);
+        }
+
+        if (Cwd != NULL && chdir(Cwd) != 0)
+        {
+            const int Err = errno;
+            (void)write(ChildErrWr, &Err, sizeof(Err));
+            _exit(127);
+        }
+
+        posixExecWithEnv(Prog, Argv, Envp);
+        const int ExecErr = errno;
+        (void)write(ChildErrWr, &ExecErr, sizeof(ExecErr));
+        _exit(127);
+    }
+
+    close(ExecErrPipe[1]);
+    ExecErrPipe[1] = -1;
+    if (InPipe[0] >= 0)
+    {
+        close(InPipe[0]);
+        InPipe[0] = -1;
+    }
+    if (OutPipe[1] >= 0)
+    {
+        close(OutPipe[1]);
+        OutPipe[1] = -1;
+    }
+    if (ErrPipe[1] >= 0)
+    {
+        close(ErrPipe[1]);
+        ErrPipe[1] = -1;
+    }
+
+    int ChildErr = 0;
+    ssize_t ErrRead = 0;
+    do
+    {
+        ErrRead = read(ExecErrPipe[0], &ChildErr, sizeof(ChildErr));
+    } while (ErrRead < 0 && errno == EINTR);
+    close(ExecErrPipe[0]);
+    ExecErrPipe[0] = -1;
+
+    if (ErrRead == (ssize_t)sizeof(ChildErr))
+    {
+        int Status = 0;
+        while (waitpid(Pid, &Status, 0) < 0 && errno == EINTR)
+        {
+        }
+        palSetErr(OutErr, ChildErr != 0 ? ChildErr : ENOENT);
+        goto posix_cleanup_fail;
+    }
+
+    InkChildProcess* Child = (InkChildProcess*)calloc(1U, sizeof(InkChildProcess));
+    if (Child == NULL)
+    {
+        palSetErr(OutErr, ENOMEM);
+        goto posix_cleanup_fail;
+    }
+    if (StdinMode == INK_STDIO_PIPED)
+    {
+        if (OutStdin != NULL)
+        {
+            *OutStdin = (int64_t)InPipe[1];
+        }
+        else
+        {
+            close(InPipe[1]);
+        }
+    }
+    if (StdoutMode == INK_STDIO_PIPED)
+    {
+        if (OutStdout != NULL)
+        {
+            *OutStdout = (int64_t)OutPipe[0];
+        }
+        else
+        {
+            close(OutPipe[0]);
+        }
+    }
+    if (StderrMode == INK_STDIO_PIPED)
+    {
+        if (OutStderr != NULL)
+        {
+            *OutStderr = (int64_t)ErrPipe[0];
+        }
+        else
+        {
+            close(ErrPipe[0]);
+        }
+    }
+    for (size_t I = 0U; I <= ArgCount; ++I)
+    {
+        free(Argv[I]);
+    }
+    free(Argv);
+    free(Cwd);
+    posixEnvFree(Envp);
+    Child->Pid = Pid;
+    return Child;
+
+posix_cleanup_fail:
+    if (ExecErrPipe[0] >= 0)
+    {
+        close(ExecErrPipe[0]);
+    }
+    if (ExecErrPipe[1] >= 0)
+    {
+        close(ExecErrPipe[1]);
+    }
+    if (InPipe[0] >= 0)
+    {
+        close(InPipe[0]);
+    }
+    if (InPipe[1] >= 0)
+    {
+        close(InPipe[1]);
+    }
+    if (OutPipe[0] >= 0)
+    {
+        close(OutPipe[0]);
+    }
+    if (OutPipe[1] >= 0)
+    {
+        close(OutPipe[1]);
+    }
+    if (ErrPipe[0] >= 0)
+    {
+        close(ErrPipe[0]);
+    }
+    if (ErrPipe[1] >= 0)
+    {
+        close(ErrPipe[1]);
+    }
+    for (size_t I = 0U; I <= ArgCount; ++I)
+    {
+        free(Argv[I]);
+    }
+    free(Argv);
+    free(Cwd);
+    posixEnvFree(Envp);
+    return NULL;
+#endif
+}
+
+uint32_t __ink_proc_child_id(void* ChildRaw)
+{
+    return ChildRaw != NULL ? (uint32_t)((InkChildProcess*)ChildRaw)->Pid : 0U;
+}
+
+int32_t __ink_proc_child_wait(void* ChildRaw, int32_t* OutCode, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (ChildRaw == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    InkChildProcess* Child = (InkChildProcess*)ChildRaw;
+    if (Child->Exited)
+    {
+        if (OutCode != NULL)
+        {
+            *OutCode = Child->ExitCode;
+        }
+        return 0;
+    }
+#if defined(_WIN32)
+    if (WaitForSingleObject(Child->ProcessHandle, INFINITE) == WAIT_FAILED)
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    DWORD Code = 0U;
+    if (!GetExitCodeProcess(Child->ProcessHandle, &Code))
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    Child->Exited = true;
+    Child->ExitCode = (int32_t)Code;
+    if (OutCode != NULL)
+    {
+        *OutCode = Child->ExitCode;
+    }
+    return 0;
+#else
+    int Status = 0;
+    pid_t Res = 0;
+    do
+    {
+        Res = waitpid(Child->Pid, &Status, 0);
+    } while (Res < 0 && errno == EINTR);
+    if (Res < 0)
+    {
+        palSetErr(OutErr, errno);
+        return -1;
+    }
+    Child->Exited = true;
+    Child->ExitCode = WIFEXITED(Status) ? WEXITSTATUS(Status) : (WIFSIGNALED(Status) ? (128 + WTERMSIG(Status)) : -1);
+    if (OutCode != NULL)
+    {
+        *OutCode = Child->ExitCode;
+    }
+    return 0;
+#endif
+}
+
+int32_t __ink_proc_child_try_wait(void* ChildRaw, uint8_t* OutDone, int32_t* OutCode, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (OutDone != NULL)
+    {
+        *OutDone = 0U;
+    }
+    if (ChildRaw == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    InkChildProcess* Child = (InkChildProcess*)ChildRaw;
+    if (Child->Exited)
+    {
+        if (OutDone != NULL)
+        {
+            *OutDone = 1U;
+        }
+        if (OutCode != NULL)
+        {
+            *OutCode = Child->ExitCode;
+        }
+        return 0;
+    }
+#if defined(_WIN32)
+    const DWORD Res = WaitForSingleObject(Child->ProcessHandle, 0);
+    if (Res == WAIT_TIMEOUT)
+    {
+        return 0;
+    }
+    if (Res != WAIT_OBJECT_0)
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    DWORD Code = 0U;
+    if (!GetExitCodeProcess(Child->ProcessHandle, &Code))
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    Child->Exited = true;
+    Child->ExitCode = (int32_t)Code;
+    if (OutDone != NULL)
+    {
+        *OutDone = 1U;
+    }
+    if (OutCode != NULL)
+    {
+        *OutCode = Child->ExitCode;
+    }
+    return 0;
+#else
+    int Status = 0;
+    pid_t Res = 0;
+    do
+    {
+        Res = waitpid(Child->Pid, &Status, WNOHANG);
+    } while (Res < 0 && errno == EINTR);
+    if (Res == 0)
+    {
+        return 0;
+    }
+    if (Res < 0)
+    {
+        palSetErr(OutErr, errno);
+        return -1;
+    }
+    Child->Exited = true;
+    Child->ExitCode = WIFEXITED(Status) ? WEXITSTATUS(Status) : (WIFSIGNALED(Status) ? (128 + WTERMSIG(Status)) : -1);
+    if (OutDone != NULL)
+    {
+        *OutDone = 1U;
+    }
+    if (OutCode != NULL)
+    {
+        *OutCode = Child->ExitCode;
+    }
+    return 0;
+#endif
+}
+
+int32_t __ink_proc_child_kill(void* ChildRaw, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (ChildRaw == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    InkChildProcess* Child = (InkChildProcess*)ChildRaw;
+    if (Child->Exited)
+    {
+        return 0;
+    }
+#if defined(_WIN32)
+    if (!TerminateProcess(Child->ProcessHandle, 1))
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    return 0;
+#else
+    if (kill(Child->Pid, SIGKILL) != 0)
+    {
+        palSetErr(OutErr, errno);
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+void __ink_proc_child_destroy(void* ChildRaw)
+{
+    if (ChildRaw == NULL)
+    {
+        return;
+    }
+    InkChildProcess* Child = (InkChildProcess*)ChildRaw;
+#if defined(_WIN32)
+    if (Child->ProcessHandle != NULL)
+    {
+        CloseHandle(Child->ProcessHandle);
+    }
+#endif
+    free(Child);
+}
+
+#if defined(_WIN32)
+typedef struct WinPipeDrainArgs
+{
+        HANDLE Handle;
+        uint32_t Which;
+        void (*OnData)(void*, uint32_t, const uint8_t*, size_t);
+        void* Ctx;
+        InkOsLock* CallbackLock;
+        int32_t Err;
+} WinPipeDrainArgs;
+
+static void drainSingleWinPipe(WinPipeDrainArgs* A)
+{
+    uint8_t Buf[8192];
+    for (;;)
+    {
+        int32_t ReadErr = 0;
+        const ptrdiff_t N = palReadWinHandle(A->Handle, Buf, sizeof(Buf), &ReadErr);
+        if (N < 0)
+        {
+            A->Err = ReadErr;
+            return;
+        }
+        if (N == 0)
+        {
+            return;
+        }
+        if (A->OnData != NULL)
+        {
+            if (A->CallbackLock != NULL)
+            {
+                osLockAcquire(A->CallbackLock);
+                A->OnData(A->Ctx, A->Which, Buf, (size_t)N);
+                osLockRelease(A->CallbackLock);
+            }
+            else
+            {
+                A->OnData(A->Ctx, A->Which, Buf, (size_t)N);
+            }
+        }
+    }
+}
+
+static INK_OS_THREAD_RETURN winPipeDrainThread(INK_OS_THREAD_ARG Raw)
+{
+    drainSingleWinPipe((WinPipeDrainArgs*)Raw);
+    return INK_OS_THREAD_RETVAL;
+}
+#endif
+
+int32_t __ink_proc_drain_pipes(int64_t H1, int64_t H2, void (*OnData)(void* Ctx, uint32_t Which, const uint8_t* Data, size_t Len), void* Ctx, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (H1 < 0 && H2 < 0)
+    {
+        return 0;
+    }
+#if defined(_WIN32)
+    if (H1 >= 0 && H2 >= 0)
+    {
+        InkOsLock CbLock;
+        osLockInit(&CbLock);
+        WinPipeDrainArgs A1 = {palI64ToHandle(H1), 0U, OnData, Ctx, &CbLock, 0};
+        WinPipeDrainArgs A2 = {palI64ToHandle(H2), 1U, OnData, Ctx, &CbLock, 0};
+        InkOsThread Helper;
+        const int32_t SpawnErr = osThreadCreate(&Helper, winPipeDrainThread, &A2);
+        if (SpawnErr != 0)
+        {
+            osLockDestroy(&CbLock);
+            palSetErr(OutErr, SpawnErr);
+            return -1;
+        }
+        drainSingleWinPipe(&A1);
+        (void)osThreadJoin(Helper);
+        osLockDestroy(&CbLock);
+        if (A1.Err != 0)
+        {
+            palSetErr(OutErr, A1.Err);
+            return -1;
+        }
+        if (A2.Err != 0)
+        {
+            palSetErr(OutErr, A2.Err);
+            return -1;
+        }
+        return 0;
+    }
+    WinPipeDrainArgs Single = {palI64ToHandle(H1 >= 0 ? H1 : H2), H1 >= 0 ? 0U : 1U, OnData, Ctx, NULL, 0};
+    drainSingleWinPipe(&Single);
+    if (Single.Err != 0)
+    {
+        palSetErr(OutErr, Single.Err);
+        return -1;
+    }
+    return 0;
+#else
+    struct pollfd Pfds[2];
+    uint32_t Which[2];
+    nfds_t Count = 0U;
+    if (H1 >= 0)
+    {
+        Pfds[Count].fd = (int)H1;
+        Pfds[Count].events = POLLIN;
+        Pfds[Count].revents = 0;
+        Which[Count] = 0U;
+        ++Count;
+    }
+    if (H2 >= 0)
+    {
+        Pfds[Count].fd = (int)H2;
+        Pfds[Count].events = POLLIN;
+        Pfds[Count].revents = 0;
+        Which[Count] = 1U;
+        ++Count;
+    }
+
+    uint8_t Buf[8192];
+    nfds_t OpenCount = Count;
+    while (OpenCount > 0U)
+    {
+        const int Rc = poll(Pfds, Count, -1);
+        if (Rc < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            palSetErr(OutErr, errno);
+            return -1;
+        }
+        for (nfds_t I = 0U; I < Count; ++I)
+        {
+            if (Pfds[I].fd < 0 || Pfds[I].revents == 0)
+            {
+                continue;
+            }
+            if ((Pfds[I].revents & (POLLIN | POLLHUP)) != 0)
+            {
+                int32_t ReadErr = 0;
+                const ptrdiff_t N = palReadPosixFd(Pfds[I].fd, Buf, sizeof(Buf), &ReadErr);
+                if (N < 0)
+                {
+                    palSetErr(OutErr, ReadErr);
+                    return -1;
+                }
+                if (N == 0)
+                {
+                    Pfds[I].fd = -1;
+                    --OpenCount;
+                }
+                else if (OnData != NULL)
+                {
+                    OnData(Ctx, Which[I], Buf, (size_t)N);
+                }
+            }
+            else if ((Pfds[I].revents & (POLLERR | POLLNVAL)) != 0)
+            {
+                Pfds[I].fd = -1;
+                --OpenCount;
+            }
+        }
+    }
+    return 0;
+#endif
+}
+
+static InkOsLock CtrlCLock = INK_OS_LOCK_INIT;
+#if defined(_WIN32)
+static void (*CtrlCHandlerFn)(void*) = NULL;
+static void* CtrlCHandlerData = NULL;
+static bool CtrlCRegistered = false;
+
+static BOOL WINAPI winCtrlCHandler(DWORD CtrlType)
+{
+    if (CtrlType != CTRL_C_EVENT && CtrlType != CTRL_BREAK_EVENT)
+    {
+        return FALSE;
+    }
+    osLockAcquire(&CtrlCLock);
+    void (*Fn)(void*) = CtrlCHandlerFn;
+    void* Data = CtrlCHandlerData;
+    osLockRelease(&CtrlCLock);
+    if (Fn != NULL)
+    {
+        Fn(Data);
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+static _Atomic(uintptr_t) CtrlCHandlerFnAtomic = 0U;
+static _Atomic(uintptr_t) CtrlCHandlerDataAtomic = 0U;
+
+static void posixSigIntHandler(int Sig)
+{
+    (void)Sig;
+    void (*Fn)(void*) = (void (*)(void*))atomic_load_explicit(&CtrlCHandlerFnAtomic, memory_order_acquire);
+    void* Data = (void*)atomic_load_explicit(&CtrlCHandlerDataAtomic, memory_order_acquire);
+    if (Fn != NULL)
+    {
+        Fn(Data);
+    }
+}
+#endif
+
+bool __ink_proc_set_ctrlc_handler(void (*Handler)(void*), void* UserData)
+{
+    osLockAcquire(&CtrlCLock);
+    bool Ok = true;
+#if defined(_WIN32)
+    CtrlCHandlerFn = Handler;
+    CtrlCHandlerData = UserData;
+    if (Handler != NULL && !CtrlCRegistered)
+    {
+        Ok = SetConsoleCtrlHandler(winCtrlCHandler, TRUE) != 0;
+        CtrlCRegistered = Ok;
+    }
+    else if (Handler == NULL && CtrlCRegistered)
+    {
+        Ok = SetConsoleCtrlHandler(winCtrlCHandler, FALSE) != 0;
+        if (Ok)
+        {
+            CtrlCRegistered = false;
+        }
+    }
+#else
+    atomic_store_explicit(&CtrlCHandlerDataAtomic, (uintptr_t)UserData, memory_order_release);
+    atomic_store_explicit(&CtrlCHandlerFnAtomic, (uintptr_t)Handler, memory_order_release);
+    struct sigaction Sa;
+    memset(&Sa, 0, sizeof(Sa));
+    sigemptyset(&Sa.sa_mask);
+    Sa.sa_flags = SA_RESTART;
+    Sa.sa_handler = Handler != NULL ? posixSigIntHandler : SIG_DFL;
+    Ok = sigaction(SIGINT, &Sa, NULL) == 0;
+#endif
+    osLockRelease(&CtrlCLock);
+    return Ok;
+}

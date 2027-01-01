@@ -113,9 +113,9 @@ namespace ink::toolchain::driver
 
 工具链保留 `std` 和 `std.*`。每个标准库包的规范全名直接作为根模块前缀。`std` 只作共享命名空间，不能作为多个包共用的注册键。单文件根和目录根仍按[物理来源](#arch-driver-package-roots)映射。内存检查、包注册、元数据、类型键、符号修饰、反射与 IDE 均使用这组身份。普通包继续遵守[包名限制](../workspace/manifest.md#清单节与字段定义)。包内路径仍按 [`basic-module-path`](../../../semantic/01-basic-concepts.md#basic-module-path) 解析。
 
-`builtin`、`core` 和 `std-concurrency` 模式分别确定 `std.builtin`、`std.core` 和 `std.concurrency`。可省略 `--package-name`，显式值不符在读取源码前报 [`INK-D0001`](../diagnostics.md#驱动与链接诊断码表-ink-d)。其他[上层包](../../../std/README.md#上层标准库)由[发行构建器](#arch-driver-std-builder)按构建输入清单设置 `DriverCompileRequest::StdPackageName`，用普通语义模式。驱动核对显式名称和保留身份一致后，将确定的包名写入 [`PackageBuildOptions::PackageName`](../../codegen/driver.md#arch-codegen-driver)。拒绝仅凭 `--package-name` 占用保留名的普通请求。
+`builtin` 和 `core` 模式分别确定 `std.builtin` 和 `std.core`。可省略 `--package-name`，显式值不符在读取源码前报 [`INK-D0001`](../diagnostics.md#驱动与链接诊断码表-ink-d)。其他[上层包](../../../std/README.md#上层标准库)由[发行构建器](#arch-driver-std-builder)按构建输入清单设置 `DriverCompileRequest::StdPackageName`，均使用普通语义模式 `BootstrapMode::Normal`。驱动核对显式名称和保留身份一致后，将确定的包名写入 [`PackageBuildOptions::PackageName`](../../codegen/driver.md#arch-codegen-driver)。拒绝仅凭 `--package-name` 占用保留名的普通请求。
 
-发行构建器用这份已核验的身份把 `std.collections` 的[缓冲区内部取出操作](../../../semantic/03-memory-and-ownership.md#mem-buffer-take)交给语义层，沿用普通模式。不得由模块路径拼写、导入别名或额外的公开自举选项授予该身份。
+发行构建器用这份已核验的身份将 `std.atomic`（原子内建原语与内存序）、`std.concurrency`（互斥锁与守卫语言项）、`std.collections`（[缓冲区内部取出操作](../../../semantic/03-memory-and-ownership.md#mem-buffer-take)）、`std.task` 与 `std.iter` 的私有权限交给语义层，沿用普通模式。不得由模块路径拼写、导入别名或额外的公开自举选项授予该身份。
 
 在装配会话前，驱动把[自举时序表](../../sema/driver.md#arch-sema-bootstrap-timing)中当前模式须预先加载的包作为直接构建输入。消费包直接依赖的上层包按[工程声明](../workspace/manifest.md#arch-workspace-std-dependencies)、独立 `inkc` 的 `--extern` 或[发行构建输入清单](#arch-driver-std-builder)选取。发行构建器据此补齐闭包并标明仅传递依赖。对每个消费包分别按[依赖边](../../inkmeta/schema.md#arch-inkmeta-dependency-edges)合并同代的显式和自动输入。同名不同代按[注册失败](../../inkmeta/schema.md#arch-inkmeta-reuse)处理。模块可见性仍由[导入与 Prelude](../../../semantic/01-basic-concepts.md#basic-prelude-builtin)决定。
 
@@ -158,7 +158,7 @@ inkc [OPTIONS] <INPUT_FILES...>
 | | `--sysroot <DIR>` | 覆盖默认 Sysroot 路径，见 [`arch-driver-target-sysroot`](#arch-driver-target-sysroot) |
 | | `--native-toolchain <PATH>` | 选取[目标原生工具链配置](../ecosystem/debug.md#arch-ecosystem-native-inputs)，由需要的平台步骤消费。编译与链接共用一次解析结果 |
 | | `--no-core` | 设置 `BootstrapMode::NoCore`，自动依赖见[自举时序](../../sema/driver.md#arch-sema-bootstrap-timing) |
-| | `--bootstrap-mode <builtin\|core\|std-concurrency>` | 自举构建标准库专用（与 `--no-core` 互斥，映射 [`BootstrapMode`](../../sema/session.md#arch-sema-session)），见[身份与依赖输入](#arch-driver-bootstrap-identity) |
+| | `--bootstrap-mode <builtin\|core>` | 自举构建基础标准库专用（与 `--no-core` 互斥，映射 [`BootstrapMode`](../../sema/session.md#arch-sema-session)），见[身份与依赖输入](#arch-driver-bootstrap-identity) |
 | **目标与代码生成** | `--target <TRIPLE>`、`--target-cpu <CPU>`、`--target-feature <SPEC>`、`--abi-env <ENV>`、`--abi-flag <FLAG>` | 交由 [`TargetSpecResolver`](#arch-driver-target-sysroot) 统一解析 |
 | | `-O <0\|1\|2\|3>` | 映射至 [`CodeGenOptLevel`](../../codegen/driver.md#arch-codegen-driver)（`None`/`Less`/`Default`/`Aggressive`） |
 | | `--reloc-model <default\|static\|pic\|dynamic-no-pic>` | 按[目标和产物用途](../../codegen/driver.md#arch-codegen-reloc-model)解析 `RelocModelKind` |

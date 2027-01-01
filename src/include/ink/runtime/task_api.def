@@ -1,35 +1,52 @@
-// Target-side std.task C ABI, also consumed by the native process loader.
+// Target-side std.task & async I/O reactor C ABI, also consumed by codegen and ProcessLoader.
 // Task handle and LocalExecutor runtime support for std.task.
-INK_TASK_API(void, __ink_task_destroy, (void* frame, const void* dispatch))
+INK_TASK_API(void, __ink_task_destroy, (void* frame, const InkTaskDispatch* dispatch))
 INK_TASK_API(void*, __ink_executor_create, (void))
 INK_TASK_API(void, __ink_executor_destroy, (void* executor))
-INK_TASK_API(void, __ink_executor_run, (void* executor, void* frame, const void* dispatch, void* out))
-INK_TASK_API(void, __ink_executor_start, (void* executor, void* frame, const void* dispatch))
+INK_TASK_API(void, __ink_executor_run, (void* executor, void* frame, const InkTaskDispatch* dispatch, void* out))
+INK_TASK_API(void, __ink_executor_start, (void* executor, void* frame, const InkTaskDispatch* dispatch))
 INK_TASK_API(uint8_t, __ink_executor_tick, (void* executor))
 INK_TASK_API(void, __ink_executor_request_cancel, (void* executor))
 
+// Cooperative multi-threaded M:N executor runtime support for std.task.
+INK_TASK_API(void*, __ink_mt_executor_create, (size_t workers))
+INK_TASK_API(void, __ink_mt_executor_shutdown, (void* executor))
+INK_TASK_API(void, __ink_mt_executor_destroy, (void* executor))
+INK_TASK_API(void*, __ink_mt_executor_spawn, (void* executor, void* frame, const InkTaskDispatch* dispatch, size_t result_size, size_t result_align, void (*result_drop)(void*)))
+INK_TASK_API(void, __ink_mt_executor_block_on, (void* executor, void* frame, const InkTaskDispatch* dispatch, void* out))
+INK_TASK_API(void, __ink_mt_handle_request_cancel, (void* handle))
+INK_TASK_API(uint8_t, __ink_mt_handle_join, (void* handle, void* out))
+INK_TASK_API(void, __ink_mt_handle_wait_create, (void* handle, void** out_frame, const InkTaskDispatch** out_dispatch))
+INK_TASK_API(void, __ink_mt_handle_destroy, (void* handle))
+
 // Built-in wait source task constructors for std.task.
-INK_TASK_API(void, __ink_yield_now_create, (void** out_frame, const void** out_dispatch))
-INK_TASK_API(void, __ink_sleep_create, (uint64_t milliseconds, void** out_frame, const void** out_dispatch))
+INK_TASK_API(void, __ink_yield_now_create, (void** out_frame, const InkTaskDispatch** out_dispatch))
+INK_TASK_API(void, __ink_sleep_create, (uint64_t milliseconds, void** out_frame, const InkTaskDispatch** out_dispatch))
+INK_TASK_API(void, __ink_sleep_ns_create, (uint64_t nanoseconds, void** out_frame, const InkTaskDispatch** out_dispatch))
+INK_TASK_API(void, __ink_sleep_until_ns_create, (uint64_t deadline_ns, void** out_frame, const InkTaskDispatch** out_dispatch))
+
+// OS I/O Reactor readiness task constructor for std.net.
+INK_TASK_API(void, __ink_net_wait_ready_create, (int64_t sock, uint32_t events, void** out_frame, const InkTaskDispatch** out_dispatch))
 
 // TaskGroup and JoinHandle runtime support.
 INK_TASK_API(void*, __ink_group_create, (void))
 INK_TASK_API(void, __ink_group_destroy, (void* group))
-INK_TASK_API(void*, __ink_group_spawn, (void* group, void* frame, const void* dispatch, size_t result_size, size_t result_align, void (*result_drop)(void*)))
+INK_TASK_API(void*, __ink_group_spawn, (void* group, void* frame, const InkTaskDispatch* dispatch, size_t result_size, size_t result_align, void (*result_drop)(void*)))
 INK_TASK_API(void, __ink_group_request_cancel, (void* group))
-INK_TASK_API(void, __ink_group_finish_create, (void* group, void** out_frame, const void** out_dispatch))
+INK_TASK_API(void, __ink_group_finish_create, (void* group, void** out_frame, const InkTaskDispatch** out_dispatch))
 INK_TASK_API(void, __ink_join_handle_request_cancel, (void* handle))
 INK_TASK_API(void, __ink_join_handle_destroy, (void* handle))
-INK_TASK_API(void, __ink_join_handle_wait_create, (void* handle, void** out_frame, const void** out_dispatch))
+INK_TASK_API(void, __ink_join_handle_wait_create, (void* handle, void** out_frame, const InkTaskDispatch** out_dispatch))
 
 // Join and race runtime adapters.
-INK_TASK_API(void, __ink_combine_create, (uint8_t race, size_t capacity, void** out_frame, const void** out_dispatch))
-INK_TASK_API(void, __ink_combine_add, (void* combination, void* frame, const void* dispatch, size_t result_size, size_t result_align, void (*result_drop)(void*)))
+INK_TASK_API(void, __ink_combine_create, (uint8_t race, size_t capacity, void** out_frame, const InkTaskDispatch** out_dispatch))
+INK_TASK_API(void, __ink_combine_add, (void* combination, void* frame, const InkTaskDispatch* dispatch, size_t result_size, size_t result_align, void (*result_drop)(void*)))
 INK_TASK_API(void*, __ink_join_take_next, (void* combination))
 INK_TASK_API(void, __ink_join_release, (void* combination))
 
-// Timeout runtime adapter.
-INK_TASK_API(void, __ink_timeout_create, (void* frame, const void* dispatch, uint64_t milliseconds, size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const void** out_dispatch))
+// Timeout runtime adapters.
+INK_TASK_API(void, __ink_timeout_create, (void* frame, const InkTaskDispatch* dispatch, uint64_t milliseconds, size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const InkTaskDispatch** out_dispatch))
+INK_TASK_API(void, __ink_timeout_ns_create, (void* frame, const InkTaskDispatch* dispatch, uint64_t nanoseconds, size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const InkTaskDispatch** out_dispatch))
 
 // CompletionSource / fromCallback runtime adapter.
 INK_TASK_API(void*, __ink_completion_source_retain, (void* state))
@@ -37,9 +54,9 @@ INK_TASK_API(void, __ink_completion_source_release, (void* state))
 INK_TASK_API(uint8_t, __ink_completion_source_try_acquire_publish, (void* state, void** out_slot))
 INK_TASK_API(void, __ink_completion_source_finish_publish, (void* state))
 INK_TASK_API(void, __ink_completion_source_confirm_stopped, (void* state))
-INK_TASK_API(void, __ink_callback_task_create, (void* start_ctx, void (*start_trampoline)(void* ctx, void* source_state, void** out_cancel_ctx, void (**out_cancel_fn)(void*), void (**out_cancel_drop)(void*)), void (*start_drop)(void*), size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const void** out_dispatch))
+INK_TASK_API(void, __ink_callback_task_create, (void* start_ctx, void (*start_trampoline)(void* ctx, void* source_state, void** out_cancel_ctx, void (**out_cancel_fn)(void*), void (**out_cancel_drop)(void*)), void (*start_drop)(void*), size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const InkTaskDispatch** out_dispatch))
 
 // ThreadPool runtime adapter.
 INK_TASK_API(void*, __ink_threadpool_create, (size_t workers))
 INK_TASK_API(void, __ink_threadpool_destroy, (void* pool))
-INK_TASK_API(void, __ink_threadpool_submit_create, (void* pool, void* entry_fn, void* input_ptr, size_t input_size, size_t input_align, void (*input_drop)(void*), size_t result_size, size_t result_align, void (*result_drop)(void*), void (*invoke_trampoline)(void* entry_fn, void* input_ptr, void* out_ptr), void** out_frame, const void** out_dispatch))
+INK_TASK_API(void, __ink_threadpool_submit_create, (void* pool, void* input_ptr, size_t input_size, size_t input_align, void (*input_drop)(void*), size_t result_size, size_t result_align, void (*result_drop)(void*), void (*invoke_trampoline)(void* input_ptr, void* out_ptr), void** out_frame, const InkTaskDispatch** out_dispatch))

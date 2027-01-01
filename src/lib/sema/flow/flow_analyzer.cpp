@@ -742,6 +742,29 @@ namespace ink::sema
         // grow monotonically, but their bound is the number of static paths.
         std::size_t Budget = (State.LocalSlotStates.size() + State.ConstructorFields.size()) * 2U + 1U;
         bool Formal = Cached;
+        const auto LoopCondTemporaries = [&]() -> std::span<const hir::StmtTemporaryCleanup>
+        {
+            if (const auto* While = hir::dynCast<hir::HirWhileStmt>(Loop))
+            {
+                return While->CondTemporaries;
+            }
+            if (const auto* DoW = hir::dynCast<hir::HirDoWhileStmt>(Loop))
+            {
+                return DoW->CondTemporaries;
+            }
+            if (const auto* For = hir::dynCast<hir::HirForClassicStmt>(Loop))
+            {
+                return For->CondTemporaries;
+            }
+            return {};
+        }();
+        const auto CleanupTempGuards = [&](std::span<const hir::StmtTemporaryCleanup> Temps, FlowState& Cur, bool Diag)
+        {
+            for (auto I = Temps.size(); I > 0U && !Cur.IsDiverged; --I)
+            {
+                checkGuardCleanup(Temps[I - 1U].Slot, Cur, Diag);
+            }
+        };
         while (!Session.options().Cancel.isCancelled())
         {
             JumpAccumulator Local;
@@ -749,6 +772,7 @@ namespace ink::sema
             if (!PostTest)
             {
                 analyzeExpr(Cond, BodyState, Formal);
+                CleanupTempGuards(LoopCondTemporaries, BodyState, Formal);
             }
             FlowState Exit = BodyState;
             if (!BodyState.IsDiverged)
@@ -763,6 +787,7 @@ namespace ink::sema
             if (PostTest)
             {
                 analyzeExpr(Cond, BodyState, Formal);
+                CleanupTempGuards(LoopCondTemporaries, BodyState, Formal);
                 Exit = BodyState;
             }
             else if (Step != nullptr && !BodyState.IsDiverged)
@@ -879,22 +904,44 @@ namespace ink::sema
                             recordAssignmentWrite(ObjectPath{.Slot = Init->Slot}, Init->InitValue, State);
                         }
                     }
+                    for (auto I = Init->StmtTemporaries.size(); I > 0U && !State.IsDiverged; --I)
+                    {
+                        checkGuardCleanup(Init->StmtTemporaries[I - 1U].Slot, State, EmitDiags);
+                    }
                 }
                 break;
             }
 
         case hir::HirStmtKind::Assign:
-            analyzeAssignment(static_cast<const hir::HirAssignStmt&>(*Stmt), State, EmitDiags);
-            break;
+            {
+                const auto& Assign = static_cast<const hir::HirAssignStmt&>(*Stmt);
+                analyzeAssignment(Assign, State, EmitDiags);
+                for (auto I = Assign.StmtTemporaries.size(); I > 0U && !State.IsDiverged; --I)
+                {
+                    checkGuardCleanup(Assign.StmtTemporaries[I - 1U].Slot, State, EmitDiags);
+                }
+                break;
+            }
 
         case hir::HirStmtKind::Expr:
-            analyzeExpr(static_cast<const hir::HirExprStmt*>(Stmt)->Expr, State, EmitDiags);
-            break;
+            {
+                const auto* ExprStmt = static_cast<const hir::HirExprStmt*>(Stmt);
+                analyzeExpr(ExprStmt->Expr, State, EmitDiags);
+                for (auto I = ExprStmt->StmtTemporaries.size(); I > 0U && !State.IsDiverged; --I)
+                {
+                    checkGuardCleanup(ExprStmt->StmtTemporaries[I - 1U].Slot, State, EmitDiags);
+                }
+                break;
+            }
 
         case hir::HirStmtKind::If:
             {
                 const auto* If = static_cast<const hir::HirIfStmt*>(Stmt);
                 analyzeExpr(If->Cond, State, EmitDiags);
+                for (auto I = If->CondTemporaries.size(); I > 0U && !State.IsDiverged; --I)
+                {
+                    checkGuardCleanup(If->CondTemporaries[I - 1U].Slot, State, EmitDiags);
+                }
                 if (State.IsDiverged)
                 {
                     break;
@@ -973,7 +1020,15 @@ namespace ink::sema
                 {
                     recordSuspension(Yield.SuspendId, State, Yield.span());
                     FlowState Destruction = State;
+                    for (auto I = Yield.StmtTemporaries.size(); I > 0U && !Destruction.IsDiverged; --I)
+                    {
+                        checkGuardCleanup(Yield.StmtTemporaries[I - 1U].Slot, Destruction, true);
+                    }
                     applyScopeExit(ActiveScope, {}, Destruction, Yield.span(), true);
+                }
+                for (auto I = Yield.StmtTemporaries.size(); I > 0U && !State.IsDiverged; --I)
+                {
+                    checkGuardCleanup(Yield.StmtTemporaries[I - 1U].Slot, State, EmitDiags);
                 }
                 break;
             }
@@ -1303,6 +1358,10 @@ namespace ink::sema
                     }
                 }
             }
+        }
+        for (auto I = Return.StmtTemporaries.size(); I > 0U && !State.IsDiverged; --I)
+        {
+            checkGuardCleanup(Return.StmtTemporaries[I - 1U].Slot, State, EmitDiags);
         }
         applyScopeExit(Return.FromScope, {}, State, Return.span(), EmitDiags);
         if (EmitDiags)

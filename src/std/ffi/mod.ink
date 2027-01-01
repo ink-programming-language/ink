@@ -1,7 +1,8 @@
-// std.ffi — Portable C ABI aliases, NUL-terminated CStr/CString, UTF-16 conversions, and DynamicLibrary.
+// std.ffi — Portable C ABI aliases, canonical NUL-terminated CStr/CString, UTF-16 helpers (via std.unicode), and DynamicLibrary.
 
 from std.core import Error, Result, fromUtf8, fromUtf8Lossy;
 from std.collections import List;
+from std.unicode import decodeUtf16, encodeUtf16;
 from std.io import IoError, IoErrorKind;
 
 #[abi("C"), linkImport("__ink_cstr_len")]
@@ -16,23 +17,37 @@ private func rtDylibSymbol(lib: *u8, namePtr: *const u8, nameLen: usize) -> *u8;
 #[abi("C"), linkImport("__ink_dylib_close")]
 private func rtDylibClose(lib: *u8) -> void;
 
-#[abi("C"), linkImport("__ink_utf8_to_utf16")]
-private func rtUtf8ToUtf16(srcPtr: *const u8, srcLen: usize, outBuf: *u16, outCap: usize, outLen: *usize) -> i32;
-
-#[abi("C"), linkImport("__ink_utf16_to_utf8")]
-private func rtUtf16ToUtf8(srcPtr: *const u16, srcLen: usize, outBuf: *u8, outCap: usize, outLen: *usize) -> i32;
-
 // ============================================================================
-// Portable C ABI type aliases
+// Target-accurate C ABI type aliases
 // ============================================================================
 
+#if (target.os == TargetOS.Linux && target.arch == TargetArch.AArch64)
+public using CChar = u8;
+#else
 public using CChar = i8;
+#endif
+
 public using CSChar = i8;
 public using CUChar = u8;
 public using CShort = i16;
 public using CUShort = u16;
 public using CInt = i32;
 public using CUInt = u32;
+
+#if (target.os == TargetOS.Windows)
+public using CLong = i32;
+public using CULong = u32;
+public using CWChar = u16;
+#elif (target.pointerWidth == 64)
+public using CLong = i64;
+public using CULong = u64;
+public using CWChar = i32;
+#else
+public using CLong = i32;
+public using CULong = u32;
+public using CWChar = i32;
+#endif
+
 public using CLongLong = i64;
 public using CULongLong = u64;
 public using CSize = usize;
@@ -42,11 +57,11 @@ public using CVoidPtr = *u8;
 public using CConstVoidPtr = *const u8;
 
 // ============================================================================
-// NulError, CStr, and CString
+// NulError, CStr, and canonical CString
 // ============================================================================
 
 public struct NulError : Error {
-    public var nulPosition: usize;
+    public const nulPosition: usize;
 
     public func __construct__(&self, nulPosition: usize) -> void {
         self.nulPosition = nulPosition;
@@ -56,8 +71,10 @@ public struct NulError : Error {
         return "interior NUL byte found at offset " + self.nulPosition.toString();
     }
 
-    public func code(&const self) -> i32 {
-        return 1;
+    public func code(&const self) -> i32 { return 1; }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.nulPosition == other.nulPosition;
     }
 }
 
@@ -65,7 +82,7 @@ public struct CStr {
     private var ptr: *const u8;
     private var byteLen: usize;
 
-    private func __construct__(&self, ptr: *const u8, byteLen: usize) -> void {
+    func __construct__(&self, ptr: *const u8, byteLen: usize) -> void {
         self.ptr = ptr;
         self.byteLen = byteLen;
     }
@@ -77,23 +94,19 @@ public struct CStr {
         return Self(ptr, rtCStrLen(ptr));
     }
 
-    public func asPtr(&const self) -> *const u8 {
-        return self.ptr;
-    }
-
-    public func len(&const self) -> usize {
-        return self.byteLen;
-    }
-
-    public func isEmpty(&const self) -> bool {
-        return self.byteLen == 0;
-    }
+    public func asPtr(&const self) -> *const u8 { return self.ptr; }
+    public func len(&const self) -> usize { return self.byteLen; }
+    public func isEmpty(&const self) -> bool { return self.byteLen == 0; }
 
     public func toBytes(&const self) -> slice[u8] {
         if (self.ptr == nullptr || self.byteLen == 0) {
             return slice[u8].fromRawParts(nullptr, 0);
         }
         return slice[u8].fromRawParts(self.ptr, self.byteLen);
+    }
+
+    public func asBytes(&const self) -> slice[u8] {
+        return self.toBytes();
     }
 
     public func toBytesWithNul(&const self) -> slice[u8] {
@@ -145,8 +158,9 @@ public struct CString {
         return self.buf.asSlice().asPtr();
     }
 
+    // O(1) view using stored length without rescanning for NUL.
     public func asCStr(&const self) -> CStr {
-        return CStr.fromPtr(self.asPtr());
+        return CStr(self.asPtr(), self.len());
     }
 
     public func len(&const self) -> usize {
@@ -165,6 +179,10 @@ public struct CString {
         return self.buf.asSlice()[0..n];
     }
 
+    public func asBytes(&const self) -> slice[u8] {
+        return self.toBytes();
+    }
+
     public func toBytesWithNul(&const self) -> slice[u8] {
         return self.buf.asSlice();
     }
@@ -175,64 +193,31 @@ public struct CString {
 }
 
 // ============================================================================
-// UTF-16 FFI conversion helpers (for Windows Wide-char APIs)
+// UTF-16 FFI conversion helpers (backed by std.unicode, zero C PAL duplication)
 // ============================================================================
 
 public func toUtf16(s: &const string) -> Result[List[u16], IoError] {
-    const sb = s.bytes();
-    if (sb.len() == 0) {
-        return Result[List[u16], IoError].ok(List[u16]());
-    }
-    var needed: usize = 0;
-    const probe = rtUtf8ToUtf16(sb.asPtr(), sb.len(), nullptr, 0, addrOf(needed));
-    if (probe == 0) {
-        return Result[List[u16], IoError].err(IoError(IoErrorKind.InvalidData, "invalid UTF-8 input"));
-    }
-    const raw = allocBuffer[u16](needed);
-    var written: usize = 0;
-    const ok = rtUtf8ToUtf16(sb.asPtr(), sb.len(), raw.asMutPtr(), needed, addrOf(written));
-    if (ok != 1) {
-        freeBuffer[u16](raw);
-        return Result[List[u16], IoError].err(IoError(IoErrorKind.InvalidData, "UTF-8 to UTF-16 conversion failed"));
-    }
-    var out = List[u16].withCapacity(written);
-    for (var i: usize = 0; i < written; i += 1) {
-        out.push(raw.getUnchecked(i));
-    }
-    freeBuffer[u16](raw);
-    return Result[List[u16], IoError].ok(move(out));
+    return Result[List[u16], IoError].ok(encodeUtf16(s));
 }
 
 public func toUtf16Z(s: &const string) -> Result[List[u16], IoError] {
-    var r = toUtf16(s);
-    if (r.isErr()) {
-        return r;
+    const bytes = s.bytes();
+    for (var i: usize = 0; i < bytes.len(); i += 1) {
+        if (bytes.getUnchecked(i) == 0) {
+            return Result[List[u16], IoError].err(IoError(IoErrorKind.InvalidInput, "interior NUL code unit in UTF-16 string"));
+        }
     }
-    var out = r.take();
+    var out = encodeUtf16(s);
     out.push(0);
     return Result[List[u16], IoError].ok(move(out));
 }
 
 public func fromUtf16(units: slice[u16]) -> Result[string, IoError] {
-    if (units.len() == 0) {
-        return Result[string, IoError].ok("");
+    var decoded = decodeUtf16(units);
+    if (decoded.isErr()) {
+        return Result[string, IoError].err(IoError(IoErrorKind.InvalidData, decoded.error().message()));
     }
-    var needed: usize = 0;
-    const probe = rtUtf16ToUtf8(units.asPtr(), units.len(), nullptr, 0, addrOf(needed));
-    if (probe == 0) {
-        return Result[string, IoError].err(IoError(IoErrorKind.InvalidData, "invalid UTF-16 surrogate sequence"));
-    }
-    const raw = allocBuffer[u8](needed);
-    var written: usize = 0;
-    const ok = rtUtf16ToUtf8(units.asPtr(), units.len(), raw.asMutPtr(), needed, addrOf(written));
-    if (ok != 1) {
-        freeBuffer[u8](raw);
-        return Result[string, IoError].err(IoError(IoErrorKind.InvalidData, "UTF-16 to UTF-8 conversion failed"));
-    }
-    const view: slice[u8] = raw;
-    const s = fromUtf8Lossy(view[0..written]);
-    freeBuffer[u8](raw);
-    return Result[string, IoError].ok(move(s));
+    return Result[string, IoError].ok(decoded.take());
 }
 
 // ============================================================================
@@ -257,9 +242,7 @@ public struct DynamicLibrary {
         return Result[DynamicLibrary, IoError].ok(DynamicLibrary(h));
     }
 
-    public func isOpen(&const self) -> bool {
-        return self.handle != nullptr;
-    }
+    public func isOpen(&const self) -> bool { return self.handle != nullptr; }
 
     public func symbolRaw(&const self, name: &const string) -> *u8 {
         if (self.handle == nullptr) {

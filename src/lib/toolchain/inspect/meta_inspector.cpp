@@ -70,8 +70,6 @@ namespace ink::toolchain::inspect
                 return "BuildingBuiltin";
             case sema::BootstrapMode::BuildingCore:
                 return "BuildingCore";
-            case sema::BootstrapMode::BuildingStdConcurrency:
-                return "BuildingStdConcurrency";
             }
             return "Normal";
         }

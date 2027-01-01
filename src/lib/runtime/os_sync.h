@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+static const uint64_t INK_MS_PER_SEC = 1000ULL;
+static const uint64_t INK_NS_PER_MS = 1000000ULL;
+static const uint64_t INK_NS_PER_SEC = 1000000000ULL;
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -18,9 +22,11 @@ typedef DWORD InkOsThreadId;
 typedef HANDLE InkOsThread;
 typedef SRWLOCK InkOsLock;
 typedef CONDITION_VARIABLE InkOsCond;
+typedef INIT_ONCE InkOsOnce;
 
 #define INK_OS_LOCK_INIT SRWLOCK_INIT
 #define INK_OS_COND_INIT CONDITION_VARIABLE_INIT
+#define INK_OS_ONCE_INIT INIT_ONCE_STATIC_INIT
 
 typedef DWORD(WINAPI* InkOsThreadFn)(LPVOID);
 #define INK_OS_THREAD_RETURN DWORD WINAPI
@@ -72,7 +78,8 @@ static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
     SleepConditionVariableSRW(Cond, Lock, INFINITE, 0);
 }
 
-void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
+// Returns true if woken by signal/spurious wakeup, false if the OS wait timed out.
+bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
 
 static inline void osCondSignalOne(InkOsCond* Cond)
 {
@@ -84,17 +91,18 @@ static inline void osCondSignalAll(InkOsCond* Cond)
     WakeAllConditionVariable(Cond);
 }
 
+void osCallOnce(InkOsOnce* Once, void (*InitFn)(void));
 uint64_t osMonotonicNowNs(void);
+uint64_t osUniqueThreadId(void);
 
-static inline bool osThreadCreate(InkOsThread* OutThread, InkOsThreadFn Entry, void* Arg)
-{
-    *OutThread = CreateThread(NULL, 0, Entry, Arg, 0, NULL);
-    return *OutThread != NULL;
-}
+// Returns 0 on success, or OS error code on failure.
+int32_t osThreadCreate(InkOsThread* OutThread, InkOsThreadFn Entry, void* Arg);
 
-static inline void osThreadJoin(InkOsThread Thread)
+// Returns 0 on success, or OS error code on failure.
+int32_t osThreadJoin(InkOsThread Thread);
+
+static inline void osThreadDetach(InkOsThread Thread)
 {
-    WaitForSingleObject(Thread, INFINITE);
     CloseHandle(Thread);
 }
 #else
@@ -107,9 +115,12 @@ typedef pthread_t InkOsThreadId;
 typedef pthread_t InkOsThread;
 typedef pthread_mutex_t InkOsLock;
 typedef pthread_cond_t InkOsCond;
+typedef pthread_once_t InkOsOnce;
 
 #define INK_OS_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+// NOTE: INK_OS_COND_INIT uses CLOCK_REALTIME on Linux; use osCondInit() for any condvar used with osCondWaitMs().
 #define INK_OS_COND_INIT PTHREAD_COND_INITIALIZER
+#define INK_OS_ONCE_INIT PTHREAD_ONCE_INIT
 
 typedef void* (*InkOsThreadFn)(void*);
 #define INK_OS_THREAD_RETURN void*
@@ -145,9 +156,14 @@ static inline void osLockRelease(InkOsLock* Lock)
 
 void osCondInit(InkOsCond* Cond);
 
+static inline int osCondDestroyChecked(InkOsCond* Cond)
+{
+    return pthread_cond_destroy(Cond);
+}
+
 static inline void osCondDestroy(InkOsCond* Cond)
 {
-    pthread_cond_destroy(Cond);
+    (void)pthread_cond_destroy(Cond);
 }
 
 static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
@@ -155,7 +171,9 @@ static inline void osCondWait(InkOsCond* Cond, InkOsLock* Lock)
     pthread_cond_wait(Cond, Lock);
 }
 
-void osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
+// Returns true if woken by signal/spurious wakeup, false if the OS wait timed out.
+// Requires Cond initialized via osCondInit().
+bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis);
 
 static inline void osCondSignalOne(InkOsCond* Cond)
 {
@@ -167,17 +185,23 @@ static inline void osCondSignalAll(InkOsCond* Cond)
     pthread_cond_broadcast(Cond);
 }
 
+void osCallOnce(InkOsOnce* Once, void (*InitFn)(void));
 uint64_t osMonotonicNowNs(void);
+uint64_t osUniqueThreadId(void);
 
-static inline bool osThreadCreate(InkOsThread* OutThread, InkOsThreadFn Entry, void* Arg)
-{
-    return pthread_create(OutThread, NULL, Entry, Arg) == 0;
-}
+// Returns 0 on success, or POSIX errno code on failure.
+int32_t osThreadCreate(InkOsThread* OutThread, InkOsThreadFn Entry, void* Arg);
 
-static inline void osThreadJoin(InkOsThread Thread)
+// Returns 0 on success, or POSIX errno code on failure.
+int32_t osThreadJoin(InkOsThread Thread);
+
+static inline void osThreadDetach(InkOsThread Thread)
 {
-    pthread_join(Thread, NULL);
+    (void)pthread_detach(Thread);
 }
 #endif
+
+// Internal mutex-condvar hook implemented in mutex.c and consumed by pal_sync.c.
+bool inkMutexCondWait(void* RawMutex, InkOsCond* Cond, bool HasTimeout, uint64_t Millis);
 
 #endif

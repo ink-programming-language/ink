@@ -1,6 +1,9 @@
-// std.rand — Rng interface, Xoshiro256**, Pcg64, OS CSPRNG (OsRng), unbiased ranges, floats, and shuffling.
+// std.rand — Rng interface, Xoshiro256**, true 128-bit Pcg64, fail-closed OS CSPRNG (OsRng), unbiased ranges, floats, and shuffling.
 
 from std.core import Result;
+from std.core.util import splitMix64Mix;
+from std.atomic import Atomic, MemoryOrder;
+from std.debug import panic;
 from std.io import IoError, IoErrorKind;
 
 #[abi("C"), linkImport("__ink_rand_os_bytes")]
@@ -9,6 +12,49 @@ private func rtRandOsBytes(buf: *u8, len: usize) -> bool;
 #[abi("C"), linkImport("__ink_rand_seed_u64")]
 private func rtRandSeedU64() -> u64;
 
+private const entropyFallbackCounter: Atomic[u64] = Atomic[u64](1);
+
+private func fallbackEntropyU64() -> u64 {
+    const seq = entropyFallbackCounter.fetchAdd(1, MemoryOrder.Relaxed);
+    return splitMix64Mix(rtRandSeedU64() ^ seq.wrappingMul(0x9E3779B97F4A7C15));
+}
+
+private func leBytesToU64(bytes: slice[u8], offset: usize) -> u64 {
+    var w: u64 = 0;
+    for (var k: usize = 0; k < 8; k += 1) {
+        w = w | (cast[u64](bytes.getUnchecked(offset + k)) << cast[u32](k * 8));
+    }
+    return w;
+}
+
+private func mulU64Wide(a: u64, b: u64) -> tuple[u64, u64] {
+    const aLo = a & 0xFFFFFFFF;
+    const aHi = a >> 32;
+    const bLo = b & 0xFFFFFFFF;
+    const bHi = b >> 32;
+    const p0 = aLo * bLo;
+    const p1 = aLo * bHi;
+    const p2 = aHi * bLo;
+    const p3 = aHi * bHi;
+    const mid = (p0 >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF);
+    const lo = (p0 & 0xFFFFFFFF) | (mid << 32);
+    const hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    return (hi, lo);
+}
+
+private func addU128(aHi: u64, aLo: u64, bHi: u64, bLo: u64) -> tuple[u64, u64] {
+    const lo = aLo.wrappingAdd(bLo);
+    const carry: u64 = if (lo < aLo) 1 else 0;
+    const hi = aHi.wrappingAdd(bHi).wrappingAdd(carry);
+    return (hi, lo);
+}
+
+private func mulU128(aHi: u64, aLo: u64, bHi: u64, bLo: u64) -> tuple[u64, u64] {
+    const (pHi, pLo) = mulU64Wide(aLo, bLo);
+    const hi = pHi.wrappingAdd(aHi.wrappingMul(bLo)).wrappingAdd(aLo.wrappingMul(bHi));
+    return (hi, pLo);
+}
+
 // ============================================================================
 // Rng interface
 // ============================================================================
@@ -16,14 +62,6 @@ private func rtRandSeedU64() -> u64;
 public interface Rng {
     func nextU64(&self) -> u64;
     func fillBytes(&self, dst: mut_slice[u8]) -> void;
-}
-
-private func splitMix64Next(state: &u64) -> u64 {
-    state = state.wrappingAdd(0x9E3779B97F4A7C15);
-    var z = state;
-    z = (z ^ (z >> 30)).wrappingMul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrappingMul(0x94D049BB133111EB);
-    return z ^ (z >> 31);
 }
 
 private func defaultFillBytes(rng: &Rng, dst: mut_slice[u8]) -> void {
@@ -56,12 +94,14 @@ public struct Xoshiro256 : Rng {
 
     public func __construct__(&self, seed: u64) -> void {
         var sm = seed;
-        self.s = [
-            splitMix64Next(sm),
-            splitMix64Next(sm),
-            splitMix64Next(sm),
-            splitMix64Next(sm),
-        ];
+        const s0 = splitMix64Mix(sm);
+        sm = sm.wrappingAdd(0x9E3779B97F4A7C15);
+        const s1 = splitMix64Mix(sm);
+        sm = sm.wrappingAdd(0x9E3779B97F4A7C15);
+        const s2 = splitMix64Mix(sm);
+        sm = sm.wrappingAdd(0x9E3779B97F4A7C15);
+        const s3 = splitMix64Mix(sm);
+        self.s = [s0, s1, s2, s3];
     }
 
     public static func fromSeed(seed: u64) -> Self {
@@ -72,19 +112,16 @@ public struct Xoshiro256 : Rng {
         var raw: array[u8, 32] = [0; 32];
         const dst: mut_slice[u8] = raw;
         if (rtRandOsBytes(dst.asMutPtr(), 32)) {
+            const view: slice[u8] = raw;
             var out = Self(0);
             for (var i: usize = 0; i < 4; i += 1) {
-                var w: u64 = 0;
-                for (var k: usize = 0; k < 8; k += 1) {
-                    w = w | (cast[u64](raw[i * 8 + k]) << cast[u32](k * 8));
-                }
-                out.s[i] = w;
+                out.s[i] = leBytesToU64(view, i * 8);
             }
             if ((out.s[0] | out.s[1] | out.s[2] | out.s[3]) != 0) {
                 return out;
             }
         }
-        return Self(rtRandSeedU64());
+        return Self(fallbackEntropyU64());
     }
 
     public func nextU64(&self) -> u64 {
@@ -105,43 +142,75 @@ public struct Xoshiro256 : Rng {
 }
 
 // ============================================================================
-// Pcg64 — Permuted Congruential Generator (64-bit output via two PCG32 steps)
+// Pcg64 — True 128-bit state PCG-XSL-RR-128/64 (2^128 period)
 // ============================================================================
 
+private comptime const PcgMulHi: u64 = 0x2360ED051FC65DA4;
+private comptime const PcgMulLo: u64 = 0x4385DF649FCCF645;
+
+private func pcgInit128(seedHi: u64, seedLo: u64, streamHi: u64, streamLo: u64) -> tuple[u64, u64, u64, u64] {
+    const incHi = (streamHi << 1) | (streamLo >> 63);
+    const incLo = (streamLo << 1) | 1;
+    // Step 1 from state = 0 gives inc.
+    const (s1Hi, s1Lo) = addU128(incHi, incLo, seedHi, seedLo);
+    // Step 2: state = state * mul + inc.
+    const (mHi, mLo) = mulU128(s1Hi, s1Lo, PcgMulHi, PcgMulLo);
+    const (s2Hi, s2Lo) = addU128(mHi, mLo, incHi, incLo);
+    return (s2Hi, s2Lo, incHi, incLo);
+}
+
 public struct Pcg64 : Rng {
-    private var state: u64;
-    private var inc: u64;
+    private var stateHi: u64;
+    private var stateLo: u64;
+    private var incHi: u64;
+    private var incLo: u64;
 
     public func __construct__(&self, seed: u64, stream: u64 = 1) -> void {
-        const inc = (stream << 1) | 1;
-        var s: u64 = 0;
-        s = s.wrappingMul(6364136223846793005).wrappingAdd(inc);
-        s = s.wrappingAdd(seed);
-        s = s.wrappingMul(6364136223846793005).wrappingAdd(inc);
-        self.state = s;
-        self.inc = inc;
+        const (sHi, sLo, iHi, iLo) = pcgInit128(0, seed, 0, stream);
+        self.stateHi = sHi;
+        self.stateLo = sLo;
+        self.incHi = iHi;
+        self.incLo = iLo;
+    }
+
+    private func __construct__(&self, seedHi: u64, seedLo: u64, streamHi: u64, streamLo: u64) -> void {
+        const (sHi, sLo, iHi, iLo) = pcgInit128(seedHi, seedLo, streamHi, streamLo);
+        self.stateHi = sHi;
+        self.stateLo = sLo;
+        self.incHi = iHi;
+        self.incLo = iLo;
     }
 
     public static func fromSeed(seed: u64, stream: u64 = 1) -> Self {
         return Self(seed, stream);
     }
 
-    public static func fromEntropy() -> Self {
-        return Self(rtRandSeedU64(), rtRandSeedU64());
+    public static func fromSeed128(seedHi: u64, seedLo: u64, streamHi: u64 = 0, streamLo: u64 = 1) -> Self {
+        return Self(seedHi, seedLo, streamHi, streamLo);
     }
 
-    private func nextU32Internal(&self) -> u32 {
-        const old = self.state;
-        self.state = old.wrappingMul(6364136223846793005).wrappingAdd(self.inc);
-        const xorshifted = cast[u32](((old >> 18) ^ old) >> 27);
-        const rot = cast[u32](old >> 59);
-        return xorshifted.rotateRight(rot);
+    public static func fromEntropy() -> Self {
+        var raw: array[u8, 32] = [0; 32];
+        const dst: mut_slice[u8] = raw;
+        if (rtRandOsBytes(dst.asMutPtr(), 32)) {
+            const view: slice[u8] = raw;
+            return Self.fromSeed128(leBytesToU64(view, 0), leBytesToU64(view, 8), leBytesToU64(view, 16), leBytesToU64(view, 24));
+        }
+        return Self.fromSeed128(fallbackEntropyU64(), fallbackEntropyU64(), fallbackEntropyU64(), fallbackEntropyU64());
+    }
+
+    private func step(&self) -> void {
+        const (mHi, mLo) = mulU128(self.stateHi, self.stateLo, PcgMulHi, PcgMulLo);
+        const (nHi, nLo) = addU128(mHi, mLo, self.incHi, self.incLo);
+        self.stateHi = nHi;
+        self.stateLo = nLo;
     }
 
     public func nextU64(&self) -> u64 {
-        const hi = cast[u64](self.nextU32Internal());
-        const lo = cast[u64](self.nextU32Internal());
-        return (hi << 32) | lo;
+        self.step();
+        const xored = self.stateHi ^ self.stateLo;
+        const rot = cast[u32](self.stateHi >> 58);
+        return xored.rotateRight(rot);
     }
 
     public func fillBytes(&self, dst: mut_slice[u8]) -> void {
@@ -150,7 +219,7 @@ public struct Pcg64 : Rng {
 }
 
 // ============================================================================
-// OsRng — Cryptographically secure OS entropy source
+// OsRng — Fail-closed cryptographically secure OS entropy source
 // ============================================================================
 
 public struct OsRng : Rng {
@@ -166,10 +235,10 @@ public struct OsRng : Rng {
         return Result[tuple[], IoError].ok(());
     }
 
+    // Fail-closed: panics on OS CSPRNG failure rather than silently falling back to a non-cryptographic PRNG.
     public func fillBytes(&self, dst: mut_slice[u8]) -> void {
         if (dst.len() > 0 && !rtRandOsBytes(dst.asMutPtr(), dst.len())) {
-            var fallback = Xoshiro256.fromSeed(rtRandSeedU64());
-            fallback.fillBytes(dst);
+            panic("OS cryptographic RNG failed");
         }
     }
 
@@ -177,11 +246,8 @@ public struct OsRng : Rng {
         var buf: array[u8, 8] = [0; 8];
         const dst: mut_slice[u8] = buf;
         self.fillBytes(dst);
-        var out: u64 = 0;
-        for (var i: usize = 0; i < 8; i += 1) {
-            out = out | (cast[u64](buf[i]) << cast[u32](i * 8));
-        }
-        return out;
+        const view: slice[u8] = buf;
+        return leBytesToU64(view, 0);
     }
 }
 
@@ -199,7 +265,7 @@ public func nextU32(rng: &Rng) -> u32 {
 }
 
 public func nextBool(rng: &Rng) -> bool {
-    return (rng.nextU64() & 1) != 0;
+    return (rng.nextU64() >> 63) != 0;
 }
 
 // Uniform f64 in [0.0, 1.0) using top 53 bits of precision.
@@ -214,16 +280,20 @@ public func nextF32(rng: &Rng) -> f32 {
     return cast[f32](bits) * (1.0 / 16777216.0);
 }
 
-// Unbiased uniform integer in [low, high) using Lemire/rejection sampling.
+// Unbiased uniform integer in [low, high) using high bits for powers of two and rejection sampling otherwise.
 public func rangeU64(rng: &Rng, low: u64, high: u64) -> u64 {
     if (high <= low) {
         return low;
     }
     const span = high - low;
-    if ((span & (span - 1)) == 0) {
-        return low + (rng.nextU64() & (span - 1));
+    if (span == 1) {
+        return low;
     }
-    const threshold = (0 - span) % span;
+    if ((span & (span - 1)) == 0) {
+        const shift = span.leadingZeros() + 1;
+        return low + (rng.nextU64() >> shift);
+    }
+    const threshold = (cast[u64](0).wrappingSub(span)) % span;
     while (true) {
         const r = rng.nextU64();
         if (r >= threshold) {
@@ -236,9 +306,9 @@ public func rangeI64(rng: &Rng, low: i64, high: i64) -> i64 {
     if (high <= low) {
         return low;
     }
-    const span = cast[u64](high) - cast[u64](low);
+    const span = cast[u64](high).wrappingSub(cast[u64](low));
     const offset = rangeU64(rng, 0, span);
-    return cast[i64](cast[u64](low) + offset);
+    return cast[i64](cast[u64](low).wrappingAdd(offset));
 }
 
 public func rangeUsize(rng: &Rng, low: usize, high: usize) -> usize {
@@ -246,7 +316,19 @@ public func rangeUsize(rng: &Rng, low: usize, high: usize) -> usize {
 }
 
 public func rangeF64(rng: &Rng, low: f64, high: f64) -> f64 {
-    return low + (high - low) * nextF64(rng);
+    if (high <= low || low.isNan() || high.isNan()) {
+        return low;
+    }
+    const diff = high - low;
+    const finiteDiff = diff.isFinite();
+    const halfSpan = if (finiteDiff) 0.0 else ((high * 0.5) - (low * 0.5));
+    while (true) {
+        const u = nextF64(rng);
+        const val = if (finiteDiff) (low + diff * u) else (low + (halfSpan * u) * 2.0);
+        if (val < high) {
+            return val;
+        }
+    }
 }
 
 // Fisher-Yates unbiased in-place shuffle.

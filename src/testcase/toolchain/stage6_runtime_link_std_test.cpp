@@ -397,23 +397,31 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
         ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaInvalidBufferTakeSource);
     }
 
-    // Verify std.concurrency uses typed atomic intrinsics, direct C mutex linkImports, and matching MemoryOrder/ContractAssertion definitions without raw u16 operation codes.
+    // Verify std.atomic defines typed atomic intrinsics and MemoryOrder, std.concurrency defines direct C mutex linkImports, and std.core defines ContractAssertion matching HIR.
     TEST(Stage6StdBuildTest, ConcurrencyOperationCodesMatchHir)
     {
-        const auto Source = readFile(stdManifestPath().parent_path() / "concurrency" / "mod.ink");
-        ASSERT_FALSE(Source.empty());
-        for (const auto* ExpectedDecl : {"__ink_atomic_load", "__ink_atomic_store", "__ink_atomic_exchange", "__ink_atomic_compare_exchange", "__ink_atomic_fence", "__ink_mutex_init", "__ink_mutex_destroy", "__ink_mutex_lock", "__ink_mutex_try_lock", "__ink_mutex_unlock"})
+        const auto AtomicSource = readFile(stdManifestPath().parent_path() / "atomic" / "mod.ink");
+        ASSERT_FALSE(AtomicSource.empty());
+        for (const auto* ExpectedDecl : {"__ink_atomic_load", "__ink_atomic_store", "__ink_atomic_exchange", "__ink_atomic_compare_exchange", "__ink_atomic_fetch_add", "__ink_atomic_fetch_sub", "__ink_atomic_fetch_and", "__ink_atomic_fetch_or", "__ink_atomic_fetch_xor", "__ink_atomic_fence"})
         {
-            EXPECT_NE(Source.find(ExpectedDecl), std::string::npos) << ExpectedDecl;
+            EXPECT_NE(AtomicSource.find(ExpectedDecl), std::string::npos) << ExpectedDecl;
+        }
+        EXPECT_NE(AtomicSource.find("case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;"), std::string::npos);
+
+        const auto ConcurrencySource = readFile(stdManifestPath().parent_path() / "concurrency" / "mod.ink");
+        ASSERT_FALSE(ConcurrencySource.empty());
+        for (const auto* ExpectedDecl : {"__ink_mutex_init", "__ink_mutex_destroy", "__ink_mutex_lock", "__ink_mutex_try_lock", "__ink_mutex_unlock"})
+        {
+            EXPECT_NE(ConcurrencySource.find(ExpectedDecl), std::string::npos) << ExpectedDecl;
         }
         for (const auto* RemovedGlue : {"__ink_atomic_op", "__ink_mutex_native", "private comptime const Atomic", "private comptime const Mutex"})
         {
-            EXPECT_EQ(Source.find(RemovedGlue), std::string::npos) << RemovedGlue;
+            EXPECT_EQ(ConcurrencySource.find(RemovedGlue), std::string::npos) << RemovedGlue;
         }
-        EXPECT_NE(Source.find("case Relaxed, Consume, Acquire, Release, AcqRel, SeqCst;"), std::string::npos);
-        const auto TaskSource = readFile(stdManifestPath().parent_path() / "task" / "mod.ink");
+
+        const auto CoreSource = readFile(stdManifestPath().parent_path() / "core" / "mod.ink");
         const auto Code = std::to_string(static_cast<std::uint32_t>(hir::HirTrapKind::ContractAssertion));
-        EXPECT_NE(TaskSource.find("private comptime const ContractAssertion: u32 = " + Code + ";"), std::string::npos);
+        EXPECT_NE(CoreSource.find("TrapContractAssertion: u32 = " + Code + ";"), std::string::npos);
     }
 
     // Verify full 8-package stdlib bootstrap completes cleanly with zero compiler warnings.
@@ -452,7 +460,7 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
         ASSERT_NE(BasePkgs, nullptr);
         EXPECT_EQ(BasePkgs->size(), 2U);
 
-        // Phase 2: full build produces all 25 packages with std.task ordered before std.iter and complete == true.
+        // Phase 2: full build produces all 27 packages with std.atomic < std.memory, std.algo < std.collections, std.task < std.iter, and complete == true.
         const auto FullRes = runProcess(inkStdBuildExe(), {"--manifest", pathString(stdManifestPath()), "--sysroot-out", pathString(Sysroot), "--runtime-lib", pathString(inkRuntimeLib())}, 120000U);
         ASSERT_TRUE(FullRes.Launched && FullRes.Exited);
         ASSERT_EQ(FullRes.ExitCode, core::ToolExitCode::Success) << FullRes.Stderr;
@@ -464,7 +472,7 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
         EXPECT_EQ(FullObj->getBoolean("complete").value_or(false), true);
         const auto* FullPkgs = FullObj->getArray("packages");
         ASSERT_NE(FullPkgs, nullptr);
-        ASSERT_EQ(FullPkgs->size(), 25U);
+        ASSERT_EQ(FullPkgs->size(), 27U);
 
         std::vector<std::string> Names;
         for (const auto& Entry : *FullPkgs)
@@ -472,10 +480,20 @@ public func attempt(view: mut_slice[i32]) -> i32 { var x = BorrowedBuffer(view);
             ASSERT_NE(Entry.getAsObject(), nullptr);
             Names.push_back(Entry.getAsObject()->getString("name").value_or("").str());
         }
+        const auto AtomicIt = std::find(Names.begin(), Names.end(), "std.atomic");
+        const auto MemoryIt = std::find(Names.begin(), Names.end(), "std.memory");
+        const auto AlgoIt = std::find(Names.begin(), Names.end(), "std.algo");
+        const auto CollectionsIt = std::find(Names.begin(), Names.end(), "std.collections");
         const auto TaskIt = std::find(Names.begin(), Names.end(), "std.task");
         const auto IterIt = std::find(Names.begin(), Names.end(), "std.iter");
+        ASSERT_NE(AtomicIt, Names.end());
+        ASSERT_NE(MemoryIt, Names.end());
+        ASSERT_NE(AlgoIt, Names.end());
+        ASSERT_NE(CollectionsIt, Names.end());
         ASSERT_NE(TaskIt, Names.end());
         ASSERT_NE(IterIt, Names.end());
+        EXPECT_LT(AtomicIt, MemoryIt);
+        EXPECT_LT(AlgoIt, CollectionsIt);
         EXPECT_LT(TaskIt, IterIt);
     }
 
@@ -748,7 +766,7 @@ public func main() -> i32 {
         const auto CheckConcurrency = [&](std::string_view Statement)
         {
             const auto File = Temp.path() / "guard.ink";
-            writeFile(File, "from std.concurrency import Mutex, MutexGuard, Atomic;\npublic func main() -> i32 {\n" + std::string(Statement) + "\nreturn 0;\n}\n");
+            writeFile(File, "from std.concurrency import RawMutex, RawMutexGuard, Mutex, MutexGuard, Atomic;\npublic func main() -> i32 {\n" + std::string(Statement) + "\nreturn 0;\n}\n");
             std::vector<std::string> Args = {pathString(File), "--sysroot", pathString(SysrootDir), "--emit=hir", "-o", pathString(Temp.path() / "guard.hir")};
             for (const auto& Arg : stdDepFlags({"std.concurrency"}))
             {
@@ -756,22 +774,26 @@ public func main() -> i32 {
             }
             return runProcess(inkcExe(), Args, 30000U);
         };
-        const auto Late = CheckConcurrency("var g: optional[MutexGuard]; var m = Mutex(); g = m.tryLock();");
+        const auto Late = CheckConcurrency("var g: optional[RawMutexGuard]; var m = RawMutex(); g = m.tryLock();");
         ASSERT_NE(Late.Stderr.find("INK-S0851"), std::string::npos) << Late.Stderr;
         ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaGuardOutlivesMutex);
-        const auto Reset = CheckConcurrency("var g: optional[MutexGuard]; var m = Mutex(); g = m.tryLock(); g.reset();");
+        const auto LateTyped = CheckConcurrency("var g: optional[MutexGuard[i32]]; var m = Mutex[i32](1); g = m.tryLock();");
+        ASSERT_NE(LateTyped.Stderr.find("INK-S0851"), std::string::npos) << LateTyped.Stderr;
+        const auto Reset = CheckConcurrency("var g: optional[RawMutexGuard]; var m = RawMutex(); g = m.tryLock(); g.reset();");
         EXPECT_EQ(Reset.ExitCode, core::ToolExitCode::Success) << Reset.Stderr;
-        const auto Conditional = CheckConcurrency("var g: optional[MutexGuard]; var m = Mutex(); g = m.tryLock(); if (g.hasValue()) { g.reset(); }");
+        const auto Conditional = CheckConcurrency("var g: optional[RawMutexGuard]; var m = RawMutex(); g = m.tryLock(); if (g.hasValue()) { g.reset(); }");
         EXPECT_EQ(Conditional.ExitCode, core::ToolExitCode::Success) << Conditional.Stderr;
-        const auto Discard = CheckConcurrency("var m = Mutex(); _ = m.lock();");
+        const auto Discard = CheckConcurrency("var m = RawMutex(); _ = m.lock();");
         ASSERT_NE(Discard.Stderr.find("INK-S9022"), std::string::npos) << Discard.Stderr;
         ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaWarnDiscardedLock);
-        const auto TestTemporary = CheckConcurrency("var m = Mutex(); if (m.tryLock().hasValue()) {}");
+        const auto DiscardTyped = CheckConcurrency("var m = Mutex[i32](1); _ = m.lock();");
+        EXPECT_NE(DiscardTyped.Stderr.find("INK-S9022"), std::string::npos) << DiscardTyped.Stderr;
+        const auto TestTemporary = CheckConcurrency("var m = RawMutex(); if (m.tryLock().hasValue()) {}");
         EXPECT_NE(TestTemporary.Stderr.find("INK-S9022"), std::string::npos) << TestTemporary.Stderr;
         const auto Stale = CheckConcurrency("var a = Atomic[i32](1); var e: i32 = 0; while (!a.compareExchange(e, e + 1)) {}");
         ASSERT_NE(Stale.Stderr.find("INK-S9023"), std::string::npos) << Stale.Stderr;
         ink::test::detail::recordDiagnostic(core::DiagnosticKind::SemaWarnStaleCasExpected);
-        const auto Held = CheckConcurrency("var m = Mutex(); const _ = m.lock(); var a = Atomic[i32](1); var e: i32 = 0; while (!a.compareExchange(e, e + 1)) { e = a.load(); }");
+        const auto Held = CheckConcurrency("var m = RawMutex(); const _ = m.lock(); var a = Atomic[i32](1); var e: i32 = 0; while (!a.compareExchange(e, e + 1)) { e = a.load(); }");
         EXPECT_EQ(Held.ExitCode, core::ToolExitCode::Success) << Held.Stderr;
         EXPECT_EQ(Held.Stderr.find("INK-S902"), std::string::npos) << Held.Stderr;
 
@@ -780,7 +802,7 @@ public func main() -> i32 {
         writeFile(FullSrc, R"INK(
 from std.collections import List, Map, Set;
 from std.memory import Arena;
-from std.concurrency import Atomic, MemoryOrder, Mutex, MutexGuard, atomicThreadFence;
+from std.concurrency import Atomic, MemoryOrder, RawMutex, RawMutexGuard, atomicThreadFence;
 import std.math;
 from std.task import LocalExecutor, Task, yieldNow, sleep;
 from std.iter import Generator;
@@ -853,9 +875,9 @@ public func main() -> i32 {
     }
     atomicThreadFence(MemoryOrder.SeqCst);
 
-    var mu = Mutex();
+    var mu = RawMutex();
     {
-        var guard: MutexGuard;
+        var guard: RawMutexGuard;
         guard = mu.lock();
         const nested = mu.tryLock();
         if (nested.hasValue()) {
@@ -1037,11 +1059,11 @@ public func main() -> i32 {
 
         const fs::path TrapSrc = Temp.path() / "trap_app.ink";
         writeFile(TrapSrc, R"INK(
-from std.concurrency import Mutex;
+from std.concurrency import RawMutex;
 
 public func main(args: slice[string]) -> i32 {
     if (args.len() >= 1 && args[0] == "mutex") {
-        var mu = Mutex();
+        var mu = RawMutex();
         const _ = mu.lock();
         const _ = mu.lock();
         return 0;
@@ -1538,9 +1560,9 @@ public func main() -> i32 {
         TemporaryDirectory Temp;
         ASSERT_FALSE(Temp.path().empty());
 
-        // MutexGuard must not be publicly default-constructible.
+        // RawMutexGuard and MutexGuard must not be publicly default-constructible.
         const fs::path BadGuardSrc = Temp.path() / "bad_guard.ink";
-        writeFile(BadGuardSrc, "from std.concurrency import MutexGuard;\npublic func main() -> i32 { var g = MutexGuard(); _ = move(g); return 0; }\n");
+        writeFile(BadGuardSrc, "from std.concurrency import RawMutexGuard;\npublic func main() -> i32 { var g = RawMutexGuard(); _ = move(g); return 0; }\n");
         std::vector<std::string> BadGuardArgs = {pathString(BadGuardSrc), "--sysroot", pathString(SysrootDir), "--emit=hir", "-o", pathString(Temp.path() / "bad_guard.hir")};
         for (const auto& F : stdDepFlags({"std.concurrency"}))
         {
@@ -1578,7 +1600,7 @@ from std.hash import FnvHasher, SipHasher, hashBytes, hashInto, hashValue, hashV
 from std.memory import Arc, Arena, Box, PoolAllocator, Rc;
 from std.fmt import StringBuilder, format, join, replace, split;
 from std.fmt.strconv import formatBinary, formatHex, parseBool, parseF64, parseI64, parseU64;
-from std.io import BufReader, BufWriter, ByteBuffer, Cursor, Discard, Empty, LimitReader, SeekFrom, copy, readAll, readExact, readToString, writeAll;
+from std.io import BufReader, BufWriter, ByteBuffer, Cursor, Discard, Empty, LimitReader, SeekFrom, bufReaderRef, bufWriterRef, copy, limitReaderRef, readAll, readExact, readToString, writeAll;
 from std.test import assertApproxEq, assertContains, assertEq, assertErr, assertLt, assertNe, assertNone, assertOk, assertSome;
 
 public struct CustomKey : Hashable, Display {
@@ -1719,16 +1741,16 @@ public func main() -> i32 {
     sb.pushStr("ok");
     assertEq(sb.toString(), "ok");
 
-    // std.io ByteBuffer, Cursor, BufReader, BufWriter, LimitReader, copy/readToString/readExact.
+    // std.io ByteBuffer, Cursor, BufReader, BufWriter, LimitReader (owning + borrowed), copy/readToString/readExact.
     var rawBuf = ByteBuffer();
     {
-        var bw = BufWriter(rawBuf, 8);
+        var bw = bufWriterRef(rawBuf, 8);
         assertOk(writeAll(bw, "hello\nworld\n".bytes()));
         assertOk(bw.flush());
     }
     assertEq(rawBuf.len(), cast[usize](12));
     var cur = Cursor(rawBuf.asSlice());
-    var br = BufReader(cur, 4);
+    var br = bufReaderRef(cur, 4);
     const line1 = br.readLine();
     assertOk(line1);
     assertSome(line1.value());
@@ -1737,10 +1759,19 @@ public func main() -> i32 {
     assertOk(rest);
     assertEq(rest.value(), "world\n");
     assertOk(cur.seek(SeekFrom.start(0)));
-    var lim = LimitReader(cur, 5);
+    var lim = limitReaderRef(cur, 5);
     var head = readAll(lim);
     assertOk(head);
     assertEq(head.value().len(), cast[usize](5));
+    // Also verify owning BufWriter[ByteBuffer] and BufReader[Cursor].
+    var ownedBw = BufWriter[ByteBuffer](ByteBuffer(), 8);
+    assertOk(writeAll(ownedBw, "owned".bytes()));
+    var innerBufRes = move(ownedBw).intoInner();
+    assertOk(innerBufRes);
+    const innerBuf = innerBufRes.take();
+    assertEq(innerBuf.len(), cast[usize](5));
+    var ownedBr = BufReader[Cursor](Cursor(innerBuf.asSlice()), 4);
+    assertEq(readToString(ownedBr).value(), "owned");
     assertOk(cur.seek(SeekFrom.start(0)));
     var exactArr: array[u8, 5] = [0; 5];
     assertOk(readExact(cur, exactArr));
@@ -1768,11 +1799,12 @@ public func main() -> i32 {
     // Exercise P1 standard library packages (collections, algo, math, time, path, fs, env, process, ffi) end-to-end.
     TEST_F(Stage6SysrootFixture, StdlibP1CollectionsAlgoMathTimePathFsEnvProcFfi)
     {
-        checkNativePackages({"std.collections", "std.algo", "std.math", "std.time", "std.path", "std.fs", "std.env", "std.process", "std.ffi", "std.test"}, 91, R"INK(
+        checkNativePackages({"std.collections", "std.algo", "std.math", "std.time", "std.concurrency", "std.path", "std.fs", "std.env", "std.process", "std.ffi", "std.test"}, 91, R"INK(
 from std.collections import BTreeMap, BTreeSet, BinaryHeap, BitSet, Deque, List, Map, Set;
 from std.algo import binarySearch, equal, isSorted, lowerBound, maxElement, minElement, nthElement, partition, reverse, rotateLeft, sort, stableSort, upperBound;
-from std.math import PI, abs, ceil, cos, divCeil, exp, floor, gcd, hypot, ilog2, ipow, isqrt, lcm, log, pow, round, sin, sqrt;
-from std.time import DateTime, Duration, Instant, SystemTime, sleep;
+from std.math import PI, abs, ceil, cos, divCeil, exp, floor, gcd, hypot, ilog2, ipow, isqrt, lcm, ln, log, pow, round, sin, sqrt;
+from std.time import DateTime, Duration, Instant, SystemTime;
+from std.concurrency import Thread;
 from std.path import PathBuf;
 from std.fs import File, OpenOptions, appendFile, copyFile, createDirAll, exists, isDir, isFile, metadata, readDir, readToString, removeDirAll, rename, writeString;
 from std.env import archName, cpuCount, currentDir, currentExe, getVar, osName, removeVar, setVar, tempDir;
@@ -1865,7 +1897,8 @@ public func main() -> i32 {
     if (!isSorted[i32](arrRo)) { return 5; }
     assertEq(lowerBound[i32](arrRo, 2), cast[usize](1));
     assertEq(upperBound[i32](arrRo, 2), cast[usize](3));
-    assertSome(binarySearch[i32](arrRo, 7));
+    assertOk(binarySearch[i32](arrRo, 7));
+    assertEq(binarySearch[i32](arrRo, 6).error(), cast[usize](4));
     assertEq(arr[minElement[i32](arrRo).value()], cast[i32](1));
     assertEq(arr[maxElement[i32](arrRo).value()], cast[i32](9));
     rotateLeft[i32](arrMut, 2);
@@ -1887,7 +1920,8 @@ public func main() -> i32 {
     assertApproxEq(cos(0.0), 1.0, 0.000001);
     assertApproxEq(sqrt(16.0), 4.0, 0.000001);
     assertApproxEq(pow(2.0, 10.0), 1024.0, 0.000001);
-    assertApproxEq(log(exp(3.0)), 3.0, 0.000001);
+    assertApproxEq(ln(exp(3.0)), 3.0, 0.000001);
+    assertApproxEq(log(8.0, 2.0), 3.0, 0.000001);
     assertApproxEq(hypot(3.0, 4.0), 5.0, 0.000001);
     assertApproxEq(floor(3.9), 3.0, 0.000001);
     assertApproxEq(ceil(3.1), 4.0, 0.000001);
@@ -1900,9 +1934,9 @@ public func main() -> i32 {
     assertEq(ipow(3, 4), cast[i64](81));
     assertEq(divCeil(10, 3), cast[u64](4));
 
-    // std.time.
+    // std.time + std.concurrency.Thread.sleep.
     const t0 = Instant.now();
-    sleep(Duration.fromMillis(5));
+    Thread.sleep(Duration.fromMillis(5));
     if (t0.elapsed().asMillis() < 1) { return 7; }
     const sys = SystemTime.now();
     if (sys.unixSeconds() < 1577836800) { return 8; }
@@ -2004,11 +2038,14 @@ public func main() -> i32 {
     TEST_F(Stage6SysrootFixture, StdlibP2ConcurrencyTaskIterNetRandUnicodeEncoding)
     {
         checkNativePackages({"std.collections", "std.memory", "std.time", "std.concurrency", "std.task", "std.iter", "std.net", "std.rand", "std.unicode", "std.encoding", "std.test"}, 92, R"INK(
+from std.core import Cell;
 from std.collections import List;
 from std.memory import Arc;
 from std.time import Duration;
-from std.concurrency import Atomic, Barrier, Latch, LockedMutex, MemoryOrder, Once, OnceCell, RwLock, Semaphore, Thread, channel, oneshot;
-from std.task import AsyncMutex, AsyncNotify, AsyncSemaphore, CancellationSource, LocalExecutor, MultiThreadExecutor, Task, asyncChannel, run, sleepDuration;
+from std.concurrency import Atomic, Barrier, Latch, MemoryOrder, Mutex, Once, OnceCell, OneshotSender, RwLock, Semaphore, Thread, channel, oneshot;
+from std.task import LocalExecutor, MultiThreadExecutor, Task, run, sleep;
+from std.task.sync import AsyncMutex, AsyncNotify, AsyncSemaphore, CancellationSource;
+from std.task.channel import asyncChannel, asyncOneshot;
 from std.iter import iterRange, iterSlice;
 from std.net import AsyncTcpListener, AsyncTcpStream, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket;
 from std.rand import OsRng, Pcg64, Xoshiro256, nextF64, rangeU64, shuffle;
@@ -2034,7 +2071,7 @@ public struct JsonItem {
 }
 
 private async func asyncSyncWorkflow() -> Task[i32] {
-    await sleepDuration(Duration.fromMillis(2));
+    await sleep(Duration.fromMillis(2));
     const cs = CancellationSource();
     const tok = cs.token();
     if (tok.isCancelled()) { return -1; }
@@ -2104,13 +2141,13 @@ private async func asyncLoopbackEcho() -> Task[bool] {
 }
 
 public func main() -> i32 {
-    // std.concurrency: Atomic, LockedMutex, RwLock, Semaphore, Barrier, Latch, Once, OnceCell, Thread, channel, oneshot.
+    // std.concurrency: Atomic, Mutex[T], RwLock, Semaphore, Barrier, Latch, Once, OnceCell, Thread, channel, oneshot.
     var atom = Atomic[i64](10);
     assertEq(atom.fetchAdd(5), cast[i64](10));
     assertEq(atom.fetchSub(3), cast[i64](15));
     assertEq(atom.load(), cast[i64](12));
 
-    var lm = LockedMutex[i32](100);
+    var lm = Mutex[i32](100);
     {
         var g = lm.lock();
         g.getMut() += 23;
@@ -2153,8 +2190,12 @@ public func main() -> i32 {
     assertEq(m1 + m2 + joined, cast[i32](60));
 
     var (otx, orx) = oneshot[i32]();
-    var oh = Thread.spawnVoid(lambda[otx = move(otx)]() -> void { _ = otx.send(77); });
-    assertEq(orx.recv().value(), cast[i32](77));
+    var otxCell = Cell[optional[OneshotSender[i32]]](optional[OneshotSender[i32]](move(otx)));
+    var oh = Thread.spawnVoid(lambda[otxCell = move(otxCell)]() -> void {
+        var slot = otxCell.replace(optional[OneshotSender[i32]]());
+        _ = slot.take().send(77);
+    });
+    assertEq(move(orx).recv().value(), cast[i32](77));
     move(oh).join();
 
     var latch = Arc[Latch].make(cast[usize](1));
@@ -2458,5 +2499,450 @@ public func fB() -> Result[List[u8], ErrB] { return Result[List[u8], ErrB].err(E
         const auto Res = runProcess(inkcExe(), Args, 60000U);
         ASSERT_TRUE(Res.Launched && Res.Exited);
         EXPECT_EQ(Res.ExitCode, core::ToolExitCode::Success) << Res.Stderr;
+    }
+
+    // End-to-end native regression coverage for P0-P3 core, collections, memory, fmt, io, process, rand, encoding, iter, math, unicode, and path hardening fixes.
+    TEST_F(Stage6SysrootFixture, ProductionStdCoreCollectionsIoProcessRegressions)
+    {
+        checkNativePackages({"std.platform", "std.collections", "std.algo", "std.memory", "std.fmt", "std.io", "std.math", "std.time", "std.path", "std.env", "std.process", "std.iter", "std.rand", "std.unicode", "std.encoding", "std.test"}, 95, R"INK(
+from std.core import Cell, Result;
+from std.platform import isWindowsHost;
+from std.collections import BTreeMap, BitSet, List;
+from std.memory import Arc, Arena;
+from std.fmt import format;
+from std.io import BufWriter, ByteBuffer, IoError, IoErrorKind, SeekFrom, Stderr, Stdout, Writer, writeAll;
+from std.math import approxEq, gcdI64, log;
+from std.path import PathBuf;
+from std.env import currentExe, getVar, removeVar, setVar;
+from std.process import Command, Stdio;
+from std.iter import Generator, iterGenerator, iterRangeStep;
+from std.rand import Pcg64, rangeF64;
+from std.unicode import toLowercase;
+from std.encoding.endian import ByteReader, ByteWriter;
+from std.encoding.base64 import decode as decodeBase64;
+from std.encoding.json import JsonValue, fromJson, parse as parseJson, toJson;
+from std.test import assertApproxEq, assertEq, assertErr, assertOk;
+
+public struct ConstBox {
+    public const val: i32;
+
+    public func __construct__(&self, val: i32) -> void {
+        self.val = val;
+    }
+}
+
+public enum SampleEnum {
+    case Alpha = 1, Beta = 2;
+}
+
+public struct RichPayload {
+    public var maybe: optional[i32];
+    public var items: List[i32];
+    public var fixed: array[i32, 3];
+    public var kind: SampleEnum;
+
+    public func __construct__(&self, maybe: optional[i32], items: List[i32], fixed: array[i32, 3], kind: SampleEnum) -> void {
+        self.maybe = maybe;
+        self.items = move(items);
+        self.fixed = fixed;
+        self.kind = kind;
+    }
+}
+
+#[noncopyable]
+public struct FlakyWriter : Writer {
+    public var sink: ByteBuffer;
+    private var step: usize;
+
+    public func __construct__(&self) -> void {
+        self.sink = ByteBuffer();
+        self.step = 0;
+    }
+
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
+        self.step += 1;
+        if (self.step == 1) {
+            const n: usize = if (buf.len() > 3) cast[usize](3) else buf.len();
+            return self.sink.write(buf[0..n]);
+        }
+        if (self.step == 2) {
+            return Result[usize, IoError].err(IoError(IoErrorKind.WouldBlock, "simulated partial failure"));
+        }
+        return self.sink.write(buf);
+    }
+
+    public func flush(&self) -> Result[tuple[], IoError] {
+        return Result[tuple[], IoError].ok(());
+    }
+}
+
+generator func genThree() -> Generator[i32] {
+    yield 10;
+    yield 20;
+    yield 30;
+}
+
+public func main(args: slice[string]) -> i32 {
+    // Child-process self-reexec branch for large concurrent stdout+stderr drain and envRemove verification.
+    if (args.len() >= 1 && args[0] == "--child-flood") {
+        if (getVar("INK_REMOVED_ENV_TEST").hasValue()) {
+            return 99;
+        }
+        var chunkOut: array[u8, 4096] = [65; 4096];
+        var chunkErr: array[u8, 4096] = [66; 4096];
+        const outView: slice[u8] = chunkOut;
+        const errView: slice[u8] = chunkErr;
+        var outStream = Stdout();
+        var errStream = Stderr();
+        for (var i: usize = 0; i < 24; i += 1) {
+            if (writeAll(outStream, outView).isErr()) { return 97; }
+            if (writeAll(errStream, errView).isErr()) { return 98; }
+        }
+        return 0;
+    }
+
+    // 1. optional emplace for const-field struct & self-move-assignment preservation.
+    var optBox = optional[ConstBox](ConstBox(11));
+    _ = optBox.emplace(cast[i32](22));
+    if (!optBox.hasValue() || optBox.value().val != 22) { return 1; }
+    var optSelf = optional[string]("keep");
+    optSelf = move(optSelf);
+    if (!optSelf.hasValue() || optSelf.value() != "keep") { return 1; }
+
+    // 2. List.sort 10,000 all-equal elements (3-way partition) & reserve(additional) semantics.
+    var big = List[i32]();
+    big.reserve(10000);
+    if (big.capacity() < 10000) { return 2; }
+    for (var i: usize = 0; i < 10000; i += 1) {
+        big.push(42);
+    }
+    big.sort();
+    assertEq(big.len(), cast[usize](10000));
+    assertEq(big[0], cast[i32](42));
+    assertEq(big[9999], cast[i32](42));
+    big.reserve(500);
+    if (big.capacity() < 10500) { return 3; }
+
+    // 3. BTreeMap remove missing key & full drain root collapse, plus BitSet.clear().
+    var btm = BTreeMap[i32, i32]();
+    for (var i: i32 = 0; i < 40; i += 1) {
+        _ = btm.insert(i, i * 10);
+    }
+    if (btm.remove(999).hasValue()) { return 4; }
+    for (var i: i32 = 0; i < 40; i += 1) {
+        const rem = btm.remove(i);
+        if (!rem.hasValue() || rem.value() != i * 10) { return 5; }
+    }
+    if (!btm.isEmpty()) { return 6; }
+    _ = btm.insert(7, 70);
+    assertEq(*btm.get(7), cast[i32](70));
+
+    var bs = BitSet.withBits(96);
+    bs.set(5); bs.set(95);
+    bs.clear();
+    assertEq(bs.len(), cast[usize](96));
+    assertEq(bs.countOnes(), cast[usize](0));
+
+    // 4. Arena.rewind oversized slab reclamation + Arc.getMut + Cell[T].
+    var arena = Arena();
+    const cp = arena.checkpoint();
+    const huge = arena.alloc[u8](80000);
+    if (huge.len() != 80000) { return 7; }
+    arena.rewind(cp);
+    var soloArc = Arc[i32].make(cast[i32](5));
+    const mutPtr = soloArc.getMut();
+    if (mutPtr == nullptr) { return 8; }
+    *mutPtr = 19;
+    assertEq(soloArc.get(), cast[i32](19));
+    var cell = Cell[i32](1);
+    cell.set(9);
+    assertEq(move(cell).intoInner(), cast[i32](9));
+
+    // 5. std.fmt Dragon4 fixed-point, narrow signed hex, sign-aware zero-pad, {:f}, literal pass-through, optional debug.
+    assertEq(format("{:.2}", 1e20), "100000000000000000000.00");
+    assertEq(format("{:x}", cast[i8](-1)), "ff");
+    assertEq(format("{:06.2}", -1.5), "-01.50");
+    assertEq(format("{:f}", 1.5), "1.500000");
+    assertEq(format("{abc}"), "{abc}");
+    assertEq(format("{:?}", optional[i32](7)), "Some(7)");
+
+    // 6. std.io BufWriter partial-write retention & ByteBuffer seek-past-EOF zero-fill.
+    var bw = BufWriter[FlakyWriter](FlakyWriter(), 32);
+    assertOk(writeAll(bw, "0123456789".bytes()));
+    assertErr(bw.flush()); // Writes 3 bytes, then hits WouldBlock; remaining 7 bytes must stay buffered!
+    assertOk(bw.flush());  // Retries and flushes remaining 7 bytes!
+    var flakyRes = move(bw).intoInner();
+    assertOk(flakyRes);
+    var flaky = flakyRes.take();
+    const gotBytes = flaky.sink.asBytes();
+    if (gotBytes.len() != 10 || gotBytes[0] != 48 || gotBytes[9] != 57) { return 9; }
+
+    var holeBuf = ByteBuffer();
+    assertOk(holeBuf.seek(SeekFrom.start(4)));
+    assertOk(writeAll(holeBuf, "AB".bytes()));
+    const hb = holeBuf.asBytes();
+    if (hb.len() != 6 || hb[0] != 0 || hb[3] != 0 || hb[4] != 65 || hb[5] != 66) { return 10; }
+
+    // 7. std.process deadlock-free >192 KiB concurrent stdout+stderr drain + envRemove.
+    assertOk(setVar("INK_REMOVED_ENV_TEST", "present"));
+    var childCmd = Command(currentExe().value().toString());
+    _ = childCmd.arg("--child-flood").envRemove("INK_REMOVED_ENV_TEST").stdout(Stdio.Piped).stderr(Stdio.Piped);
+    var childRes = childCmd.spawn();
+    assertOk(childRes);
+    var outRes = childRes.take().waitWithOutput();
+    assertOk(outRes);
+    const out = outRes.take();
+    _ = removeVar("INK_REMOVED_ENV_TEST");
+    if (!out.status.success()) { return 11; }
+    assertEq(out.stdout.len(), cast[usize](98304));
+    assertEq(out.stderr.len(), cast[usize](98304));
+
+    // 8. Pcg64 128-bit fromEntropy distinctness & wide rangeF64.
+    var p1 = Pcg64.fromEntropy();
+    var p2 = Pcg64.fromEntropy();
+    if (p1.nextU64() == p2.nextU64() && p1.nextU64() == p2.nextU64()) { return 19; }
+    const wideF = rangeF64(p1, -1e308, 1e308);
+    if (!wideF.isFinite() || wideF < -1e308 || wideF >= 1e308) { return 20; }
+
+    // 9. JSON strict overflow, u64 fidelity, range/fraction checks, rich types; Base64 strict padding bits; symmetric ByteWriter/ByteReader.
+    assertErr(parseJson("1e500"));
+    const uMaxJson = toJson(u64.MAX);
+    assertEq(fromJson[u64](uMaxJson).value(), u64.MAX);
+    assertErr(fromJson[u8](parseJson("256").value()));
+    assertErr(fromJson[i32](parseJson("3.9").value()));
+    var richList = List[i32]();
+    richList.push(4); richList.push(5);
+    const rich = RichPayload(optional[i32](88), move(richList), [1, 2, 3], SampleEnum.Beta);
+    var richBackRes = fromJson[RichPayload](toJson(rich));
+    assertOk(richBackRes);
+    const richBack = richBackRes.take();
+    assertEq(richBack.maybe.value(), cast[i32](88));
+    assertEq(richBack.items.len(), cast[usize](2));
+    assertEq(richBack.fixed[2], cast[i32](3));
+    if (richBack.kind != SampleEnum.Beta) { return 21; }
+
+    assertErr(decodeBase64("AB=="));
+
+    var eWriter = ByteWriter();
+    eWriter.writeI16Le(-1234);
+    eWriter.writeF32Be(2.5);
+    eWriter.writeBytes("XY".bytes());
+    const eBytes = move(eWriter).intoBytes();
+    var eReader = ByteReader(eBytes.asSlice());
+    assertEq(eReader.readI16Le().value(), cast[i16](-1234));
+    assertApproxEq(cast[f64](eReader.readF32Be().value()), 2.5, 0.0001);
+    const tail = eReader.readBytes(2).value();
+    if (tail.len() != 2 || tail[0] != 88 || tail[1] != 89) { return 22; }
+
+    // 10. std.iter by-value iterGenerator & overflow-safe iterRangeStep.
+    const genSum = iterGenerator[i32](genThree()).sum();
+    assertEq(genSum, cast[i32](60));
+    const stepList = iterRangeStep(i64.MAX - 2, i64.MAX, 10).collectList();
+    assertEq(stepList.len(), cast[usize](1));
+    assertEq(stepList[0], i64.MAX - 2);
+
+    // 11. std.math, std.unicode, std.path edge cases.
+    if (!approxEq(f64.INF, f64.INF, 0.01) || approxEq(f64.INF, f64.NEG_INF, 0.01) || approxEq(1.0, 1.0, f64.NAN)) { return 23; }
+    assertApproxEq(log(8.0, 2.0), 3.0, 0.000001);
+    assertEq(gcdI64(i64.MIN, 0), cast[u64](9223372036854775808));
+    assertEq(toLowercase("ΟΔΥΣΣΕΥΣ"), "οδυσσευς");
+    assertEq(toLowercase("Ё"), "ё");
+    if (isWindowsHost()) {
+        if (PathBuf("C:foo").isAbsolute()) { return 24; }
+    }
+    return 95;
+}
+)INK");
+    }
+
+    // End-to-end native regression coverage for concurrency, cancel-safe async sync/channel, cooperative M:N MultiThreadExecutor, and OS I/O Reactor async net.
+    TEST_F(Stage6SysrootFixture, ProductionConcurrencyReactorAndMtExecutorRegressions)
+    {
+        checkNativePackages({"std.atomic", "std.time", "std.concurrency", "std.task", "std.net", "std.test"}, 96, R"INK(
+from std.time import Duration;
+from std.concurrency import LazyLock, RwLock, Thread, ThreadLocalPtr, channel;
+from std.task import MtJoinHandle, MultiThreadExecutor, Task, join, run, timeout;
+from std.task.sync import AsyncNotify, AsyncSemaphore;
+from std.task.channel import AsyncReceiver, AsyncSender, asyncChannel, asyncOneshot;
+from std.net import AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, Ipv6Addr, SocketAddr;
+from std.test import assertEq;
+
+private async func stageTask(rx: AsyncReceiver[i32], tx: AsyncSender[i32], delta: i32) -> Task[i32] {
+    const vOpt = await rx.recv();
+    const v = if (vOpt.hasValue()) vOpt.value() else -1000;
+    const out = v + delta;
+    _ = await tx.send(out);
+    return out;
+}
+
+private async func asyncCancelSafetyCheck() -> Task[bool] {
+    // AsyncSemaphore cancel safety: timed-out waiter must never leak a permit.
+    const sem = AsyncSemaphore(1);
+    var held = await sem.acquire();
+    var timed = await timeout(sem.acquire(), Duration.fromMillis(5));
+    if (!timed.timedOut()) {
+        move(held).release();
+        return false;
+    }
+    move(held).release();
+    if (sem.available() != 1) {
+        return false;
+    }
+    var p2 = sem.tryAcquire();
+    if (!p2.hasValue()) {
+        return false;
+    }
+    p2.take().release();
+
+    // AsyncNotify cancel safety: cancelling first waiter must not swallow notifyOne for second waiter.
+    const n = AsyncNotify();
+    var nt = await timeout(n.notified(), Duration.fromMillis(5));
+    if (!nt.timedOut()) {
+        return false;
+    }
+    n.notifyOne();
+    await n.notified();
+
+    // True single-use asyncOneshot.
+    var (otx, orx) = asyncOneshot[i32]();
+    if (!move(otx).send(321)) {
+        return false;
+    }
+    const oval = await move(orx).recv();
+    return oval.hasValue() && oval.value() == 321;
+}
+
+private async func reactorServerTask(l: AsyncTcpListener) -> Task[bool] {
+    var acc = await l.accept();
+    if (acc.isErr()) { return false; }
+    var (stream, _) = acc.take();
+    var buf: array[u8, 5] = [0; 5];
+    var got: usize = 0;
+    while (got < 5) {
+        const bm: mut_slice[u8] = buf;
+        var r = await stream.read(bm[got..5]);
+        if (r.isErr() || r.value() == 0) { break; }
+        got += r.value();
+    }
+    if (got != 5) { return false; }
+    return (await stream.writeAll("WORLD".bytes())).isOk();
+}
+
+private async func reactorClientTask(addr: SocketAddr) -> Task[bool] {
+    var cRes = await AsyncTcpStream.connectTimeout(addr, Duration.fromSecs(5));
+    if (cRes.isErr()) { return false; }
+    var stream = cRes.take();
+    if ((await stream.writeAll("HELLO".bytes())).isErr()) { return false; }
+    var rep: array[u8, 5] = [0; 5];
+    var got: usize = 0;
+    while (got < 5) {
+        const rm: mut_slice[u8] = rep;
+        var r = await stream.read(rm[got..5]);
+        if (r.isErr() || r.value() == 0) { break; }
+        got += r.value();
+    }
+    return got == 5 && rep[0] == 87 && rep[4] == 68;
+}
+
+private async func mtPipelineDriver(tx: AsyncSender[i32], rx: AsyncReceiver[i32], lastH: MtJoinHandle[i32]) -> Task[i32] {
+    _ = await tx.send(10);
+    const fromChan = (await rx.recv()).value();
+    const fromWait = await move(lastH).wait();
+    return fromChan + fromWait;
+}
+
+private async func reactorTcpAndUdpCheck() -> Task[bool] {
+    // Non-blocking reactor TCP connect + accept + read + write inside a single LocalExecutor!
+    var lRes = AsyncTcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    if (lRes.isErr()) { return false; }
+    var listener = lRes.take();
+    const tcpAddr = listener.localAddr();
+
+    const (srvOk, cliOk) = await join(reactorServerTask(move(listener)), reactorClientTask(tcpAddr));
+    if (!srvOk || !cliOk) { return false; }
+
+    // Reactor-backed AsyncUdpSocket roundtrip.
+    var u1Res = AsyncUdpSocket.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    var u2Res = AsyncUdpSocket.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    if (u1Res.isErr() || u2Res.isErr()) { return false; }
+    var u1 = u1Res.take();
+    var u2 = u2Res.take();
+    const sRes = await u1.sendTo("async_udp".bytes(), u2.localAddr());
+    if (sRes.isErr() || sRes.value() != 9) { return false; }
+    var ubuf: array[u8, 16] = [0; 16];
+    const rRes = await u2.recvFrom(ubuf);
+    if (rRes.isErr()) { return false; }
+    const (uLen, _) = rRes.value();
+    return uLen == 9;
+}
+
+public func main() -> i32 {
+    // 1. std.concurrency: ThreadLocalPtr move-assign, RwLock.getMut, LazyLock closure drop, Receiver drop waking bounded Sender.
+    var tlsA = ThreadLocalPtr();
+    var tlsVal: i32 = 77;
+    tlsA.set(ptrCast[*u8](addrOf(tlsVal)));
+    var tlsB = ThreadLocalPtr();
+    tlsB = move(tlsA);
+    if (*ptrCast[*i32](tlsB.get()) != 77) { return 12; }
+
+    var rw = RwLock[i32](10);
+    rw.getMut() = 33;
+    assertEq(rw.read().get(), cast[i32](33));
+
+    var lazy = LazyLock[i32](lambda() -> i32 => 123);
+    assertEq(lazy.get(), cast[i32](123));
+
+    var (btx, brx) = channel[i32](1);
+    if (!btx.send(1)) { return 13; }
+    var senderThread = Thread.spawn[bool](lambda[btx = move(btx)]() -> bool {
+        return !btx.send(2); // Must unblock and return false when brx drops!
+    });
+    Thread.sleep(Duration.fromMillis(10));
+    {
+        var dropRx = move(brx);
+        _ = &dropRx;
+    }
+    if (!move(senderThread).join()) { return 14; }
+
+    // 2. Cooperative M:N MultiThreadExecutor multiplexing 6 dependent tasks on 2 workers + MtJoinHandle.wait/join + cancel safety.
+    if (!run[bool](asyncCancelSafetyCheck())) { return 15; }
+    {
+        var mt = MultiThreadExecutor(2);
+        var (tx0, rx0) = asyncChannel[i32](1);
+        var (tx1, rx1) = asyncChannel[i32](1);
+        var (tx2, rx2) = asyncChannel[i32](1);
+        var (tx3, rx3) = asyncChannel[i32](1);
+        var (tx4, rx4) = asyncChannel[i32](1);
+        var (tx5, rx5) = asyncChannel[i32](1);
+        var (tx6, rx6) = asyncChannel[i32](1);
+
+        var h1 = mt.spawn[i32](stageTask(move(rx0), move(tx1), 1));
+        var h2 = mt.spawn[i32](stageTask(move(rx1), move(tx2), 2));
+        var h3 = mt.spawn[i32](stageTask(move(rx2), move(tx3), 3));
+        var h4 = mt.spawn[i32](stageTask(move(rx3), move(tx4), 4));
+        var h5 = mt.spawn[i32](stageTask(move(rx4), move(tx5), 5));
+        var h6 = mt.spawn[i32](stageTask(move(rx5), move(tx6), 6));
+
+        const finalVal = mt.blockOn[i32](mtPipelineDriver(move(tx0), move(rx6), move(h6)));
+        // 10 + 1 + 2 + 3 + 4 + 5 + 6 = 31; 31 + 31 = 62.
+        assertEq(finalVal, cast[i32](62));
+        assertEq(move(h1).join().value(), cast[i32](11));
+        assertEq(move(h2).join().value(), cast[i32](13));
+        assertEq(move(h3).join().value(), cast[i32](16));
+        assertEq(move(h4).join().value(), cast[i32](20));
+        assertEq(move(h5).join().value(), cast[i32](25));
+        mt.shutdown();
+    }
+
+    // 3. OS I/O Reactor AsyncTcpStream.connect + AsyncUdpSocket + RFC 5952 IPv6 + IPv4-mapped + strict port parsing.
+    if (!run[bool](reactorTcpAndUdpCheck())) { return 16; }
+    assertEq(Ipv6Addr.LOCALHOST.toString(), "::1");
+    assertEq(Ipv6Addr.UNSPECIFIED.toString(), "::");
+    const v6Mapped = Ipv6Addr.parse("::ffff:127.0.0.1");
+    if (!v6Mapped.hasValue() || v6Mapped.value().octets[12] != 127 || v6Mapped.value().octets[15] != 1) { return 17; }
+    if (SocketAddr.parse("127.0.0.1:+80").hasValue()) { return 18; }
+    return 96;
+}
+)INK");
     }
 } // namespace ink::toolchain::test

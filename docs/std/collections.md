@@ -8,7 +8,7 @@
 
 - `__construct__` 创建容量为零的空集合。`withCapacity` 创建至少能容纳 `capacity` 项的空集合。
 - `len` 返回当前项数。映射的一个键值对计一项。`isEmpty` 等价于 `self.len() == 0`。
-- `capacity` 返回无需扩容即可容纳的总项数。`reserve` 将容量增至至少指定的项数，容量足够时不做操作。插入新项时按需自动扩容。容量超限或分配失败的处理同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。
+- `capacity` 返回无需扩容即可容纳的总项数。`reserve(additional)` 将容量增至至少 `self.len() + additional` 项，容量足够时不做操作。插入新项时按需自动扩容。容量超限或分配失败的处理同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。
 - `clear` 销毁所有项并保留容量。`__deinit__` 销毁剩余项并释放存储。
 - [移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)先销毁目标的旧项并释放旧存储，再接管 `other` 的存储、容量、项数和迭代顺序。`other` 恢复为容量为零的空集合。此操作不逐项赋值。
 - `clear`、`__deinit__` 与移动赋值清理旧目标时，按操作开始时的内容确定销毁顺序。`List` 从最大下标到零，`Map` 和 `Set` 按当前[迭代](#迭代)顺序的逆序。每个映射条目先销毁值再销毁键。已经移除并交付的值不再由集合清理。
@@ -29,7 +29,7 @@ public struct List {
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
     public func capacity(&const self) -> usize { /* ... */ }
-    public func reserve(&self, capacity: usize) -> void { /* ... */ }
+    public func reserve(&self, additional: usize) -> void { /* ... */ }
     public func clear(&self) -> void { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 
@@ -80,10 +80,12 @@ public struct Map {
     public func __construct__(&self) -> void { /* ... */ }
     public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public static func withCapacity(capacity: usize) -> Self { /* ... */ }
+    public static func withHashKeys(k0: u64, k1: u64, capacity: usize = 0) -> Self { /* ... */ }
+    public static func withRandomState(capacity: usize = 0) -> Self { /* ... */ }
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
     public func capacity(&const self) -> usize { /* ... */ }
-    public func reserve(&self, capacity: usize) -> void { /* ... */ }
+    public func reserve(&self, additional: usize) -> void { /* ... */ }
     public func clear(&self) -> void { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 
@@ -115,7 +117,7 @@ public struct Map {
 }
 ```
 
-若 `V` 为指针类型且键对应的值是 `nullptr`，`get` 仍返回存放该指针的槽位地址，`remove` 返回[含空指针的可选值](optional.md#可选值)。
+若 `V` 为指针类型且键对应的值是 `nullptr`，`get` 仍返回存放该指针的槽位地址，`remove` 返回[含空指针的可选值](optional.md#可选值)。默认构造与 `withCapacity` 使用确定性 SipHash 密钥以便支持编译期求值；对不可信运行期输入可使用 `withRandomState` 或 `withHashKeys` 启用随机化或自定义密钥。
 
 ## 元素集合
 
@@ -126,10 +128,12 @@ public struct Set {
     public func __construct__(&self) -> void { /* ... */ }
     public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
     public static func withCapacity(capacity: usize) -> Self { /* ... */ }
+    public static func withHashKeys(k0: u64, k1: u64, capacity: usize = 0) -> Self { /* ... */ }
+    public static func withRandomState(capacity: usize = 0) -> Self { /* ... */ }
     public func len(&const self) -> usize { /* ... */ }
     public func isEmpty(&const self) -> bool { /* ... */ }
     public func capacity(&const self) -> usize { /* ... */ }
-    public func reserve(&self, capacity: usize) -> void { /* ... */ }
+    public func reserve(&self, additional: usize) -> void { /* ... */ }
     public func clear(&self) -> void { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 
@@ -214,7 +218,7 @@ public struct SetIterator {
 
 ## 扩展集合
 
-除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`dedup`、`extendFromSlice`、`retain`、`clone`）、`Map`（`getOrInsert`、`keys`/`values`、`retain`、`clone`）、`Set`（`contains`、`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`retain`、`clone`）补充了常用操作，并提供以下数据结构：
+除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`dedup`、`extendFromSlice`、`retain`、`clone`）、`Map`（`getOrInsert`/`getOrInsertWith`、`keys`/`values`、`retain`、`clone`）、`Set`（`contains`、`isSubsetOf`/`isDisjoint`/`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`retain`、`clone`）补充了常用操作，并提供以下数据结构（`BitSet.clear()` 清零全部位而保留 `len()`）：
 
 ```ink
 // 双端环形队列

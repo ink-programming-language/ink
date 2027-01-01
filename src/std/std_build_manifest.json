@@ -19,6 +19,24 @@
       "directDependencies": ["std.builtin"]
     },
     {
+      "name": "std.atomic",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "atomic",
+      "sources": ["atomic/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
+      "name": "std.platform",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "platform",
+      "sources": ["platform/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
       "name": "std.debug",
       "version": "0.1.0",
       "bootstrapMode": "normal",
@@ -37,22 +55,22 @@
       "directDependencies": ["std.builtin", "std.core"]
     },
     {
-      "name": "std.collections",
-      "version": "0.1.0",
-      "bootstrapMode": "normal",
-      "rootMode": "directory",
-      "packageRoot": "collections",
-      "sources": ["collections/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.hash"]
-    },
-    {
       "name": "std.algo",
       "version": "0.1.0",
       "bootstrapMode": "normal",
       "rootMode": "directory",
       "packageRoot": "algo",
       "sources": ["algo/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections"]
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
+      "name": "std.collections",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "collections",
+      "sources": ["collections/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core", "std.hash", "std.algo"]
     },
     {
       "name": "std.memory",
@@ -61,7 +79,16 @@
       "rootMode": "directory",
       "packageRoot": "memory",
       "sources": ["memory/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.debug"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.debug"]
+    },
+    {
+      "name": "std.unicode",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "unicode",
+      "sources": ["unicode/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core", "std.collections"]
     },
     {
       "name": "std.fmt",
@@ -70,7 +97,7 @@
       "rootMode": "directory",
       "packageRoot": "fmt",
       "sources": ["fmt/mod.ink", "fmt/strconv.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections"]
+      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.unicode"]
     },
     {
       "name": "std.io",
@@ -82,13 +109,22 @@
       "directDependencies": ["std.builtin", "std.core", "std.collections", "std.fmt"]
     },
     {
+      "name": "std.math",
+      "version": "0.1.0",
+      "bootstrapMode": "normal",
+      "rootMode": "directory",
+      "packageRoot": "math",
+      "sources": ["math/mod.ink"],
+      "directDependencies": ["std.builtin", "std.core"]
+    },
+    {
       "name": "std.test",
       "version": "0.1.0",
       "bootstrapMode": "normal",
       "rootMode": "directory",
       "packageRoot": "test",
       "sources": ["test/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.debug", "std.fmt"]
+      "directDependencies": ["std.builtin", "std.core", "std.debug", "std.fmt", "std.math"]
     },
     {
       "name": "std.time",
@@ -106,7 +142,7 @@
       "rootMode": "directory",
       "packageRoot": "path",
       "sources": ["path/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.fmt"]
+      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.fmt"]
     },
     {
       "name": "std.fs",
@@ -115,7 +151,7 @@
       "rootMode": "directory",
       "packageRoot": "fs",
       "sources": ["fs/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.io", "std.path", "std.time"]
+      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.io", "std.path", "std.time"]
     },
     {
       "name": "std.env",
@@ -124,7 +160,7 @@
       "rootMode": "directory",
       "packageRoot": "env",
       "sources": ["env/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.io", "std.path"]
+      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.io", "std.path"]
     },
     {
       "name": "std.process",
@@ -133,7 +169,7 @@
       "rootMode": "directory",
       "packageRoot": "process",
       "sources": ["process/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.io", "std.fs"]
+      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.io"]
     },
     {
       "name": "std.ffi",
@@ -142,16 +178,16 @@
       "rootMode": "directory",
       "packageRoot": "ffi",
       "sources": ["ffi/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.io"]
+      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.unicode", "std.io"]
     },
     {
       "name": "std.concurrency",
       "version": "0.1.0",
-      "bootstrapMode": "std-concurrency",
+      "bootstrapMode": "normal",
       "rootMode": "directory",
       "packageRoot": "concurrency",
       "sources": ["concurrency/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.memory", "std.time"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.platform", "std.debug", "std.collections", "std.memory", "std.time", "std.io"]
     },
     {
       "name": "std.task",
@@ -159,8 +195,12 @@
       "bootstrapMode": "normal",
       "rootMode": "directory",
       "packageRoot": "task",
-      "sources": ["task/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.memory", "std.time", "std.concurrency"]
+      "sources": [
+        "task/mod.ink",
+        "task/sync.ink",
+        "task/channel.ink"
+      ],
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.platform", "std.collections", "std.memory", "std.time", "std.concurrency"]
     },
     {
       "name": "std.iter",
@@ -187,16 +227,7 @@
       "rootMode": "directory",
       "packageRoot": "rand",
       "sources": ["rand/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.io"]
-    },
-    {
-      "name": "std.unicode",
-      "version": "0.1.0",
-      "bootstrapMode": "normal",
-      "rootMode": "directory",
-      "packageRoot": "unicode",
-      "sources": ["unicode/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.fmt"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.debug", "std.io"]
     },
     {
       "name": "std.encoding",
@@ -212,16 +243,7 @@
         "encoding/url.ink",
         "encoding/json.ink"
       ],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.fmt", "std.io"]
-    },
-    {
-      "name": "std.math",
-      "version": "0.1.0",
-      "bootstrapMode": "normal",
-      "rootMode": "directory",
-      "packageRoot": "math",
-      "sources": ["math/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core"]
+      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.fmt"]
     },
     {
       "name": "std.derive",

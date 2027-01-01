@@ -114,7 +114,7 @@ namespace ink::inkmeta
 
     constexpr bool isKnownBootstrapModeWireName(std::string_view Name) noexcept
     {
-        return Name == "Normal" || Name == "NoCore" || Name == "BuildingBuiltin" || Name == "BuildingCore" || Name == "BuildingStdConcurrency";
+        return Name == "Normal" || Name == "NoCore" || Name == "BuildingBuiltin" || Name == "BuildingCore";
     }
 
     struct EntityRef
