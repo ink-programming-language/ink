@@ -65,7 +65,7 @@ int32_t __ink_env_get(const uint8_t* NamePtr, size_t NameLen, uint8_t* OutBuf, s
             const DWORD Err = GetLastError();
             free(ValW);
             free(WideName);
-            if (Err == ERROR_ENVVAR_NOT_FOUND)
+            if (Err != 0U)
             {
                 return INK_PAL_BUF_ERR;
             }
@@ -110,6 +110,14 @@ int32_t __ink_env_set(const uint8_t* NamePtr, size_t NameLen, const uint8_t* Val
         return -1;
     }
 #if defined(_WIN32)
+    for (size_t I = 0U; I < NameLen; ++I)
+    {
+        if (NamePtr[I] == (uint8_t)'=')
+        {
+            palSetErr(OutErr, INK_OS_EINVAL);
+            return -1;
+        }
+    }
     wchar_t* NameW = palUtf8ToWideAlloc(NamePtr, NameLen);
     wchar_t* ValW = palUtf8ToWideAlloc(ValPtr, ValLen);
     if (NameW == NULL || ValW == NULL)
@@ -163,6 +171,14 @@ int32_t __ink_env_remove(const uint8_t* NamePtr, size_t NameLen, int32_t* OutErr
         return -1;
     }
 #if defined(_WIN32)
+    for (size_t I = 0U; I < NameLen; ++I)
+    {
+        if (NamePtr[I] == (uint8_t)'=')
+        {
+            palSetErr(OutErr, INK_OS_EINVAL);
+            return -1;
+        }
+    }
     wchar_t* NameW = palUtf8ToWideAlloc(NamePtr, NameLen);
     if (NameW == NULL)
     {
@@ -772,6 +788,10 @@ int32_t __ink_env_current_exe(uint8_t* OutBuf, size_t OutCap, size_t* OutLen, in
         Cap *= 2U;
     }
     const int32_t Status = palWideToUtf8Buf(WBuf, (int)Written, OutBuf, OutCap, OutLen);
+    if (Status == INK_PAL_BUF_ERR && OutErr != NULL && *OutErr == 0)
+    {
+        *OutErr = INK_OS_EINVAL;
+    }
     free(WBuf);
     return Status;
 #elif defined(__APPLE__)
@@ -862,6 +882,10 @@ int32_t __ink_env_temp_dir(uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32
         Cap = Written + 1U;
     }
     const int32_t Status = palWideToUtf8Buf(WBuf, (int)Written, OutBuf, OutCap, OutLen);
+    if (Status == INK_PAL_BUF_ERR && OutErr != NULL && *OutErr == 0)
+    {
+        *OutErr = INK_OS_EINVAL;
+    }
     free(WBuf);
     return Status;
 #else
@@ -877,55 +901,23 @@ int32_t __ink_env_temp_dir(uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32
 #endif
 }
 
-int32_t __ink_env_home_dir(uint8_t* OutBuf, size_t OutCap, size_t* OutLen)
-{
-    if (OutLen != NULL)
-    {
-        *OutLen = 0U;
-    }
-#if defined(_WIN32)
-    const int32_t R = __ink_env_get((const uint8_t*)"USERPROFILE", 11U, OutBuf, OutCap, OutLen);
-    if (R != INK_PAL_BUF_ERR)
-    {
-        return R;
-    }
-    return __ink_env_get((const uint8_t*)"HOME", 4U, OutBuf, OutCap, OutLen);
-#else
-    return __ink_env_get((const uint8_t*)"HOME", 4U, OutBuf, OutCap, OutLen);
-#endif
-}
-
-uint32_t __ink_os_platform_id(void)
-{
-#if defined(_WIN32)
-    return INK_PLATFORM_WINDOWS;
-#elif defined(__linux__)
-    return INK_PLATFORM_LINUX;
-#elif defined(__APPLE__)
-    return INK_PLATFORM_MACOS;
-#else
-    return INK_PLATFORM_UNKNOWN;
-#endif
-}
-
-uint32_t __ink_os_arch_id(void)
-{
-#if defined(_M_X64) || defined(__x86_64__)
-    return INK_ARCH_X86_64;
-#elif defined(_M_ARM64) || defined(__aarch64__)
-    return INK_ARCH_AARCH64;
-#elif defined(_M_IX86) || defined(__i386__)
-    return INK_ARCH_X86;
-#elif defined(_M_ARM) || defined(__arm__)
-    return INK_ARCH_ARM;
-#else
-    return INK_ARCH_UNKNOWN;
-#endif
-}
-
 size_t __ink_os_cpu_count(void)
 {
 #if defined(_WIN32)
+    typedef DWORD(WINAPI * FnGetActiveProcessorCount)(WORD);
+    HMODULE Kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (Kernel32 != NULL)
+    {
+        FnGetActiveProcessorCount Fn = (FnGetActiveProcessorCount)(void*)GetProcAddress(Kernel32, "GetActiveProcessorCount");
+        if (Fn != NULL)
+        {
+            const DWORD Active = Fn(ALL_PROCESSOR_GROUPS);
+            if (Active > 0U)
+            {
+                return (size_t)Active;
+            }
+        }
+    }
     SYSTEM_INFO Info;
     GetSystemInfo(&Info);
     return Info.dwNumberOfProcessors > 0U ? (size_t)Info.dwNumberOfProcessors : 1U;

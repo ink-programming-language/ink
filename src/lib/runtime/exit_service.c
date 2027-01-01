@@ -30,9 +30,31 @@ static void (*HostPreDrainFn)(void*) = NULL;
 static void (*HostPostDrainFn)(void*) = NULL;
 static void* HostUserData = NULL;
 
+typedef struct InkLateCleanupEntry
+{
+        struct InkLateCleanupEntry* Next;
+        void (*Fn)(void);
+} InkLateCleanupEntry;
+
+static InkLateCleanupEntry* LateCleanupHead = NULL;
+
 static void atexitDrainCallback(void)
 {
     __ink_exit_service_drain();
+    for (;;)
+    {
+        osLockAcquire(&ExitLock);
+        InkLateCleanupEntry* Entry = LateCleanupHead;
+        if (Entry == NULL)
+        {
+            osLockRelease(&ExitLock);
+            break;
+        }
+        LateCleanupHead = Entry->Next;
+        osLockRelease(&ExitLock);
+        Entry->Fn();
+        free(Entry);
+    }
 }
 
 static void registerAtexitOnce(void)
@@ -41,6 +63,25 @@ static void registerAtexitOnce(void)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
+}
+
+void inkExitRegisterLateCleanup(void (*Fn)(void))
+{
+    if (Fn == NULL)
+    {
+        return;
+    }
+    osCallOnce(&AtexitOnce, registerAtexitOnce);
+    InkLateCleanupEntry* Entry = (InkLateCleanupEntry*)malloc(sizeof(*Entry));
+    if (Entry == NULL)
+    {
+        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+    }
+    osLockAcquire(&ExitLock);
+    Entry->Next = LateCleanupHead;
+    Entry->Fn = Fn;
+    LateCleanupHead = Entry;
+    osLockRelease(&ExitLock);
 }
 
 void __ink_exit_service_set_host_hooks(void (*PreDrainFn)(void*), void (*PostDrainFn)(void*), void* UserData)
@@ -143,6 +184,16 @@ void __ink_exit_service_drain(void)
     HasDrainerThread = false;
     ExitState = INK_EXIT_DRAINED;
     osCondSignalAll(&ExitCond);
+    osLockRelease(&ExitLock);
+}
+
+void __ink_exit_service_reset(void)
+{
+    osLockAcquire(&ExitLock);
+    if (ExitState == INK_EXIT_DRAINED && ExitHead == NULL)
+    {
+        ExitState = INK_EXIT_OPEN;
+    }
     osLockRelease(&ExitLock);
 }
 

@@ -24,9 +24,14 @@ public comptime const TAU_F32: f32 = 6.2831855;
 public comptime const E_F32: f32 = 2.7182817;
 public comptime const FRAC_PI_2_F32: f32 = 1.5707964;
 public comptime const FRAC_PI_4_F32: f32 = 0.7853982;
+public comptime const FRAC_1_PI_F32: f32 = 0.31830987;
+public comptime const FRAC_2_PI_F32: f32 = 0.63661975;
 public comptime const SQRT_2_F32: f32 = 1.4142135;
+public comptime const FRAC_1_SQRT_2_F32: f32 = 0.70710677;
 public comptime const LN_2_F32: f32 = 0.6931472;
 public comptime const LN_10_F32: f32 = 2.3025851;
+public comptime const LOG2_E_F32: f32 = 1.4426950;
+public comptime const LOG10_E_F32: f32 = 0.4342945;
 public comptime const PHI_F32: f32 = 1.6180340;
 
 // ============================================================================
@@ -195,7 +200,18 @@ comptime for (F in (f32, f64)) ${
         public func log2(&const self) -> F { comptime if (F == f32) ${ return rtF32Log2(self); } else ${ return rtF64Log2(self); } }
         public func log10(&const self) -> F { comptime if (F == f32) ${ return rtF32Log10(self); } else ${ return rtF64Log10(self); } }
         public func log1p(&const self) -> F { comptime if (F == f32) ${ return rtF32Log1p(self); } else ${ return rtF64Log1p(self); } }
-        public func log(&const self, base: F) -> F { return self.ln() / base.ln(); }
+        public func log(&const self, base: F) -> F {
+            if (base <= 0.0) {
+                comptime if (F == f32) ${ return f32.NAN; } else ${ return f64.NAN; }
+            }
+            if (base == 2.0) {
+                return self.log2();
+            }
+            if (base == 10.0) {
+                return self.log10();
+            }
+            return self.ln() / base.ln();
+        }
         public func sin(&const self) -> F { comptime if (F == f32) ${ return rtF32Sin(self); } else ${ return rtF64Sin(self); } }
         public func cos(&const self) -> F { comptime if (F == f32) ${ return rtF32Cos(self); } else ${ return rtF64Cos(self); } }
         public func tan(&const self) -> F { comptime if (F == f32) ${ return rtF32Tan(self); } else ${ return rtF64Tan(self); } }
@@ -237,7 +253,7 @@ public func exp(x: f64) -> f64 { return rtF64Exp(x); }
 public func exp2(x: f64) -> f64 { return rtF64Exp2(x); }
 public func expm1(x: f64) -> f64 { return rtF64Expm1(x); }
 public func ln(x: f64) -> f64 { return rtF64Ln(x); }
-public func log(x: f64, base: f64) -> f64 { return rtF64Ln(x) / rtF64Ln(base); }
+public func log(x: f64, base: f64) -> f64 { return x.log(base); }
 public func log2(x: f64) -> f64 { return rtF64Log2(x); }
 public func log10(x: f64) -> f64 { return rtF64Log10(x); }
 public func log1p(x: f64) -> f64 { return rtF64Log1p(x); }
@@ -267,7 +283,14 @@ public func toRadians(deg: f64) -> f64 { return deg * (PI / 180.0); }
 public func toDegrees(rad: f64) -> f64 { return rad * (180.0 / PI); }
 
 public func lerp(a: f64, b: f64, t: f64) -> f64 {
-    return a + (b - a) * t;
+    if ((a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0)) {
+        return t * b + (1.0 - t) * a;
+    }
+    if (t == 1.0) {
+        return b;
+    }
+    const x = a + t * (b - a);
+    return if ((t > 1.0) == (b > a)) (if (b > x) b else x) else (if (b < x) b else x);
 }
 
 public func approxEq(a: f64, b: f64, epsilon: f64 = 1e-9) -> bool {
@@ -351,8 +374,10 @@ public func ipow(base: i64, exp: u32) -> i64 {
         if ((e & 1) != 0) {
             result = result * b;
         }
-        b = b * b;
         e = e >> 1;
+        if (e > 0) {
+            b = b * b;
+        }
     }
     return result;
 }
@@ -365,8 +390,10 @@ public func upow(base: u64, exp: u32) -> u64 {
         if ((e & 1) != 0) {
             result = result * b;
         }
-        b = b * b;
         e = e >> 1;
+        if (e > 0) {
+            b = b * b;
+        }
     }
     return result;
 }

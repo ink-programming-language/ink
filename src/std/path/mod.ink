@@ -291,7 +291,14 @@ public struct Path : Display {
             }
         }
         var sb = StringBuilder.withCapacity(n);
-        sb.writeStr(rootStr);
+        if (isWindowsHost()) {
+            const rb = rootStr.bytes();
+            for (var i: usize = 0; i < rb.len(); i += 1) {
+                sb.pushByte(if (rb[i] == 47) cast[u8](92) else rb[i]);
+            }
+        } else {
+            sb.writeStr(rootStr);
+        }
         const sep = mainSeparatorStr();
         for (var i: usize = 0; i < stack.len(); i += 1) {
             if (i > 0) {
@@ -398,7 +405,16 @@ public struct PathBuf : Display {
 
     public func withFileName(&const self, newName: &const string) -> PathBuf {
         const p = self.parent();
-        if (!p.hasValue() || p.value().isEmpty()) {
+        if (!p.hasValue()) {
+            const root = parsePathRoot(self.raw.bytes());
+            if (root.rootLen > 0) {
+                var out = PathBuf(sliceStrRange(self.raw, 0, root.rootLen));
+                out.push(newName);
+                return out;
+            }
+            return PathBuf(newName);
+        }
+        if (p.value().isEmpty()) {
             return PathBuf(newName);
         }
         return p.value().join(newName);

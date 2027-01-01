@@ -66,7 +66,7 @@ static uint8_t sleepPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
     {
         if (F->TimerHandle != NULL)
         {
-            __ink_timer_unregister(F->TimerHandle);
+            inkTimerUnregister(F->TimerHandle);
             F->TimerHandle = NULL;
         }
         return INK_POLL_CANCELLED;
@@ -87,14 +87,14 @@ static uint8_t sleepPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         {
             return INK_POLL_READY;
         }
-        F->TimerHandle = __ink_timer_register_ns(Ctx->wake_token, F->DeadlineNs);
+        F->TimerHandle = inkTimerRegisterNs(Ctx->wake_token, F->DeadlineNs);
         return INK_POLL_PENDING;
     }
     if (Now >= F->DeadlineNs)
     {
         if (F->TimerHandle != NULL)
         {
-            __ink_timer_unregister(F->TimerHandle);
+            inkTimerUnregister(F->TimerHandle);
             F->TimerHandle = NULL;
         }
         return INK_POLL_READY;
@@ -107,7 +107,7 @@ static void sleepDestroy(void* FrameRaw)
     InkSleepFrame* F = (InkSleepFrame*)FrameRaw;
     if (F->TimerHandle != NULL)
     {
-        __ink_timer_unregister(F->TimerHandle);
+        inkTimerUnregister(F->TimerHandle);
         F->TimerHandle = NULL;
     }
     free(F);
@@ -125,12 +125,6 @@ void __ink_sleep_ns_create(uint64_t Nanoseconds, void** OutFrame, const InkTaskD
     F->DelayNs = Nanoseconds;
     *OutFrame = F;
     *OutDispatch = &SleepDispatch;
-}
-
-void __ink_sleep_create(uint64_t Milliseconds, void** OutFrame, const InkTaskDispatch** OutDispatch)
-{
-    const uint64_t Ns = Milliseconds > UINT64_MAX / INK_NS_PER_MS ? UINT64_MAX : (Milliseconds * INK_NS_PER_MS);
-    __ink_sleep_ns_create(Ns, OutFrame, OutDispatch);
 }
 
 void __ink_sleep_until_ns_create(uint64_t DeadlineNs, void** OutFrame, const InkTaskDispatch** OutDispatch)
@@ -171,7 +165,7 @@ static void timeoutCleanupChildAndResult(InkTimeoutFrame* F)
 {
     if (F->TimerHandle != NULL)
     {
-        __ink_timer_unregister(F->TimerHandle);
+        inkTimerUnregister(F->TimerHandle);
         F->TimerHandle = NULL;
     }
     if (F->ChildFrame != NULL && F->ChildDispatch != NULL)
@@ -191,7 +185,7 @@ static uint8_t timeoutPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
     {
         if (F->TimerHandle != NULL)
         {
-            __ink_timer_unregister(F->TimerHandle);
+            inkTimerUnregister(F->TimerHandle);
             F->TimerHandle = NULL;
         }
         if (!F->ChildStarted || F->ChildDone)
@@ -237,7 +231,7 @@ static uint8_t timeoutPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
             F->ChildSucceeded = 1U;
             if (F->TimerHandle != NULL)
             {
-                __ink_timer_unregister(F->TimerHandle);
+                inkTimerUnregister(F->TimerHandle);
                 F->TimerHandle = NULL;
             }
             if (Out != NULL)
@@ -263,13 +257,13 @@ static uint8_t timeoutPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         F->TimedOutWon = 1U;
         if (F->TimerHandle != NULL)
         {
-            __ink_timer_unregister(F->TimerHandle);
+            inkTimerUnregister(F->TimerHandle);
             F->TimerHandle = NULL;
         }
     }
     else if (!F->TimedOutWon && F->TimerHandle == NULL)
     {
-        F->TimerHandle = __ink_timer_register_ns(Ctx->wake_token, F->DeadlineNs);
+        F->TimerHandle = inkTimerRegisterNs(Ctx->wake_token, F->DeadlineNs);
     }
 
     if (F->TimedOutWon)
@@ -320,10 +314,4 @@ void __ink_timeout_ns_create(void* Frame, const InkTaskDispatch* Dispatch, uint6
     F->ResultDrop = ResultDrop;
     *OutFrame = F;
     *OutDispatch = &TimeoutDispatch;
-}
-
-void __ink_timeout_create(void* Frame, const InkTaskDispatch* Dispatch, uint64_t Milliseconds, size_t ResultSize, size_t ResultAlign, void (*ResultDrop)(void*), void** OutFrame, const InkTaskDispatch** OutDispatch)
-{
-    const uint64_t Ns = Milliseconds > UINT64_MAX / INK_NS_PER_MS ? UINT64_MAX : (Milliseconds * INK_NS_PER_MS);
-    __ink_timeout_ns_create(Frame, Dispatch, Ns, ResultSize, ResultAlign, ResultDrop, OutFrame, OutDispatch);
 }

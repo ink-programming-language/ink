@@ -2945,4 +2945,228 @@ public func main() -> i32 {
 }
 )INK");
     }
+
+    // Verify end-to-end native execution of all std/runtime audit fixes and new P2 features (collection iterators, AsyncTcpStream.intoSplit, Iter.flatMap, AsyncChannel close wakeup, MutexGuard move-assign, NaN/overflow/formatting/JSON/path/time/unicode fixes).
+    TEST_F(Stage6SysrootFixture, StdAuditP0P1P2RegressionSuite)
+    {
+        checkNativePackages({"std.platform", "std.collections", "std.algo", "std.hash", "std.math", "std.rand", "std.unicode", "std.fmt", "std.io", "std.time", "std.path", "std.env", "std.ffi", "std.concurrency", "std.task", "std.iter", "std.net", "std.encoding", "std.test"}, 97, R"INK(
+from std.platform import Arch, Platform, arch, isWindowsHost, osPlatform;
+from std.collections import BTreeMap, BTreeSet, BinaryHeap, BitSet, Deque, List, Map;
+from std.algo import binarySearch as algoBinarySearch;
+from std.hash import hashValueKeyed;
+from std.math import ipow, lerp, log;
+from std.rand import Pcg64, rangeF64;
+from std.unicode import isAlphabetic, toLowercaseChar, toUppercase, toUppercaseChar;
+from std.fmt import format;
+from std.io import IoErrorKind;
+from std.time import DateTime, Duration;
+from std.path import Path, PathBuf;
+from std.env import homeDir;
+from std.ffi import CString;
+from std.concurrency import Mutex;
+from std.task import PollEventRead, PollEventWrite, Task, join, run;
+from std.task.channel import asyncChannel, asyncOneshot;
+from std.iter import Iter, iterRange;
+from std.net import AsyncTcpListener, AsyncTcpStream, Shutdown, SocketAddr, TcpStream;
+from std.encoding.json import fromJsonString, parse as parseJson;
+from std.test import assertEq;
+
+private struct OptConfig {
+    public var name: string;
+    public var port: optional[i32];
+}
+
+private async func testAsyncChannelCloseNoDeadlock() -> Task[bool] {
+    var (tx, rx) = asyncChannel[i32](1);
+    _ = &rx;
+    if (!tx.trySend(1)) { return false; }
+    var sendTask = tx.send(2);
+    // Drop the last sender while sendTask is waiting on a full channel; it must wake up and return false instead of deadlocking.
+    tx.close();
+    const ok = await move(sendTask);
+    if (ok) { return false; }
+
+    var (otx, orx) = asyncOneshot[i32]();
+    {
+        var coldRecv = move(orx).recv();
+        _ = &coldRecv;
+    }
+    // Cold-dropping the recv task must have closed the oneshot so send returns false.
+    if (move(otx).send(42)) { return false; }
+    return true;
+}
+
+private async func testFullDuplexSplitTcp() -> Task[bool] {
+    var lRes = AsyncTcpListener.bind(SocketAddr.v4(127, 0, 0, 1, 0));
+    if (lRes.isErr()) { return false; }
+    var listener = lRes.take();
+    const addr = listener.localAddr();
+
+    var (accRes, cliRes) = await join(listener.accept(), AsyncTcpStream.connect(addr));
+    if (accRes.isErr() || cliRes.isErr()) { return false; }
+    var (srv, _) = accRes.take();
+    var cli = cliRes.take();
+
+    var (srvRd, srvWr) = move(srv).intoSplit();
+    var (cliRd, cliWr) = move(cli).intoSplit();
+
+    const msgA: string = "from-client";
+    const msgB: string = "from-server";
+    var bufA: array[u8, 32] = [0; 32];
+    var bufB: array[u8, 32] = [0; 32];
+    const sliceA: mut_slice[u8] = bufA;
+    const sliceB: mut_slice[u8] = bufB;
+
+    var (w1, w2, r1, r2) = await join(cliWr.writeAll(msgA.bytes()), srvWr.writeAll(msgB.bytes()), srvRd.read(sliceA), cliRd.read(sliceB));
+    if (w1.isErr() || w2.isErr() || r1.isErr() || r2.isErr()) { return false; }
+    if (r1.value() != msgA.len() || r2.value() != msgB.len()) { return false; }
+    _ = cliWr.shutdown(Shutdown.Write);
+    _ = srvWr.shutdown(Shutdown.Write);
+    return true;
+}
+
+public func main() -> i32 {
+    // 1. List.extendFromSlice self-aliasing safety.
+    var nums = List[i32]();
+    nums.push(1);
+    nums.push(2);
+    nums.push(3);
+    nums.extendFromSlice(nums.asSlice());
+    assertEq(nums.len(), cast[usize](6));
+    assertEq(nums[3], cast[i32](1));
+    assertEq(nums[5], cast[i32](3));
+
+    // 2. BTreeMap / binarySearch NaN safety.
+    var ftree = BTreeMap[f64, i32]();
+    _ = ftree.insert(1.0, 10);
+    _ = ftree.insert(2.0, 20);
+    if (ftree.get(f64.NAN) != nullptr) { return 1; }
+    if (ftree.remove(f64.NAN).hasValue()) { return 2; }
+    assertEq(ftree.len(), cast[usize](2));
+    var fsliceData: array[f64, 3] = [1.0, 2.0, 3.0];
+    const fslice: slice[f64] = fsliceData;
+    if (fslice.binarySearch(f64.NAN).isOk()) { return 3; }
+    if (algoBinarySearch[f64](fslice, f64.NAN).isOk()) { return 4; }
+
+    // 3. Collection iterators on Deque, BinaryHeap, BTreeMap, BTreeSet, BitSet.
+    var dq = Deque[i32]();
+    dq.pushBack(10);
+    dq.pushBack(20);
+    dq.pushFront(5);
+    var dqSum: i32 = 0;
+    for (x in dq) { dqSum += x; }
+    assertEq(dqSum, cast[i32](35));
+
+    var heap = BinaryHeap[i32]();
+    heap.push(3);
+    heap.push(7);
+    heap.push(5);
+    var heapSum: i32 = 0;
+    for (x in heap) { heapSum += x; }
+    assertEq(heapSum, cast[i32](15));
+
+    var btm = BTreeMap[i32, i32]();
+    _ = btm.insert(3, 30);
+    _ = btm.insert(1, 10);
+    _ = btm.insert(2, 20);
+    var prevKey: i32 = 0;
+    var btmValSum: i32 = 0;
+    for (entry in btm) {
+        const (k, v) = entry;
+        if (k <= prevKey) { return 5; }
+        prevKey = k;
+        btmValSum += v;
+    }
+    assertEq(btmValSum, cast[i32](60));
+
+    var bts = BTreeSet[i32]();
+    _ = bts.insert(9);
+    _ = bts.insert(4);
+    _ = bts.insert(7);
+    var btsSum: i32 = 0;
+    for (x in bts) { btsSum += x; }
+    assertEq(btsSum, cast[i32](20));
+
+    var bs = BitSet.withBits(128);
+    bs.set(3);
+    bs.set(65);
+    var bsSum: usize = 0;
+    for (bit in bs) { bsSum += bit; }
+    assertEq(bsSum, cast[usize](68));
+
+    // 4. hashValueKeyed process stability + rand infinite bounds termination.
+    const hKey: string = "stable";
+    assertEq(hashValueKeyed(hKey), hashValueKeyed(hKey));
+    var rng = Pcg64.fromSeed(7);
+    const infLow = rangeF64(rng, -f64.INF, 1.0);
+    const infHigh = rangeF64(rng, 0.0, f64.INF);
+    assertEq(infLow == -f64.INF, true);
+    assertEq(infHigh == 0.0, true);
+
+    // 5. Unicode, math, fmt, time, path, json, iter.flatMap, platform, ffi, env.
+    assertEq(toLowercaseChar(char.fromU32(0x0130).value()), 'i');
+    assertEq(toUppercaseChar(char.fromU32(0x0131).value()), 'I');
+    assertEq(toUppercase("ß"), "SS");
+    assertEq(isAlphabetic(char.fromU32(0xD7A4).value()), false);
+
+    assertEq(ipow(i64.MAX, 1), i64.MAX);
+    assertEq(lerp(-1e308, 1e308, 0.0) == -1e308, true);
+    assertEq(log(10.0, 0.0).isNan(), true);
+
+    assertEq(format("{:06}", -f64.INF), "  -inf");
+    assertEq(format("{:06}", f64.NAN), "   NaN");
+    assertEq(format("{:06}", "hi"), "hi    ");
+
+    assertEq(Duration.MAX.mul(2) == Duration.MAX, true);
+    assertEq(DateTime.parseRfc3339("2026-01-01T12:00:60Z").isErr(), true);
+
+    if (isWindowsHost()) {
+        assertEq(Path("C:/a/b").normalize().toString(), "C:\\a\\b");
+    }
+    assertEq(PathBuf("/").withFileName("foo").toString(), "/foo");
+
+    var bigNegRes = parseJson("-9223372036854775809");
+    if (bigNegRes.isErr() || bigNegRes.value().asI64().hasValue()) { return 6; }
+    var cfgRes = fromJsonString[OptConfig]("{\"name\":\"ink\"}");
+    if (cfgRes.isErr() || cfgRes.value().name != "ink" || cfgRes.value().port.hasValue()) { return 7; }
+
+    const flatList = iterRange(1, 4).flatMap[i64](lambda(x: i64) -> Iter[i64] {
+        return iterRange(0, x);
+    }).collectList();
+    // [0, 0, 1, 0, 1, 2] -> len 6, sum 4
+    assertEq(flatList.len(), cast[usize](6));
+
+    assertEq(osPlatform() != Platform.Unknown, true);
+    assertEq(arch() != Arch.Unknown, true);
+    _ = homeDir();
+    var cstrRes = CString.fromString("hello");
+    if (cstrRes.isErr()) { return 8; }
+    var backStr = cstrRes.take().toString();
+    if (backStr.isErr() || backStr.value() != "hello") { return 9; }
+
+    // 6. MutexGuard immediate unlock on move-assignment.
+    var m1 = Mutex[i32](1);
+    var m2 = Mutex[i32](2);
+    {
+        var g1 = m1.lock();
+        var g2 = m2.lock();
+        g1 = move(g2);
+        // m1 must already be unlocked right now (no re-entrancy trap).
+        var g1Again = m1.tryLock();
+        assertEq(g1Again.hasValue(), true);
+    }
+
+    // 7. Net zero-timeout rejection, leading-zero port rejection, PollEvent exports, and full-duplex AsyncTcpStream.intoSplit.
+    assertEq(PollEventRead, cast[u32](1));
+    assertEq(PollEventWrite, cast[u32](2));
+    if (SocketAddr.parse("127.0.0.1:0080").hasValue()) { return 10; }
+    var zeroConn = TcpStream.connectTimeout(SocketAddr.v4(127, 0, 0, 1, 1), Duration.ZERO);
+    if (!zeroConn.isErr() || zeroConn.error().kind != IoErrorKind.InvalidInput) { return 11; }
+
+    if (!run[bool](testAsyncChannelCloseNoDeadlock())) { return 12; }
+    if (!run[bool](testFullDuplexSplitTcp())) { return 13; }
+    return 97;
+}
+)INK");
+    }
 } // namespace ink::toolchain::test

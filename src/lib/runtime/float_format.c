@@ -546,6 +546,10 @@ static void formatIeeeFloat(InkString* Out, bool Negative, uint32_t RawExp, uint
 
 void __ink_f32_to_string(InkString* Out, float Value)
 {
+    if (Out == NULL)
+    {
+        return;
+    }
     uint32_t Bits = 0U;
     memcpy(&Bits, &Value, sizeof(Bits));
     const uint32_t AbsBits = Bits & 0x7FFFFFFFU;
@@ -556,6 +560,10 @@ void __ink_f32_to_string(InkString* Out, float Value)
 
 void __ink_f64_to_string(InkString* Out, double Value)
 {
+    if (Out == NULL)
+    {
+        return;
+    }
     uint64_t Bits = 0U;
     memcpy(&Bits, &Value, sizeof(Bits));
     const uint64_t AbsBits = Bits & 0x7FFFFFFFFFFFFFFFULL;
@@ -744,10 +752,28 @@ static void formatF64FixedString(InkString* Out, double Value, size_t Precision)
     }
 
     // Number of significant decimal digits from LeadExp down to -Precision inclusive.
-    const size_t SigDigits = LeadExp >= 0 ? ((size_t)LeadExp + 1U + Precision) : (Precision - (size_t)(-LeadExp - 1));
-    if (SigDigits > INK_STRING_STATIC_TAG - 16U)
+    size_t SigDigits = 0U;
+    if (LeadExp >= 0)
     {
-        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        const size_t Prefix = (size_t)LeadExp + 1U;
+        if (Prefix > INK_STRING_STATIC_TAG - 16U || Precision > INK_STRING_STATIC_TAG - 16U - Prefix)
+        {
+            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        }
+        SigDigits = Prefix + Precision;
+    }
+    else
+    {
+        const size_t NegLead = (size_t)(-LeadExp - 1);
+        if (Precision < NegLead)
+        {
+            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        }
+        SigDigits = Precision - NegLead;
+        if (SigDigits > INK_STRING_STATIC_TAG - 16U)
+        {
+            __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+        }
     }
 
     // An exact IEEE-754 f64 never has more than ~1100 non-zero significant decimal digits before remainder becomes 0.
@@ -855,7 +881,7 @@ size_t __ink_f64_to_fixed_buf(double Value, size_t Precision, uint8_t* OutBuf, s
 {
     InkString Tmp = {NULL, 0U};
     formatF64FixedString(&Tmp, Value, Precision);
-    const size_t Len = Tmp.tagged_len & ~(((size_t)1U) << (sizeof(size_t) * 8U - 1U));
+    const size_t Len = Tmp.tagged_len & ~INK_STRING_STATIC_TAG;
     if (OutBuf != NULL && OutCap > 0U && Len > 0U && Tmp.ptr != NULL)
     {
         const size_t CopyLen = Len < OutCap ? Len : OutCap;

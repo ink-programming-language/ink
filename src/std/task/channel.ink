@@ -213,6 +213,15 @@ private async func recvFromState(st: Arc[AsyncChanState[T]]) -> Task[optional[T]
     }
 }
 
+private async func immediateFalseTask() -> Task[bool] {
+    return false;
+}
+
+template[T: type] where (isMovable(T))
+private async func immediateNoneTask() -> Task[optional[T]] {
+    return optional[T]();
+}
+
 template[T: type] where (isMovable(T))
 public struct AsyncSender {
     private var state: Arc[AsyncChanState[T]];
@@ -230,7 +239,8 @@ public struct AsyncSender {
         self.active = false;
         if (self.state.strongCount() > 0) {
             const s: &const AsyncChanState[T] = self.state.get();
-            var toWake = List[CompletionSource[DeferAction]]();
+            var recvToWake = List[CompletionSource[DeferAction]]();
+            var sendToWake = List[CompletionSource[DeferAction]]();
             {
                 var g = s.mtx.lock();
                 _ = &g;
@@ -238,11 +248,13 @@ public struct AsyncSender {
                     s.senderCount -= 1;
                     if (s.senderCount == 0) {
                         s.closed = true;
-                        toWake = s.recvWaiters.drainAll();
+                        recvToWake = s.recvWaiters.drainAll();
+                        sendToWake = s.sendWaiters.drainAll();
                     }
                 }
             }
-            wakeAllChanWaiters(toWake);
+            wakeAllChanWaiters(recvToWake);
+            wakeAllChanWaiters(sendToWake);
         }
     }
 
@@ -264,6 +276,9 @@ public struct AsyncSender {
     }
 
     public func send(&const self, value: T) -> Task[bool] {
+        if (!self.active) {
+            return immediateFalseTask();
+        }
         return sendToState[T](self.state.clone(), move(value));
     }
 
@@ -286,6 +301,11 @@ public struct AsyncSender {
     }
 
     public func clone(&const self) -> Self {
+        if (!self.active) {
+            var dead = Self(self.state.clone());
+            dead.active = false;
+            return dead;
+        }
         const s: &const AsyncChanState[T] = self.state.get();
         {
             var g = s.mtx.lock();
@@ -348,7 +368,8 @@ public struct AsyncReceiver {
         self.active = false;
         if (self.state.strongCount() > 0) {
             const s: &const AsyncChanState[T] = self.state.get();
-            var toWake = List[CompletionSource[DeferAction]]();
+            var sendToWake = List[CompletionSource[DeferAction]]();
+            var recvToWake = List[CompletionSource[DeferAction]]();
             {
                 var g = s.mtx.lock();
                 _ = &g;
@@ -356,11 +377,13 @@ public struct AsyncReceiver {
                     s.receiverCount -= 1;
                     if (s.receiverCount == 0) {
                         s.closed = true;
-                        toWake = s.sendWaiters.drainAll();
+                        sendToWake = s.sendWaiters.drainAll();
+                        recvToWake = s.recvWaiters.drainAll();
                     }
                 }
             }
-            wakeAllChanWaiters(toWake);
+            wakeAllChanWaiters(sendToWake);
+            wakeAllChanWaiters(recvToWake);
         }
     }
 
@@ -382,10 +405,18 @@ public struct AsyncReceiver {
     }
 
     public func recv(&const self) -> Task[optional[T]] {
+        if (!self.active) {
+            return immediateNoneTask[T]();
+        }
         return recvFromState[T](self.state.clone());
     }
 
     public func clone(&const self) -> Self {
+        if (!self.active) {
+            var dead = Self(self.state.clone());
+            dead.active = false;
+            return dead;
+        }
         const s: &const AsyncChanState[T] = self.state.get();
         {
             var g = s.mtx.lock();
@@ -542,6 +573,7 @@ template[T: type] where (isMovable(T))
 #[noncopyable]
 public struct AsyncOneshotReceiver {
     private var state: Arc[AsyncOneshotState[T]];
+    #[mutable]
     private var active: bool;
 
     private func __construct__(&self, state: Arc[AsyncOneshotState[T]]) -> void {
@@ -579,9 +611,18 @@ public struct AsyncOneshotReceiver {
 
     public func recv(self) -> Task[optional[T]] {
         var owned = move(self);
-        owned.active = false;
-        const st = owned.state.clone();
-        return fromCallback[optional[T]](lambda[st = move(st)](src: CompletionSource[optional[T]]) -> func() -> void {
+        if (!owned.active) {
+            return fromCallback[optional[T]](lambda(src: CompletionSource[optional[T]]) -> func() -> void {
+                _ = src.complete(optional[T]());
+                return lambda[src = move(src)]() -> void {
+                    src.confirmStopped();
+                };
+            });
+        }
+        // Keep owned receiver alive inside the start closure so dropping the Task unpolled still closes the channel.
+        return fromCallback[optional[T]](lambda[owned = move(owned)](src: CompletionSource[optional[T]]) -> func() -> void {
+            owned.active = false;
+            const st = owned.state.clone();
             const s: &const AsyncOneshotState[T] = st.get();
             var immediate = false;
             var immVal = optional[T]();
@@ -603,7 +644,7 @@ public struct AsyncOneshotReceiver {
                     src.confirmStopped();
                 };
             }
-            return lambda[st = st.clone(), src = move(src)]() -> void {
+            return lambda[st = move(st), src = move(src)]() -> void {
                 const sh: &const AsyncOneshotState[T] = st.get();
                 {
                     var g = sh.mtx.lock();

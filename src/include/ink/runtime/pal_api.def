@@ -8,12 +8,11 @@
 #define INK_PAL_API_NORETURN_DEFAULT 1
 #endif
 
-// Low-level memory and C string primitives.
+// Low-level memory primitives.
 INK_PAL_API(void, __ink_mem_copy, (void* dst, const void* src, size_t len))
 INK_PAL_API(void, __ink_mem_move, (void* dst, const void* src, size_t len))
 INK_PAL_API(void, __ink_mem_set, (void* dst, uint8_t value, size_t len))
 INK_PAL_API(int32_t, __ink_mem_cmp, (const void* a, const void* b, size_t len))
-INK_PAL_API(size_t, __ink_cstr_len, (const uint8_t* ptr))
 
 // Exact fixed-point floating-point decimal formatting.
 INK_PAL_API(size_t, __ink_f64_to_fixed_buf, (double value, size_t precision, uint8_t* out_buf, size_t out_cap))
@@ -76,9 +75,6 @@ INK_PAL_API(int32_t, __ink_env_current_dir, (uint8_t* out_buf, size_t out_cap, s
 INK_PAL_API(int32_t, __ink_env_set_current_dir, (const uint8_t* path_ptr, size_t path_len, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_env_current_exe, (uint8_t* out_buf, size_t out_cap, size_t* out_len, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_env_temp_dir, (uint8_t* out_buf, size_t out_cap, size_t* out_len, int32_t* out_err))
-INK_PAL_API(int32_t, __ink_env_home_dir, (uint8_t* out_buf, size_t out_cap, size_t* out_len))
-INK_PAL_API(uint32_t, __ink_os_platform_id, (void))
-INK_PAL_API(uint32_t, __ink_os_arch_id, (void))
 INK_PAL_API(size_t, __ink_os_cpu_count, (void))
 INK_PAL_API(uint32_t, __ink_proc_pid, (void))
 INK_PAL_API_NORETURN(void, __ink_proc_exit, (int32_t code))
@@ -113,6 +109,7 @@ INK_PAL_API(bool, __ink_condvar_wait_ms, (void* cv, void* raw_mutex, uint64_t mi
 INK_PAL_API(void, __ink_condvar_notify_one, (void* cv))
 INK_PAL_API(void, __ink_condvar_notify_all, (void* cv))
 INK_PAL_API(uint64_t, __ink_tls_create, (void))
+INK_PAL_API(uint64_t, __ink_tls_create_with_dtor, (void (*dtor)(void*)))
 INK_PAL_API(void, __ink_tls_destroy, (uint64_t key))
 INK_PAL_API(void*, __ink_tls_get, (uint64_t key))
 INK_PAL_API(void, __ink_tls_set, (uint64_t key, void* value))
@@ -136,7 +133,6 @@ INK_PAL_API(int64_t, __ink_net_udp_bind, (const uint8_t* ip_bytes, uint8_t is_v6
 INK_PAL_API(ptrdiff_t, __ink_net_udp_send_to, (int64_t sock, const uint8_t* buf, size_t len, const uint8_t* ip_bytes, uint8_t is_v6, uint16_t port, int32_t* out_err))
 INK_PAL_API(ptrdiff_t, __ink_net_udp_recv_from, (int64_t sock, uint8_t* buf, size_t len, uint8_t* out_ip, uint8_t* out_is_v6, uint16_t* out_port, int32_t* out_err))
 INK_PAL_API(int32_t, __ink_net_resolve_host, (const uint8_t* host_ptr, size_t host_len, uint16_t port, uint8_t* out_ips, uint8_t* out_is_v6s, uint16_t* out_ports, size_t max_addrs, size_t* out_count, int32_t* out_err))
-INK_PAL_API(int32_t, __ink_net_poll_once, (int64_t sock, uint32_t events, int32_t timeout_ms, uint32_t* out_revents, int32_t* out_err))
 
 // Libm floating-point math (table-driven from math_ops.def) and locale-independent float parsing.
 #define INK_MATH_UNARY(Name, F32Fn, F64Fn) INK_PAL_API(float, __ink_f32_##Name, (float x))
@@ -158,9 +154,8 @@ INK_PAL_API(int32_t, __ink_net_poll_once, (int64_t sock, uint32_t events, int32_
 INK_PAL_API(bool, __ink_parse_f32, (const uint8_t* ptr, size_t len, float* out_val))
 INK_PAL_API(bool, __ink_parse_f64, (const uint8_t* ptr, size_t len, double* out_val))
 
-// OS cryptographic randomness and process hash seed.
+// OS cryptographic randomness.
 INK_PAL_API(bool, __ink_rand_os_bytes, (uint8_t* buf, size_t len))
-INK_PAL_API(uint64_t, __ink_rand_seed_u64, (void))
 
 // Dynamic libraries.
 INK_PAL_API(void*, __ink_dylib_open, (const uint8_t* path_ptr, size_t path_len, int32_t* out_err))

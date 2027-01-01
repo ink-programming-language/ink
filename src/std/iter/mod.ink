@@ -133,6 +133,17 @@ private struct IterStep {
     }
 }
 
+template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+#[noncopyable, nonmovable]
+private struct FlatMapState {
+    #[mutable]
+    public var current: optional[Iter[U]];
+
+    public func __construct__(&self) -> void {
+        self.current = optional[Iter[U]]();
+    }
+}
+
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 #[noncopyable]
 public struct Iter {
@@ -383,6 +394,28 @@ public struct Iter {
                 f(item.value());
             }
             return item;
+        });
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func flatMap(self, f: func(T) -> Iter[U]) -> Iter[U] {
+        const src = self.step.clone();
+        const inner = Rc[FlatMapState[U]].make();
+        return Iter[U](lambda[src = move(src), f = move(f), inner = move(inner)]() -> optional[U] {
+            while (true) {
+                if (inner.get().current.hasValue()) {
+                    var nextVal = inner.get().current.asMutPtr()->next();
+                    if (nextVal.hasValue()) {
+                        return nextVal;
+                    }
+                    inner.get().current = optional[Iter[U]]();
+                }
+                var outerItem = src.get().call();
+                if (!outerItem.hasValue()) {
+                    return optional[U]();
+                }
+                inner.get().current = optional[Iter[U]](f(outerItem.take()));
+            }
         });
     }
 

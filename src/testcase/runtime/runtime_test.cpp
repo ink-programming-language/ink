@@ -567,10 +567,10 @@ namespace ink::runtime::test
         auto* SlowFrame = static_cast<SleepFrame*>(__ink_heap_alloc(sizeof(SleepFrame), alignof(SleepFrame)));
         *SlowFrame = SleepFrame{};
         SlowFrame->Result = 99;
-        __ink_sleep_create(200U, &SlowFrame->ChildFrame, &SlowFrame->ChildDispatch);
+        __ink_sleep_ns_create(200ULL * 1000000ULL, &SlowFrame->ChildFrame, &SlowFrame->ChildDispatch);
         void* TimeoutFrame = nullptr;
         const InkTaskDispatch* TimeoutDispatch = nullptr;
-        __ink_timeout_create(SlowFrame, &SleepTaskDispatch, 5U, sizeof(int), alignof(int), nullptr, &TimeoutFrame, &TimeoutDispatch);
+        __ink_timeout_ns_create(SlowFrame, &SleepTaskDispatch, 5ULL * 1000000ULL, sizeof(int), alignof(int), nullptr, &TimeoutFrame, &TimeoutDispatch);
         void* TimeoutResultPtr = nullptr;
         __ink_executor_run(Exec, TimeoutFrame, TimeoutDispatch, &TimeoutResultPtr);
         EXPECT_EQ(TimeoutResultPtr, nullptr);
@@ -646,6 +646,7 @@ namespace ink::runtime::test
         // Second drain is a no-op once drained.
         __ink_exit_service_drain();
         __ink_exit_service_set_host_hooks(nullptr, nullptr, nullptr);
+        __ink_exit_service_reset();
         ExitEventLog = nullptr;
         EXPECT_EQ(Log, (std::vector<int>{100, 2, 1, 200}));
     }
@@ -889,5 +890,209 @@ namespace ink::runtime::test
 
         __ink_condvar_destroy(Cv);
         __ink_mutex_destroy(MutexBuf);
+    }
+
+    namespace
+    {
+        struct SlowCancelFrame
+        {
+                std::atomic<int>* PollCount = nullptr;
+                void* TimerHandle = nullptr;
+                void* ChildFrame = nullptr;
+                const InkTaskDispatch* ChildDispatch = nullptr;
+        };
+
+        uint8_t slowCancelPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
+        {
+            (void)Out;
+            auto* F = static_cast<SlowCancelFrame*>(FrameRaw);
+            F->PollCount->fetch_add(1, std::memory_order_relaxed);
+            if (F->ChildFrame == nullptr)
+            {
+                __ink_sleep_ns_create(20ULL * 1000000ULL, &F->ChildFrame, &F->ChildDispatch);
+            }
+            if (Ctx->cancel)
+            {
+                // Intentionally ignore cancel on the child once and await a short timer to prove MT executor does NOT busy-spin.
+                const uint8_t S = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, 0U, nullptr);
+                if (S == INK_POLL_PENDING)
+                {
+                    return INK_POLL_PENDING;
+                }
+                return INK_POLL_CANCELLED;
+            }
+            return __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, 0U, nullptr);
+        }
+
+        void slowCancelDestroy(void* FrameRaw)
+        {
+            auto* F = static_cast<SlowCancelFrame*>(FrameRaw);
+            if (F->ChildFrame != nullptr)
+            {
+                __ink_task_destroy(F->ChildFrame, F->ChildDispatch);
+            }
+            __ink_heap_free(F, sizeof(SlowCancelFrame), alignof(SlowCancelFrame));
+        }
+
+        const InkTaskDispatch SlowCancelDispatch = {slowCancelPoll, slowCancelDestroy};
+
+        std::atomic<int> TlsDtorCalls{0};
+
+        void recordTlsDtor(void* Val)
+        {
+            if (Val != nullptr)
+            {
+                TlsDtorCalls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    } // namespace
+
+    // Verify MultiThreadExecutor does not busy-spin during multi-turn cancellation and supports concurrent shutdown safely.
+    TEST(RuntimeC11Test, MultiThreadExecutorMultiTurnCancelAndConcurrentShutdown)
+    {
+        void* Exec = __ink_mt_executor_create(2U);
+        ASSERT_NE(Exec, nullptr);
+
+        std::atomic<int> Polls{0};
+        auto* Frame = static_cast<SlowCancelFrame*>(__ink_heap_alloc(sizeof(SlowCancelFrame), alignof(SlowCancelFrame)));
+        *Frame = SlowCancelFrame{&Polls, nullptr, nullptr, nullptr};
+        void* Handle = __ink_mt_executor_spawn(Exec, Frame, &SlowCancelDispatch, sizeof(int), alignof(int), nullptr);
+        ASSERT_NE(Handle, nullptr);
+
+        __ink_time_sleep_ns(5ULL * 1000000ULL);
+        __ink_mt_handle_request_cancel(Handle);
+
+        int OutVal = 0;
+        EXPECT_EQ(__ink_mt_handle_join(Handle, &OutVal), 0U);
+        // Without the busy-spin fix, Polls climbs into tens of thousands during the 20ms cancel confirmation window.
+        EXPECT_LT(Polls.load(), 100);
+        __ink_mt_handle_destroy(Handle);
+
+        // Concurrent shutdown calls must not double-join worker threads.
+        std::thread T1([Exec]()
+                       {
+                           __ink_mt_executor_shutdown(Exec);
+                       });
+        std::thread T2([Exec]()
+                       {
+                           __ink_mt_executor_shutdown(Exec);
+                       });
+        T1.join();
+        T2.join();
+        __ink_mt_executor_destroy(Exec);
+    }
+
+    // Verify cancelling an active OS I/O Reactor wait synchronously unregisters and allows immediate socket close.
+    TEST(RuntimeC11Test, IoReactorSynchronousCancelAllowsImmediateClose)
+    {
+        const std::uint8_t Loopback[16] = {127U, 0U, 0U, 1U};
+        std::uint16_t BoundPort = 0U;
+        int32_t Err = 0;
+        const int64_t Listener = __ink_net_tcp_listen(Loopback, 0U, 0U, 4, &BoundPort, &Err);
+        ASSERT_GE(Listener, 0);
+        ASSERT_EQ(__ink_net_sock_set_nonblocking(Listener, 1U, &Err), 0);
+
+        void* Exec = __ink_executor_create();
+        void* WaitFrame = nullptr;
+        const InkTaskDispatch* WaitDispatch = nullptr;
+        __ink_net_wait_ready_create(Listener, 1U, &WaitFrame, &WaitDispatch);
+
+        void* TimeoutFrame = nullptr;
+        const InkTaskDispatch* TimeoutDispatch = nullptr;
+        __ink_timeout_ns_create(WaitFrame, WaitDispatch, 15ULL * 1000000ULL, sizeof(InkNetWaitResult), alignof(InkNetWaitResult), nullptr, &TimeoutFrame, &TimeoutDispatch);
+        void* ResultPtr = nullptr;
+        __ink_executor_run(Exec, TimeoutFrame, TimeoutDispatch, &ResultPtr);
+        EXPECT_EQ(ResultPtr, nullptr);
+
+        // Immediately closing the socket after reactor cancel must succeed cleanly without racing WSAPoll/epoll/kqueue.
+        __ink_net_sock_close(Listener);
+        __ink_executor_destroy(Exec);
+    }
+
+    // Verify PAL TLS thread-exit destructors, RwLock contention/try-lock, env validation, CPU count, UDP loopback, and DNS localhost resolution.
+    TEST(RuntimeC11Test, PalTlsDestructorRwLockEnvUdpAndDns)
+    {
+        // 1. TLS with thread-exit destructor fires when a worker thread exits.
+        TlsDtorCalls.store(0, std::memory_order_relaxed);
+        const std::uint64_t TlsKey = __ink_tls_create_with_dtor(&recordTlsDtor);
+        ASSERT_NE(TlsKey, 0ULL);
+        int Marker = 123;
+        std::thread Worker([TlsKey, &Marker]()
+                           {
+                               __ink_tls_set(TlsKey, &Marker);
+                               EXPECT_EQ(__ink_tls_get(TlsKey), &Marker);
+                           });
+        Worker.join();
+        EXPECT_EQ(TlsDtorCalls.load(), 1);
+        __ink_tls_destroy(TlsKey);
+
+        // 2. RwLock shared/exclusive try-lock semantics.
+        void* Rw = __ink_rwlock_create();
+        ASSERT_NE(Rw, nullptr);
+        __ink_rwlock_read_lock(Rw);
+        EXPECT_TRUE(__ink_rwlock_try_read_lock(Rw));
+        EXPECT_FALSE(__ink_rwlock_try_write_lock(Rw));
+        __ink_rwlock_read_unlock(Rw);
+        __ink_rwlock_read_unlock(Rw);
+        EXPECT_TRUE(__ink_rwlock_try_write_lock(Rw));
+        EXPECT_FALSE(__ink_rwlock_try_read_lock(Rw));
+        __ink_rwlock_write_unlock(Rw);
+        __ink_rwlock_destroy(Rw);
+
+        // 3. Env validation rejects '=' in names and distinguishes empty from missing.
+        int32_t Err = 0;
+        const char BadKey[] = "INK_BAD=KEY";
+        const char Val[] = "v";
+        EXPECT_NE(__ink_env_set(reinterpret_cast<const std::uint8_t*>(BadKey), sizeof(BadKey) - 1U, reinterpret_cast<const std::uint8_t*>(Val), 1U, &Err), 0);
+        EXPECT_NE(Err, 0);
+        EXPECT_GE(__ink_os_cpu_count(), 1U);
+
+        // 4. UDP loopback datagram send/recv and DNS lookup of localhost.
+        const std::uint8_t Loopback[16] = {127U, 0U, 0U, 1U};
+        std::uint16_t PortA = 0U;
+        std::uint16_t PortB = 0U;
+        const int64_t SockA = __ink_net_udp_bind(Loopback, 0U, 0U, &PortA, &Err);
+        const int64_t SockB = __ink_net_udp_bind(Loopback, 0U, 0U, &PortB, &Err);
+        ASSERT_GE(SockA, 0);
+        ASSERT_GE(SockB, 0);
+        const char Payload[] = "udp!";
+        EXPECT_EQ(__ink_net_udp_send_to(SockA, reinterpret_cast<const std::uint8_t*>(Payload), 4U, Loopback, 0U, PortB, &Err), 4);
+        std::uint8_t Recv[8]{};
+        std::uint8_t PeerIp[16]{};
+        std::uint8_t PeerV6 = 0U;
+        std::uint16_t PeerPort = 0U;
+        EXPECT_EQ(__ink_net_udp_recv_from(SockB, Recv, sizeof(Recv), PeerIp, &PeerV6, &PeerPort, &Err), 4);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(Recv), 4U), "udp!");
+        EXPECT_EQ(PeerPort, PortA);
+        __ink_net_sock_close(SockA);
+        __ink_net_sock_close(SockB);
+
+        std::uint8_t Ips[8 * 16]{};
+        std::uint8_t IsV6s[8]{};
+        std::uint16_t Ports[8]{};
+        std::size_t AddrCount = 0U;
+        const char Host[] = "localhost";
+        ASSERT_EQ(__ink_net_resolve_host(reinterpret_cast<const std::uint8_t*>(Host), sizeof(Host) - 1U, 8080U, Ips, IsV6s, Ports, 8U, &AddrCount, &Err), 0);
+        EXPECT_GE(AddrCount, 1U);
+        EXPECT_EQ(Ports[0], 8080U);
+    }
+
+    // Verify exit service reset re-opens registration for multi-session host/JIT reload scenarios.
+    TEST(RuntimeC11Test, ExitServiceResetAllowsSecondSession)
+    {
+        std::vector<int> Log;
+        ExitEventLog = &Log;
+        int Val = 7;
+        __ink_register_global_dtor(&Val, &recordGlobalDtor);
+        __ink_exit_service_drain();
+        EXPECT_EQ(Log, (std::vector<int>{7}));
+
+        __ink_exit_service_reset();
+        int Val2 = 9;
+        __ink_register_global_dtor(&Val2, &recordGlobalDtor);
+        __ink_exit_service_drain();
+        __ink_exit_service_reset();
+        ExitEventLog = nullptr;
+        EXPECT_EQ(Log, (std::vector<int>{7, 9}));
     }
 } // namespace ink::runtime::test

@@ -5,15 +5,12 @@
 INK_RUNTIME_API(void, __ink_exit_service_drain, (void))
 INK_RUNTIME_API(bool, __ink_exit_service_is_draining, (void))
 INK_RUNTIME_API(void, __ink_exit_service_set_host_hooks, (void (*pre_drain_fn)(void*), void (*post_drain_fn)(void*), void* user_data))
+INK_RUNTIME_API(void, __ink_exit_service_reset, (void))
 
 // Wait-source adapter primitives for std.task and runtime testing.
 INK_RUNTIME_API(void*, __ink_wait_token_retain, (void* wake_token))
 INK_RUNTIME_API(void, __ink_wait_token_notify, (void* wake_ref))
 INK_RUNTIME_API(void, __ink_wait_token_release, (void* wake_ref))
-INK_RUNTIME_API(void*, __ink_timer_register, (void* wake_token, uint64_t start_ns, uint64_t delay_ms))
-INK_RUNTIME_API(void*, __ink_timer_register_ns, (void* wake_token, uint64_t deadline_ns))
-INK_RUNTIME_API(void, __ink_timer_unregister, (void* timer_handle))
-INK_RUNTIME_API(void*, __ink_current_driver, (void))
 
 // Synchronous Generator runtime support for std.iter.
 INK_RUNTIME_API(uint8_t, __ink_generator_sync_next, (void* frame, const InkGeneratorDispatch* dispatch, void* out))

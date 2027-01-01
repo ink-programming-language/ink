@@ -795,12 +795,12 @@ public struct PoolAllocator {
     private var chunks: *PoolChunk;
 
     public func __construct__(&self, blockSize: usize, blockAlign: usize = 8, blocksPerChunk: usize = 64) -> void {
+        if (blockAlign == 0 || (blockAlign & (blockAlign - 1)) != 0) {
+            panic("PoolAllocator alignment must be a power of two");
+        }
         comptime const minSize = typeInfo(PoolBlockNode).size.value();
         comptime const minAlign = typeInfo(PoolBlockNode).align.value();
         const align = if (blockAlign < minAlign) minAlign else blockAlign;
-        if (align == 0 || (align & (align - 1)) != 0) {
-            panic("PoolAllocator alignment must be a power of two");
-        }
         const rawSize = if (blockSize < minSize) minSize else blockSize;
         const paddedOpt = rawSize.checkedAdd(align - 1);
         if (!paddedOpt.hasValue()) {

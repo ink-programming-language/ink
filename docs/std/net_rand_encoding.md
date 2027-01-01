@@ -108,6 +108,24 @@ public struct AsyncTcpStream : AsyncReader, AsyncWriter, Closer {
     public func peerAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
     public func setNodelay(&self, nodelay: bool) -> Result[tuple[], IoError] { /* ... */ }
     public func shutdown(&self, how: Shutdown) -> Result[tuple[], IoError] { /* ... */ }
+    public func intoSplit(self) -> tuple[AsyncTcpReadHalf, AsyncTcpWriteHalf] { /* ... */ }
+}
+
+#[noncopyable]
+public struct AsyncTcpReadHalf : AsyncReader {
+    public async func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]] { /* ... */ }
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
+}
+
+#[noncopyable]
+public struct AsyncTcpWriteHalf : AsyncWriter {
+    public async func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]] { /* ... */ }
+    public async func flush(&self) -> Task[Result[tuple[], IoError]] { /* ... */ }
+    public async func writeAll(&self, data: slice[u8]) -> Task[Result[tuple[], IoError]] { /* ... */ }
+    public func shutdown(&self, how: Shutdown) -> Result[tuple[], IoError] { /* ... */ }
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] { /* ... */ }
 }
 
 #[noncopyable]
@@ -148,12 +166,17 @@ public struct Pcg64 : Rng {
     public static func fromEntropy() -> Self { /* ... */ }
 }
 
-public struct OsRng : Rng {
-    public func __construct__(&self) -> void { /* ... */ }
-    public func tryFillBytes(&const self, dst: mut_slice[u8]) -> Result[tuple[], IoError] { /* ... */ }
+public struct RandError : Error {
+    public func message(&const self) -> string { /* ... */ }
+    public func code(&const self) -> i32 { /* ... */ }
 }
 
-public func fillOsBytes(dst: mut_slice[u8]) -> Result[tuple[], IoError] { /* ... */ }
+public struct OsRng : Rng {
+    public func __construct__(&self) -> void { /* ... */ }
+    public func tryFillBytes(&const self, dst: mut_slice[u8]) -> Result[tuple[], RandError] { /* ... */ }
+}
+
+public func fillOsBytes(dst: mut_slice[u8]) -> Result[tuple[], RandError] { /* ... */ }
 public func nextU32(rng: &Rng) -> u32 { /* ... */ }
 public func nextBool(rng: &Rng) -> bool { /* ... */ }
 public func nextF32(rng: &Rng) -> f32 { /* ... */ }

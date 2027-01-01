@@ -47,6 +47,7 @@ struct InkMtExecutor
         uint8_t ShuttingDown;
         uint8_t WorkersStop;
         uint8_t Stopped;
+        uint8_t ShutdownClaimed;
 };
 
 InkWakeQueue* inkMtExecutorQueue(InkMtExecutor* MtExec)
@@ -127,7 +128,7 @@ void inkMtTimerPushLocked(InkMtExecutor* MtExec, InkTimerNode* Node)
     inkTimerHeapPush(&MtExec->Timers, Node);
     if (Node->HeapIndex == 0U)
     {
-        osCondSignalAll(&MtExec->Queue->Cond);
+        osCondSignalOne(&MtExec->Queue->Cond);
     }
 }
 
@@ -245,7 +246,7 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
     if (Status == INK_POLL_PENDING)
     {
         osLockAcquire(&Queue->Lock);
-        if (T->MtNode.State == INK_MT_RUNNING_NOTIFIED || T->CancelRequested != 0U)
+        if (T->MtNode.State == INK_MT_RUNNING_NOTIFIED || (Cancel == 0U && T->CancelRequested != 0U))
         {
             T->MtNode.State = INK_MT_IDLE;
             inkMtScheduleNodeLocked(Exec, &T->MtNode);
@@ -321,6 +322,10 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
         osCondSignalAll(&Queue->Cond);
     }
 
+    const size_t ResultSizeLocal = T->ResultSize;
+    const size_t ResultAlignLocal = T->ResultAlign;
+    void (*const ResultDropLocal)(void*) = T->ResultDrop;
+
     WaiterToNotify = T->WaiterWake;
     T->WaiterWake = NULL;
     osCondSignalAll(&T->DoneCond);
@@ -329,7 +334,7 @@ static void mtDriveTask(InkMtExecutor* Exec, InkMtTask* T)
     FreeNow = (T->RefCount == 0U);
     osLockRelease(&Queue->Lock);
 
-    inkOwnedSlotDropAndFree(&DropSlot, T->ResultSize, T->ResultAlign, T->ResultDrop, DropInit);
+    inkOwnedSlotDropAndFree(&DropSlot, ResultSizeLocal, ResultAlignLocal, ResultDropLocal, DropInit);
     if (WaiterToNotify != NULL)
     {
         __ink_wait_token_notify(WaiterToNotify);
@@ -488,6 +493,16 @@ void __ink_mt_executor_shutdown(void* ExecRaw)
         osLockRelease(&Queue->Lock);
         return;
     }
+    if (Exec->ShutdownClaimed)
+    {
+        while (!Exec->Stopped)
+        {
+            osCondWait(&Queue->Cond, &Queue->Lock);
+        }
+        osLockRelease(&Queue->Lock);
+        return;
+    }
+    Exec->ShutdownClaimed = 1U;
     Exec->ShuttingDown = 1U;
     for (InkMtTask* T = Exec->ActiveHead; T != NULL; T = T->NextActive)
     {
@@ -510,6 +525,7 @@ void __ink_mt_executor_shutdown(void* ExecRaw)
 
     osLockAcquire(&Queue->Lock);
     Exec->Stopped = 1U;
+    osCondSignalAll(&Queue->Cond);
     osLockRelease(&Queue->Lock);
 }
 

@@ -11,15 +11,6 @@
 #include <unistd.h>
 #endif
 
-size_t __ink_cstr_len(const uint8_t* Ptr)
-{
-    if (Ptr == NULL)
-    {
-        return 0U;
-    }
-    return strlen((const char*)Ptr);
-}
-
 void* __ink_dylib_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
 {
     palSetErr(OutErr, 0);

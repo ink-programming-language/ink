@@ -21,12 +21,11 @@ void inkGroupMemberRetain(InkGroupMember* M)
     {
         return;
     }
-    if (M->Driver.MtExecutor != NULL)
+    if (M->MtQueue != NULL)
     {
-        InkWakeQueue* Queue = inkMtExecutorQueue(M->Driver.MtExecutor);
-        osLockAcquire(&Queue->Lock);
+        osLockAcquire(&M->MtQueue->Lock);
         ++M->RefCount;
-        osLockRelease(&Queue->Lock);
+        osLockRelease(&M->MtQueue->Lock);
         return;
     }
     ++M->RefCount;
@@ -39,18 +38,18 @@ void inkGroupMemberRelease(InkGroupMember* M)
         return;
     }
     bool FreeNow = false;
-    if (M->Driver.MtExecutor != NULL)
+    InkWakeQueue* MtQueue = M->MtQueue;
+    if (MtQueue != NULL)
     {
-        InkWakeQueue* Queue = inkMtExecutorQueue(M->Driver.MtExecutor);
-        osLockAcquire(&Queue->Lock);
+        osLockAcquire(&MtQueue->Lock);
         if (M->RefCount == 0U)
         {
-            osLockRelease(&Queue->Lock);
+            osLockRelease(&MtQueue->Lock);
             __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
         }
         --M->RefCount;
         FreeNow = (M->RefCount == 0U);
-        osLockRelease(&Queue->Lock);
+        osLockRelease(&MtQueue->Lock);
     }
     else
     {
@@ -66,6 +65,12 @@ void inkGroupMemberRelease(InkGroupMember* M)
         inkOwnedSlotDropAndFree(&M->ResultSlot, M->ResultSize, M->ResultAlign, M->ResultDrop, M->ResultInitialized);
         M->ResultInitialized = 0U;
         free(M);
+        if (MtQueue != NULL)
+        {
+            osLockAcquire(&MtQueue->Lock);
+            --MtQueue->RefCount;
+            inkWakeQueueUnlockAndCollect(MtQueue);
+        }
     }
 }
 
@@ -75,12 +80,12 @@ void inkGroupCancelInternal(InkTaskGroup* Group)
     {
         return;
     }
-    Group->Closed = 1U;
-    Group->CancelRequested = 1U;
     if (Group->MtExec != NULL)
     {
         InkWakeQueue* Queue = inkMtExecutorQueue(Group->MtExec);
         osLockAcquire(&Queue->Lock);
+        Group->Closed = 1U;
+        Group->CancelRequested = 1U;
         for (InkGroupMember* M = Group->Members; M != NULL; M = M->NextInGroup)
         {
             if (!M->Finished)
@@ -92,6 +97,8 @@ void inkGroupCancelInternal(InkTaskGroup* Group)
         osLockRelease(&Queue->Lock);
         return;
     }
+    Group->Closed = 1U;
+    Group->CancelRequested = 1U;
     for (InkGroupMember* M = Group->Members; M != NULL; M = M->NextInGroup)
     {
         if (!M->Finished)
@@ -252,7 +259,7 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
         if (Status == INK_POLL_PENDING)
         {
             osLockAcquire(&Queue->Lock);
-            if (M->MtNode.State == INK_MT_RUNNING_NOTIFIED || M->CancelRequested != 0U || (M->Group != NULL && M->Group->CancelRequested != 0U))
+            if (M->MtNode.State == INK_MT_RUNNING_NOTIFIED || (Cancel == 0U && (M->CancelRequested != 0U || (M->Group != NULL && M->Group->CancelRequested != 0U))))
             {
                 M->MtNode.State = INK_MT_IDLE;
                 inkMtScheduleNodeLocked(MtExec, &M->MtNode);
@@ -410,7 +417,9 @@ void* __ink_group_spawn(void* GroupRaw, void* Frame, const InkTaskDispatch* Disp
     if (G->MtExec != NULL)
     {
         InkWakeQueue* Queue = inkMtExecutorQueue(G->MtExec);
+        M->MtQueue = Queue;
         osLockAcquire(&Queue->Lock);
+        ++Queue->RefCount;
         ++G->ActiveCount;
         inkMtScheduleNodeLocked(G->MtExec, &M->MtNode);
         osLockRelease(&Queue->Lock);
@@ -598,25 +607,25 @@ static void memberRequestCancel(InkGroupMember* M)
     {
         return;
     }
-    if (M->Driver.MtExecutor != NULL)
+    if (M->MtQueue != NULL)
     {
-        InkWakeQueue* Queue = inkMtExecutorQueue(M->Driver.MtExecutor);
+        InkWakeQueue* Queue = M->MtQueue;
         osLockAcquire(&Queue->Lock);
-        if (!M->Finished)
+        if (!M->Finished && Queue->MtExec != NULL)
         {
             M->CancelRequested = 1U;
-            inkMtScheduleNodeLocked(M->Driver.MtExecutor, &M->MtNode);
+            inkMtScheduleNodeLocked(Queue->MtExec, &M->MtNode);
         }
         osLockRelease(&Queue->Lock);
+        return;
+    }
+    if (M->Finished)
+    {
         return;
     }
     if (M->Driver.Executor != NULL && !osThreadEq(M->Driver.Executor->OwnerThread, osCurrentThreadId()))
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
-    }
-    if (M->Finished)
-    {
-        return;
     }
     M->CancelRequested = 1U;
     if (M->Driver.Executor != NULL)
@@ -640,9 +649,9 @@ void __ink_join_handle_destroy(void* HandleRaw)
     }
     void* DropSlot = NULL;
     uint8_t DropInit = 0U;
-    if (M->Driver.MtExecutor != NULL)
+    if (M->MtQueue != NULL)
     {
-        InkWakeQueue* Queue = inkMtExecutorQueue(M->Driver.MtExecutor);
+        InkWakeQueue* Queue = M->MtQueue;
         osLockAcquire(&Queue->Lock);
         M->ReceiverAbandoned = 1U;
         memberMaybeDropAbandonedResultLocked(M, &DropSlot, &DropInit);
@@ -671,9 +680,9 @@ static uint8_t waitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void* O
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
-    if (M->Driver.MtExecutor != NULL)
+    if (M->MtQueue != NULL)
     {
-        InkWakeQueue* Queue = inkMtExecutorQueue(M->Driver.MtExecutor);
+        InkWakeQueue* Queue = M->MtQueue;
         InkWakeRecord* NewWake = (InkWakeRecord*)__ink_wait_token_retain(Ctx->wake_token);
         InkWakeRecord* PrevWake = NULL;
         if (Ctx->cancel)
@@ -684,10 +693,10 @@ static uint8_t waitHandlePoll(void* FrameRaw, const InkPollContext* Ctx, void* O
                 return INK_POLL_CANCELLED;
             }
             osLockAcquire(&Queue->Lock);
-            if (!M->Finished)
+            if (!M->Finished && Queue->MtExec != NULL)
             {
                 M->CancelRequested = 1U;
-                inkMtScheduleNodeLocked(M->Driver.MtExecutor, &M->MtNode);
+                inkMtScheduleNodeLocked(Queue->MtExec, &M->MtNode);
                 PrevWake = M->WaiterWake;
                 M->WaiterWake = NewWake;
                 NewWake = NULL;
@@ -763,9 +772,9 @@ static void waitHandleDestroy(void* FrameRaw)
         InkWakeRecord* OldWake = NULL;
         void* DropSlot = NULL;
         uint8_t DropInit = 0U;
-        if (M->Driver.MtExecutor != NULL)
+        if (M->MtQueue != NULL)
         {
-            InkWakeQueue* Queue = inkMtExecutorQueue(M->Driver.MtExecutor);
+            InkWakeQueue* Queue = M->MtQueue;
             osLockAcquire(&Queue->Lock);
             OldWake = M->WaiterWake;
             M->WaiterWake = NULL;

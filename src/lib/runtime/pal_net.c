@@ -37,8 +37,8 @@ typedef int(WSAAPI* FnGetpeername)(SOCKET, struct sockaddr*, int*);
 typedef int(WSAAPI* FnSetsockopt)(SOCKET, int, int, const char*, int);
 typedef int(WSAAPI* FnGetsockopt)(SOCKET, int, int, char*, int*);
 typedef int(WSAAPI* FnIoctlsocket)(SOCKET, long, u_long*);
-typedef int(WSAAPI* FnGetaddrinfo)(PCSTR, PCSTR, const ADDRINFOA*, PADDRINFOA*);
-typedef void(WSAAPI* FnFreeaddrinfo)(PADDRINFOA);
+typedef int(WSAAPI* FnGetAddrInfoW)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
+typedef void(WSAAPI* FnFreeAddrInfoW)(PADDRINFOW);
 typedef int(WSAAPI* FnWSAPoll)(LPWSAPOLLFD, ULONG, INT);
 
 typedef struct InkWinsockTable
@@ -62,8 +62,8 @@ typedef struct InkWinsockTable
         FnSetsockopt Setsockopt;
         FnGetsockopt Getsockopt;
         FnIoctlsocket Ioctlsocket;
-        FnGetaddrinfo Getaddrinfo;
-        FnFreeaddrinfo Freeaddrinfo;
+        FnGetAddrInfoW GetAddrInfoW;
+        FnFreeAddrInfoW FreeAddrInfoW;
         FnWSAPoll WsaPoll;
 } InkWinsockTable;
 
@@ -95,11 +95,11 @@ static void initWinsockOnce(void)
     Ws.Setsockopt = (FnSetsockopt)(void*)GetProcAddress(Mod, "setsockopt");
     Ws.Getsockopt = (FnGetsockopt)(void*)GetProcAddress(Mod, "getsockopt");
     Ws.Ioctlsocket = (FnIoctlsocket)(void*)GetProcAddress(Mod, "ioctlsocket");
-    Ws.Getaddrinfo = (FnGetaddrinfo)(void*)GetProcAddress(Mod, "getaddrinfo");
-    Ws.Freeaddrinfo = (FnFreeaddrinfo)(void*)GetProcAddress(Mod, "freeaddrinfo");
+    Ws.GetAddrInfoW = (FnGetAddrInfoW)(void*)GetProcAddress(Mod, "GetAddrInfoW");
+    Ws.FreeAddrInfoW = (FnFreeAddrInfoW)(void*)GetProcAddress(Mod, "FreeAddrInfoW");
     Ws.WsaPoll = (FnWSAPoll)(void*)GetProcAddress(Mod, "WSAPoll");
 
-    const bool AllLoaded = Ws.WsaStartup != NULL && Ws.WsaGetLastError != NULL && Ws.Socket != NULL && Ws.Bind != NULL && Ws.Listen != NULL && Ws.Accept != NULL && Ws.Connect != NULL && Ws.Recv != NULL && Ws.Send != NULL && Ws.RecvFrom != NULL && Ws.SendTo != NULL && Ws.Shutdown != NULL && Ws.Closesocket != NULL && Ws.Getsockname != NULL && Ws.Getpeername != NULL && Ws.Setsockopt != NULL && Ws.Getsockopt != NULL && Ws.Ioctlsocket != NULL && Ws.Getaddrinfo != NULL && Ws.Freeaddrinfo != NULL && Ws.WsaPoll != NULL;
+    const bool AllLoaded = Ws.WsaStartup != NULL && Ws.WsaGetLastError != NULL && Ws.Socket != NULL && Ws.Bind != NULL && Ws.Listen != NULL && Ws.Accept != NULL && Ws.Connect != NULL && Ws.Recv != NULL && Ws.Send != NULL && Ws.RecvFrom != NULL && Ws.SendTo != NULL && Ws.Shutdown != NULL && Ws.Closesocket != NULL && Ws.Getsockname != NULL && Ws.Getpeername != NULL && Ws.Setsockopt != NULL && Ws.Getsockopt != NULL && Ws.Ioctlsocket != NULL && Ws.GetAddrInfoW != NULL && Ws.FreeAddrInfoW != NULL && Ws.WsaPoll != NULL;
     if (!AllLoaded)
     {
         FreeLibrary(Mod);
@@ -178,10 +178,28 @@ bool palNetCreateLoopbackPair(int64_t* OutReadSock, int64_t* OutWriteSock)
         Ws.Closesocket(Listener);
         return false;
     }
-    SOCKET Reader = Ws.Accept(Listener, NULL, NULL);
+    struct sockaddr_in WriterLocal;
+    memset(&WriterLocal, 0, sizeof(WriterLocal));
+    int WriterLen = (int)sizeof(WriterLocal);
+    if (Ws.Getsockname(Writer, (struct sockaddr*)&WriterLocal, &WriterLen) != 0)
+    {
+        Ws.Closesocket(Writer);
+        Ws.Closesocket(Listener);
+        return false;
+    }
+    struct sockaddr_in PeerAddr;
+    memset(&PeerAddr, 0, sizeof(PeerAddr));
+    int PeerLen = (int)sizeof(PeerAddr);
+    SOCKET Reader = Ws.Accept(Listener, (struct sockaddr*)&PeerAddr, &PeerLen);
     Ws.Closesocket(Listener);
     if (Reader == INVALID_SOCKET)
     {
+        Ws.Closesocket(Writer);
+        return false;
+    }
+    if (PeerAddr.sin_family != AF_INET || PeerAddr.sin_addr.s_addr != WriterLocal.sin_addr.s_addr || PeerAddr.sin_port != WriterLocal.sin_port)
+    {
+        Ws.Closesocket(Reader);
         Ws.Closesocket(Writer);
         return false;
     }
@@ -604,7 +622,7 @@ int64_t __ink_net_tcp_connect(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Por
             uint32_t Revents = 0U;
             int32_t PollErr = 0;
             const int32_t TimeoutI32 = TimeoutMs > 0x7FFFFFFFULL ? 0x7FFFFFFF : (int32_t)TimeoutMs;
-            const int32_t Ready = __ink_net_poll_once(S, INK_POLL_EVENT_WRITE, TimeoutI32, &Revents, &PollErr);
+            const int32_t Ready = palNetPollOnce(S, INK_POLL_EVENT_WRITE, TimeoutI32, &Revents, &PollErr);
             if (Ready <= 0)
             {
 #if defined(_WIN32)
@@ -653,7 +671,7 @@ int64_t __ink_net_tcp_connect(const uint8_t* IpBytes, uint8_t IsV6, uint16_t Por
         {
             uint32_t Revents = 0U;
             int32_t PollErr = 0;
-            const int32_t Ready = __ink_net_poll_once((int64_t)S, INK_POLL_EVENT_WRITE, -1, &Revents, &PollErr);
+            const int32_t Ready = palNetPollOnce((int64_t)S, INK_POLL_EVENT_WRITE, -1, &Revents, &PollErr);
             if (Ready <= 0)
             {
                 palSetErr(OutErr, PollErr != 0 ? PollErr : EINTR);
@@ -1017,11 +1035,13 @@ ptrdiff_t __ink_net_udp_send_to(int64_t Sock, const uint8_t* Buf, size_t Len, co
         palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
+    uint8_t DummyByte = 0U;
+    const uint8_t* SafeBuf = Buf != NULL ? Buf : &DummyByte;
     struct sockaddr_storage Addr;
     const InkSockLen AddrLen = fillSockAddr(IpBytes, IsV6, Port, &Addr);
 #if defined(_WIN32)
     const int Chunk = Len > 0x7FFFFFFFU ? 0x7FFFFFFF : (int)Len;
-    const int N = Ws.SendTo((InkSock)Sock, (const char*)Buf, Chunk, 0, (const struct sockaddr*)&Addr, AddrLen);
+    const int N = Ws.SendTo((InkSock)Sock, (const char*)SafeBuf, Chunk, 0, (const struct sockaddr*)&Addr, AddrLen);
     if (N < 0)
     {
         palSetErr(OutErr, netLastError());
@@ -1029,9 +1049,10 @@ ptrdiff_t __ink_net_udp_send_to(int64_t Sock, const uint8_t* Buf, size_t Len, co
     }
     return (ptrdiff_t)N;
 #else
+    const size_t Chunk = Len > (size_t)INT_MAX ? (size_t)INT_MAX : Len;
     for (;;)
     {
-        const ssize_t N = sendto((InkSock)Sock, Buf, Len, posixSendFlags(), (const struct sockaddr*)&Addr, AddrLen);
+        const ssize_t N = sendto((InkSock)Sock, SafeBuf, Chunk, posixSendFlags(), (const struct sockaddr*)&Addr, AddrLen);
         if (N < 0)
         {
             if (errno == EINTR)
@@ -1058,11 +1079,13 @@ ptrdiff_t __ink_net_udp_recv_from(int64_t Sock, uint8_t* Buf, size_t Len, uint8_
         palSetErr(OutErr, Sock < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
         return -1;
     }
+    uint8_t DummyByte = 0U;
+    uint8_t* SafeBuf = Buf != NULL ? Buf : &DummyByte;
     struct sockaddr_storage Peer;
     InkSockLen PeerLen = (InkSockLen)sizeof(Peer);
 #if defined(_WIN32)
     const int Chunk = Len > 0x7FFFFFFFU ? 0x7FFFFFFF : (int)Len;
-    const int N = Ws.RecvFrom((InkSock)Sock, (char*)Buf, Chunk, 0, (struct sockaddr*)&Peer, &PeerLen);
+    const int N = Ws.RecvFrom((InkSock)Sock, (char*)SafeBuf, Chunk, 0, (struct sockaddr*)&Peer, &PeerLen);
     if (N < 0)
     {
         palSetErr(OutErr, netLastError());
@@ -1071,9 +1094,10 @@ ptrdiff_t __ink_net_udp_recv_from(int64_t Sock, uint8_t* Buf, size_t Len, uint8_
     extractSockAddr(&Peer, OutIp, OutIsV6, OutPort);
     return (ptrdiff_t)N;
 #else
+    const size_t Chunk = Len > (size_t)INT_MAX ? (size_t)INT_MAX : Len;
     for (;;)
     {
-        const ssize_t N = recvfrom((InkSock)Sock, Buf, Len, 0, (struct sockaddr*)&Peer, &PeerLen);
+        const ssize_t N = recvfrom((InkSock)Sock, SafeBuf, Chunk, 0, (struct sockaddr*)&Peer, &PeerLen);
         if (N < 0)
         {
             if (errno == EINTR)
@@ -1115,22 +1139,38 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
     snprintf(PortStr, sizeof(PortStr), "%u", (unsigned)Port);
 
 #if defined(_WIN32)
-    ADDRINFOA Hints;
+    wchar_t* WideHost = palUtf8ToWideAlloc(HostPtr, HostLen);
+    free(Host);
+    if (WideHost == NULL)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+    wchar_t WidePort[16];
+    for (size_t I = 0U; I < sizeof(PortStr); ++I)
+    {
+        WidePort[I] = (wchar_t)(unsigned char)PortStr[I];
+        if (PortStr[I] == '\0')
+        {
+            break;
+        }
+    }
+    ADDRINFOW Hints;
     memset(&Hints, 0, sizeof(Hints));
     Hints.ai_family = AF_UNSPEC;
     Hints.ai_socktype = SOCK_STREAM;
-    PADDRINFOA Res = NULL;
-    const int Rc = Ws.Getaddrinfo(Host, PortStr, &Hints, &Res);
-    free(Host);
+    PADDRINFOW Res = NULL;
+    const int Rc = Ws.GetAddrInfoW(WideHost, WidePort, &Hints, &Res);
+    free(WideHost);
     if (Rc != 0)
     {
         palSetErr(OutErr, Rc);
         return -1;
     }
     size_t Count = 0U;
-    for (PADDRINFOA Cur = Res; Cur != NULL && Count < MaxAddrs; Cur = Cur->ai_next)
+    for (PADDRINFOW Cur = Res; Cur != NULL && Count < MaxAddrs; Cur = Cur->ai_next)
     {
-        if (Cur->ai_family == AF_INET || Cur->ai_family == AF_INET6)
+        if ((Cur->ai_family == AF_INET || Cur->ai_family == AF_INET6) && Cur->ai_addr != NULL && Cur->ai_addrlen <= sizeof(struct sockaddr_storage))
         {
             struct sockaddr_storage Tmp;
             memset(&Tmp, 0, sizeof(Tmp));
@@ -1141,7 +1181,7 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
             }
         }
     }
-    Ws.Freeaddrinfo(Res);
+    Ws.FreeAddrInfoW(Res);
     if (OutCount != NULL)
     {
         *OutCount = Count;
@@ -1176,7 +1216,7 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
     size_t Count = 0U;
     for (struct addrinfo* Cur = Res; Cur != NULL && Count < MaxAddrs; Cur = Cur->ai_next)
     {
-        if (Cur->ai_family == AF_INET || Cur->ai_family == AF_INET6)
+        if ((Cur->ai_family == AF_INET || Cur->ai_family == AF_INET6) && Cur->ai_addr != NULL && Cur->ai_addrlen <= sizeof(struct sockaddr_storage))
         {
             struct sockaddr_storage Tmp;
             memset(&Tmp, 0, sizeof(Tmp));
@@ -1196,7 +1236,7 @@ int32_t __ink_net_resolve_host(const uint8_t* HostPtr, size_t HostLen, uint16_t 
 #endif
 }
 
-int32_t __ink_net_poll_once(int64_t Sock, uint32_t Events, int32_t TimeoutMs, uint32_t* OutRevents, int32_t* OutErr)
+int32_t palNetPollOnce(int64_t Sock, uint32_t Events, int32_t TimeoutMs, uint32_t* OutRevents, int32_t* OutErr)
 {
     palSetErr(OutErr, 0);
     if (OutRevents != NULL)
@@ -1211,6 +1251,10 @@ int32_t __ink_net_poll_once(int64_t Sock, uint32_t Events, int32_t TimeoutMs, ui
     {
         palSetErr(OutErr, INK_OS_EBADF);
         return -1;
+    }
+    if (TimeoutMs < -1)
+    {
+        TimeoutMs = -1;
     }
 #if defined(_WIN32)
     WSAPOLLFD Pfd;

@@ -1,6 +1,6 @@
 // std.concurrency — RawMutex, Mutex[T], RawRwLock, RwLock[T], Condvar, Semaphore, Barrier, Latch, Once/OnceCell/LazyLock, OS Threads, TLS, sync Channels, and re-exported std.atomic primitives.
 
-from std.core import MaybeUninit, Result;
+from std.core import MaybeUninit, Result, trapCapacityOverflow;
 from std.atomic import Atomic as _Atomic, AtomicPtr as _AtomicPtr, MemoryOrder as _MemoryOrder, atomicThreadFence as _atomicThreadFence;
 from std.collections import Deque;
 from std.debug import panic;
@@ -105,8 +105,13 @@ private func rtThreadYield() -> void;
 #[abi("C"), linkImport("__ink_time_sleep_ns")]
 private func rtTimeSleepNs(nanos: u64) -> void;
 
+public using NativeTlsDestructor = #[abi("C")] func(*u8) -> void;
+
 #[abi("C"), linkImport("__ink_tls_create")]
 private func rtTlsCreate() -> u64;
+
+#[abi("C"), linkImport("__ink_tls_create_with_dtor")]
+private func rtTlsCreateWithDtor(dtor: NativeTlsDestructor) -> u64;
 
 #[abi("C"), linkImport("__ink_tls_destroy")]
 private func rtTlsDestroy(key: u64) -> void;
@@ -169,6 +174,13 @@ public struct RawMutexGuard {
         return self.raw;
     }
 
+    func unlockNow(&self) -> void {
+        if (self.raw != nullptr) {
+            rtMutexUnlock(self.raw);
+            self.raw = nullptr;
+        }
+    }
+
     public func __move_assign__(&self, other: &Self) -> void {
         if (addrOf(self) == addrOf(other)) {
             return;
@@ -227,8 +239,11 @@ public struct MutexGuard {
         if (addrOf(self) == addrOf(other)) {
             return;
         }
+        // Release self's current mutex immediately instead of deferring unlock until other drops.
+        self.guard.unlockNow();
         swap(self.guard, other.guard);
-        swap(self.data, other.data);
+        self.data = other.data;
+        other.data = nullptr;
     }
 }
 
@@ -487,7 +502,11 @@ public struct Semaphore {
     public func release(&const self, count: usize = 1) -> void {
         var g = self.mtx.lock();
         _ = &g;
-        self.permits += count;
+        const nextOpt = self.permits.checkedAdd(count);
+        if (!nextOpt.hasValue()) {
+            trapCapacityOverflow();
+        }
+        self.permits = nextOpt.value();
         // Broadcast so multi-permit waiters (acquire(k)) are never stranded behind single-permit notifications.
         self.cv.notifyAll();
     }
@@ -851,6 +870,15 @@ public struct ThreadLocalPtr {
         self.active = true;
     }
 
+    private func __construct__(&self, key: u64) -> void {
+        self.key = key;
+        self.active = key != 0;
+    }
+
+    public static func withDestructor(dtor: NativeTlsDestructor) -> Self {
+        return Self(rtTlsCreateWithDtor(dtor));
+    }
+
     public func get(&const self) -> *u8 {
         if (!self.active) {
             return nullptr;
@@ -1002,6 +1030,11 @@ public struct Sender {
     }
 
     public func clone(&const self) -> Self {
+        if (!self.active) {
+            var dead = Self(self.shared.clone());
+            dead.active = false;
+            return dead;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         {
             var g = s.mtx.lock();
@@ -1151,6 +1184,11 @@ public struct Receiver {
     }
 
     public func clone(&const self) -> Self {
+        if (!self.active) {
+            var dead = Self(self.shared.clone());
+            dead.active = false;
+            return dead;
+        }
         const s: &const ChannelShared[T] = self.shared.get();
         {
             var g = s.mtx.lock();

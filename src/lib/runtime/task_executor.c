@@ -303,7 +303,7 @@ void __ink_wait_token_release(void* WakeRef)
     inkWakeQueueUnlockAndCollect(Queue);
 }
 
-void* __ink_timer_register_ns(void* WakeToken, uint64_t DeadlineNs)
+void* inkTimerRegisterNs(void* WakeToken, uint64_t DeadlineNs)
 {
     InkWakeRecord* W = (InkWakeRecord*)__ink_wait_token_retain(WakeToken);
     if (W == NULL)
@@ -346,17 +346,7 @@ void* __ink_timer_register_ns(void* WakeToken, uint64_t DeadlineNs)
     return Node;
 }
 
-void* __ink_timer_register(void* WakeToken, uint64_t StartNs, uint64_t DelayMs)
-{
-    uint64_t Deadline = UINT64_MAX;
-    if (DelayMs <= (UINT64_MAX - StartNs) / INK_NS_PER_MS)
-    {
-        Deadline = StartNs + DelayMs * INK_NS_PER_MS;
-    }
-    return __ink_timer_register_ns(WakeToken, Deadline);
-}
-
-void __ink_timer_unregister(void* TimerHandle)
+void inkTimerUnregister(void* TimerHandle)
 {
     InkTimerNode* Node = (InkTimerNode*)TimerHandle;
     if (Node == NULL)

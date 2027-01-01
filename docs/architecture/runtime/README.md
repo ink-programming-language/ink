@@ -106,7 +106,7 @@ void __ink_groups_check_exit(void* owner);
 
 - **OS I/O 反应器（`task_reactor.c`）**　为 [`std.task.waitIoReady`](../../std/task.md#让出与定时等待) 与 [`std.net` 异步套接字](../../std/net_rand_encoding.md#网络通信stdnet)提供按操作系统的非阻塞事件多路复用线程（Windows 使用 `WSAPoll` 配合环回唤醒套接字，Linux 使用 `epoll` 配合 `eventfd`，macOS/BSD 使用 `kqueue` 配合自管道）。经 `__ink_net_wait_ready_create`、`__ink_net_tcp_connect_start` 与 `__ink_net_tcp_connect_finish` 接入事件等待与非阻塞连接握手；任务取消时由撤销回调摘除兴趣登记并同步确认停止访问。
 - **纳秒精度定时器**　除毫秒入口外，定时与超时帧支持单调纳秒入口 `__ink_sleep_ns_create`、`__ink_sleep_until_ns_create` 与 `__ink_timeout_ns_create`，统一按单调时钟截止时间调度。
-- **协作式 M:N 多线程执行器（`task_mt_executor.c`）**　为 [`std.task.MultiThreadExecutor`](../../std/task.md#多线程执行器与异步同步原语) 提供多线程工作池与并发就绪队列（`__ink_mt_exec_*`）。每个由 `spawn` 提交的根任务封装为独立的并发根驱动记录，支持跨工作线程唤醒、通过 `MtJoinHandle.wait` 在异步体中协作等待结果以及通过 `MtJoinHandle.join` 从外部线程阻塞等待；关闭执行器前等待全部在途与取消收尾任务终结。
+- **协作式 M:N 多线程执行器（`task_mt_executor.c`）**　为 [`std.task.MultiThreadExecutor`](../../std/task.md#多线程执行器与异步同步原语) 提供多线程工作池与并发就绪队列（`__ink_mt_executor_*`、`__ink_mt_handle_*`）。每个由 `spawn` 提交的根任务封装为独立的并发根驱动记录，支持跨工作线程唤醒、通过 `MtJoinHandle.wait` 在异步体中协作等待结果以及通过 `MtJoinHandle.join` 从外部线程阻塞等待；关闭执行器前等待全部在途与取消收尾任务终结。
 
 ### arch-runtime-generators
 

@@ -1,22 +1,37 @@
 // std.rand — Rng interface, Xoshiro256**, true 128-bit Pcg64, fail-closed OS CSPRNG (OsRng), unbiased ranges, floats, and shuffling.
 
-from std.core import Result;
+from std.core import Error, Result;
 from std.core.util import splitMix64Mix;
 from std.atomic import Atomic, MemoryOrder;
 from std.debug import panic;
-from std.io import IoError, IoErrorKind;
 
 #[abi("C"), linkImport("__ink_rand_os_bytes")]
 private func rtRandOsBytes(buf: *u8, len: usize) -> bool;
 
-#[abi("C"), linkImport("__ink_rand_seed_u64")]
-private func rtRandSeedU64() -> u64;
+#[abi("C"), linkImport("__ink_time_monotonic_ns")]
+private func rtTimeMonotonicNs() -> u64;
+
+public struct RandError : Error {
+    private var msg: string;
+
+    public func __construct__(&self, msg: string) -> void {
+        self.msg = move(msg);
+    }
+
+    public func message(&const self) -> string {
+        return self.msg;
+    }
+
+    public func code(&const self) -> i32 {
+        return 1;
+    }
+}
 
 private const entropyFallbackCounter: Atomic[u64] = Atomic[u64](1);
 
 private func fallbackEntropyU64() -> u64 {
     const seq = entropyFallbackCounter.fetchAdd(1, MemoryOrder.Relaxed);
-    return splitMix64Mix(rtRandSeedU64() ^ seq.wrappingMul(0x9E3779B97F4A7C15));
+    return splitMix64Mix(rtTimeMonotonicNs() ^ seq.wrappingMul(0x9E3779B97F4A7C15));
 }
 
 private func leBytesToU64(bytes: slice[u8], offset: usize) -> u64 {
@@ -225,14 +240,14 @@ public struct Pcg64 : Rng {
 public struct OsRng : Rng {
     public func __construct__(&self) -> void {}
 
-    public func tryFillBytes(&const self, dst: mut_slice[u8]) -> Result[tuple[], IoError] {
+    public func tryFillBytes(&const self, dst: mut_slice[u8]) -> Result[tuple[], RandError] {
         if (dst.len() == 0) {
-            return Result[tuple[], IoError].ok(());
+            return Result[tuple[], RandError].ok(());
         }
         if (!rtRandOsBytes(dst.asMutPtr(), dst.len())) {
-            return Result[tuple[], IoError].err(IoError(IoErrorKind.Other, "OS cryptographic RNG failed"));
+            return Result[tuple[], RandError].err(RandError("OS cryptographic RNG failed"));
         }
-        return Result[tuple[], IoError].ok(());
+        return Result[tuple[], RandError].ok(());
     }
 
     // Fail-closed: panics on OS CSPRNG failure rather than silently falling back to a non-cryptographic PRNG.
@@ -251,7 +266,7 @@ public struct OsRng : Rng {
     }
 }
 
-public func fillOsBytes(dst: mut_slice[u8]) -> Result[tuple[], IoError] {
+public func fillOsBytes(dst: mut_slice[u8]) -> Result[tuple[], RandError] {
     const os = OsRng();
     return os.tryFillBytes(dst);
 }
@@ -316,7 +331,7 @@ public func rangeUsize(rng: &Rng, low: usize, high: usize) -> usize {
 }
 
 public func rangeF64(rng: &Rng, low: f64, high: f64) -> f64 {
-    if (high <= low || low.isNan() || high.isNan()) {
+    if (high <= low || !low.isFinite() || !high.isFinite()) {
         return low;
     }
     const diff = high - low;

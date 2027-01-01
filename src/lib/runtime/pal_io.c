@@ -48,10 +48,13 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
     case ERROR_INVALID_DRIVE:
     case ERROR_BAD_NETPATH:
     case ERROR_BAD_NET_NAME:
+    case WSAHOST_NOT_FOUND:
+    case WSANO_DATA:
         return INK_IO_ERR_NOT_FOUND;
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION:
     case ERROR_LOCK_VIOLATION:
+    case ERROR_PRIVILEGE_NOT_HELD:
     case WSAEACCES:
         return INK_IO_ERR_PERMISSION_DENIED;
     case ERROR_ALREADY_EXISTS:
@@ -74,12 +77,14 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
         return INK_IO_ERR_OUT_OF_MEMORY;
     case ERROR_NOT_SUPPORTED:
     case ERROR_CALL_NOT_IMPLEMENTED:
+    case WSAEOPNOTSUPP:
         return INK_IO_ERR_UNSUPPORTED;
     case ERROR_SEM_TIMEOUT:
     case WAIT_TIMEOUT:
     case WSAETIMEDOUT:
         return INK_IO_ERR_TIMED_OUT;
     case WSAEWOULDBLOCK:
+    case WSATRY_AGAIN:
         return INK_IO_ERR_WOULD_BLOCK;
     case WSAEADDRINUSE:
         return INK_IO_ERR_ADDR_IN_USE;
@@ -141,6 +146,9 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
         return INK_IO_ERR_INTERRUPTED;
     case ENOSYS:
     case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
         return INK_IO_ERR_UNSUPPORTED;
     case ENOMEM:
         return INK_IO_ERR_OUT_OF_MEMORY;
@@ -294,7 +302,12 @@ int32_t __ink_io_stdout_flush(int32_t* OutErr)
     palSetErr(OutErr, 0);
     if (fflush(stdout) != 0)
     {
+#if defined(_WIN32)
+        const DWORD WinErr = GetLastError();
+        palSetErr(OutErr, WinErr != 0U ? (int32_t)WinErr : INK_OS_EBADF);
+#else
         palSetErr(OutErr, errno != 0 ? errno : INK_OS_EBADF);
+#endif
         return -1;
     }
     return 0;
@@ -310,7 +323,12 @@ int32_t __ink_io_stderr_flush(int32_t* OutErr)
     palSetErr(OutErr, 0);
     if (fflush(stderr) != 0)
     {
+#if defined(_WIN32)
+        const DWORD WinErr = GetLastError();
+        palSetErr(OutErr, WinErr != 0U ? (int32_t)WinErr : INK_OS_EBADF);
+#else
         palSetErr(OutErr, errno != 0 ? errno : INK_OS_EBADF);
+#endif
         return -1;
     }
     return 0;

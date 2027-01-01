@@ -52,7 +52,7 @@
       "rootMode": "directory",
       "packageRoot": "hash",
       "sources": ["hash/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic"]
     },
     {
       "name": "std.algo",
@@ -178,7 +178,7 @@
       "rootMode": "directory",
       "packageRoot": "ffi",
       "sources": ["ffi/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.unicode", "std.io"]
+      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.unicode", "std.io"]
     },
     {
       "name": "std.concurrency",
@@ -218,7 +218,7 @@
       "rootMode": "directory",
       "packageRoot": "net",
       "sources": ["net/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.fmt", "std.io", "std.time", "std.task"]
+      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.memory", "std.fmt", "std.io", "std.time", "std.task"]
     },
     {
       "name": "std.rand",
@@ -227,7 +227,7 @@
       "rootMode": "directory",
       "packageRoot": "rand",
       "sources": ["rand/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.debug", "std.io"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.debug"]
     },
     {
       "name": "std.encoding",

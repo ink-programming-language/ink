@@ -154,7 +154,14 @@ template[T: type] where (hasLt(T))
 public func binarySearch(s: slice[T], value: &const T) -> Result[usize, usize] {
     const idx = lowerBound[T](s, value);
     if (idx < s.len() && !(value < s.getUnchecked(idx))) {
-        return Result[usize, usize].ok(idx);
+        comptime if (hasEq(T)) ${
+            if (s.getUnchecked(idx) == value) {
+                return Result[usize, usize].ok(idx);
+            }
+            return Result[usize, usize].err(idx);
+        } else ${
+            return Result[usize, usize].ok(idx);
+        }
     }
     return Result[usize, usize].err(idx);
 }

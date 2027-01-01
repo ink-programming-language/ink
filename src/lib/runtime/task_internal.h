@@ -106,6 +106,7 @@ struct InkDriverRecord
 struct InkGroupMember
 {
         InkMtNode MtNode;
+        InkWakeQueue* MtQueue; // Retained reference when spawned on InkMtExecutor so JoinHandle can outlive executor.
         InkTaskGroup* Group;
         InkDriverRecord Driver;
         void* Frame;
@@ -241,6 +242,8 @@ static inline void inkWakeNotifyAndRelease(InkWakeRecord** Slot)
 void inkTimerHeapPush(InkTimerHeap* Heap, InkTimerNode* Node);
 void inkTimerHeapRemoveAt(InkTimerHeap* Heap, size_t Index);
 void inkTimerHeapDeactivateAllLocked(InkTimerHeap* Heap, bool ReleaseWakesLocked);
+void* inkTimerRegisterNs(void* WakeToken, uint64_t DeadlineNs);
+void inkTimerUnregister(void* TimerHandle);
 
 // Shared wake queue helpers (implemented in task_executor.c, reused by task_mt_executor.c).
 InkWakeQueue* inkWakeQueueCreate(InkMtExecutor* MtExec);
@@ -272,5 +275,8 @@ void inkMtTimerPushLocked(InkMtExecutor* MtExec, InkTimerNode* Node);
 void inkMtTimerRemoveLocked(InkMtExecutor* MtExec, InkTimerNode* Node);
 void inkMtScheduleNodeLocked(InkMtExecutor* MtExec, InkMtNode* Node);
 void inkMtDrainNodeInboxLocked(InkMtNode* Node, bool MarkDriversReady);
+
+// Exit service internal late-cleanup registration (runs at process exit after global destructors).
+void inkExitRegisterLateCleanup(void (*Fn)(void));
 
 #endif

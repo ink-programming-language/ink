@@ -148,22 +148,3 @@ bool __ink_rand_os_bytes(uint8_t* Buf, size_t Len)
     return true;
 #endif
 }
-
-static InkOsOnce SeedOnce = INK_OS_ONCE_INIT;
-static uint64_t ProcessSeed = 0ULL;
-
-static void initProcessSeed(void)
-{
-    uint64_t Value = 0ULL;
-    if (!__ink_rand_os_bytes((uint8_t*)&Value, sizeof(Value)))
-    {
-        Value = osMonotonicNowNs() ^ 0x9E3779B97F4A7C15ULL ^ (uint64_t)(uintptr_t)&SeedOnce;
-    }
-    ProcessSeed = Value;
-}
-
-uint64_t __ink_rand_seed_u64(void)
-{
-    osCallOnce(&SeedOnce, initProcessSeed);
-    return ProcessSeed;
-}

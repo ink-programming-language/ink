@@ -35,6 +35,7 @@ typedef struct InkReactorEntry
         uint32_t Revents;
         int32_t OsErr;
         uint8_t Completed; // 0 = active, 1 = ready, 2 = cancelled
+        uint8_t InPoll;
         size_t RefCount;
         InkWakeRecord* Wake;
         struct InkReactorEntry* Next;
@@ -43,6 +44,7 @@ typedef struct InkReactorEntry
 typedef struct InkIoReactor
 {
         InkOsLock Lock;
+        InkOsCond PollDoneCond;
         InkOsThread Thread;
         bool Running;
         bool Stopping;
@@ -120,7 +122,7 @@ static void reactorSignalWake(void)
 }
 
 #if defined(__linux__)
-static void linuxUpdateFdInterestLocked(int Fd)
+static int linuxUpdateFdInterestLocked(int Fd)
 {
     uint32_t Mask = 0U;
     for (InkReactorEntry* E = Reactor.Entries; E != NULL; E = E->Next)
@@ -133,7 +135,7 @@ static void linuxUpdateFdInterestLocked(int Fd)
     if (Mask == 0U)
     {
         (void)epoll_ctl(Reactor.EpollFd, EPOLL_CTL_DEL, Fd, NULL);
-        return;
+        return 0;
     }
     struct epoll_event Ev;
     memset(&Ev, 0, sizeof(Ev));
@@ -147,28 +149,64 @@ static void linuxUpdateFdInterestLocked(int Fd)
     {
         Ev.events |= EPOLLOUT;
     }
-    if (epoll_ctl(Reactor.EpollFd, EPOLL_CTL_MOD, Fd, &Ev) != 0 && errno == ENOENT)
+    if (epoll_ctl(Reactor.EpollFd, EPOLL_CTL_MOD, Fd, &Ev) == 0)
     {
-        (void)epoll_ctl(Reactor.EpollFd, EPOLL_CTL_ADD, Fd, &Ev);
+        return 0;
     }
+    if (errno == ENOENT)
+    {
+        if (epoll_ctl(Reactor.EpollFd, EPOLL_CTL_ADD, Fd, &Ev) == 0)
+        {
+            return 0;
+        }
+    }
+    return errno != 0 ? errno : EINVAL;
 }
 #elif !defined(_WIN32)
-static void bsdRegisterEntryLocked(int Fd, uint32_t Events)
+static int bsdUpdateFdInterestLocked(int Fd)
 {
+    uint32_t Mask = 0U;
+    for (InkReactorEntry* E = Reactor.Entries; E != NULL; E = E->Next)
+    {
+        if (E->Completed == 0U && (int)E->Sock == Fd)
+        {
+            Mask |= E->Events;
+        }
+    }
     struct kevent Changes[2];
     int Count = 0;
-    if ((Events & INK_POLL_EVENT_READ) != 0U)
+    if ((Mask & INK_POLL_EVENT_READ) != 0U)
     {
         EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
     }
-    if ((Events & INK_POLL_EVENT_WRITE) != 0U)
+    else
+    {
+        EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    }
+    if ((Mask & INK_POLL_EVENT_WRITE) != 0U)
     {
         EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
     }
-    if (Count > 0)
+    else
     {
-        (void)kevent(Reactor.KqFd, Changes, Count, NULL, 0, NULL);
+        EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     }
+    int Err = 0;
+    for (int I = 0; I < Count; ++I)
+    {
+        if (kevent(Reactor.KqFd, &Changes[I], 1, NULL, 0, NULL) < 0)
+        {
+            if ((Changes[I].flags & EV_DELETE) != 0 && (errno == ENOENT || errno == EBADF))
+            {
+                continue;
+            }
+            if (Err == 0)
+            {
+                Err = errno != 0 ? errno : EINVAL;
+            }
+        }
+    }
+    return Mask == 0U ? 0 : Err;
 }
 #endif
 
@@ -184,17 +222,44 @@ static void reactorNotifyList(InkWakeRecord** Wakes, size_t Count)
     }
 }
 
+#if !defined(_WIN32)
+static bool reactorPushWake(InkWakeRecord*** Wakes, size_t* Count, size_t* Cap, InkWakeRecord* W)
+{
+    if (*Count == *Cap)
+    {
+        const size_t NextCap = (*Cap == 0U) ? 128U : (*Cap <= (SIZE_MAX / 2U) / sizeof(InkWakeRecord*) ? *Cap * 2U : 0U);
+        if (NextCap == 0U)
+        {
+            return false;
+        }
+        InkWakeRecord** Grown = (InkWakeRecord**)realloc(*Wakes, NextCap * sizeof(InkWakeRecord*));
+        if (Grown == NULL)
+        {
+            return false;
+        }
+        *Wakes = Grown;
+        *Cap = NextCap;
+    }
+    (*Wakes)[(*Count)++] = W;
+    return true;
+}
+#endif
+
 #if defined(_WIN32)
 static uint32_t mapWinRevents(SHORT Revents)
 {
     uint32_t Out = 0U;
-    if ((Revents & (POLLRDNORM | POLLHUP)) != 0)
+    if ((Revents & POLLRDNORM) != 0)
     {
         Out |= INK_POLL_EVENT_READ;
     }
     if ((Revents & POLLWRNORM) != 0)
     {
         Out |= INK_POLL_EVENT_WRITE;
+    }
+    if ((Revents & POLLHUP) != 0)
+    {
+        Out |= INK_POLL_EVENT_READ | INK_POLL_EVENT_WRITE;
     }
     if ((Revents & (POLLERR | POLLNVAL)) != 0)
     {
@@ -206,15 +271,21 @@ static uint32_t mapWinRevents(SHORT Revents)
 static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
 {
     (void)Arg;
-    size_t Cap = 32U;
-    WSAPOLLFD* Pfds = (WSAPOLLFD*)malloc(Cap * sizeof(WSAPOLLFD));
-    InkReactorEntry** Snap = (InkReactorEntry**)malloc(Cap * sizeof(InkReactorEntry*));
-    InkWakeRecord** ToNotify = (InkWakeRecord**)malloc(Cap * sizeof(InkWakeRecord*));
+    size_t PfdsCap = 32U;
+    size_t SnapCap = 32U;
+    size_t NotifyCap = 32U;
+    WSAPOLLFD* Pfds = (WSAPOLLFD*)malloc(PfdsCap * sizeof(WSAPOLLFD));
+    InkReactorEntry** Snap = (InkReactorEntry**)malloc(SnapCap * sizeof(InkReactorEntry*));
+    InkWakeRecord** ToNotify = (InkWakeRecord**)malloc(NotifyCap * sizeof(InkWakeRecord*));
     if (Pfds == NULL || Snap == NULL || ToNotify == NULL)
     {
         free(Pfds);
         free(Snap);
         free(ToNotify);
+        osLockAcquire(&Reactor.Lock);
+        Reactor.Running = false;
+        osCondSignalAll(&Reactor.PollDoneCond);
+        osLockRelease(&Reactor.Lock);
         return INK_OS_THREAD_RETVAL;
     }
 
@@ -234,38 +305,58 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
                 ++Count;
             }
         }
-        if (Count + 1U > Cap)
+        const size_t Needed = Count + 1U;
+        if (Needed > (size_t)UINT32_MAX || Needed > SIZE_MAX / sizeof(WSAPOLLFD))
         {
-            size_t NextCap = Cap;
-            while (NextCap < Count + 1U)
+            osLockRelease(&Reactor.Lock);
+            __ink_time_sleep_ns(INK_NS_PER_MS);
+            continue;
+        }
+        if (Needed > PfdsCap || Needed > SnapCap || Needed > NotifyCap)
+        {
+            size_t NextCap = PfdsCap;
+            while (NextCap < Needed)
             {
+                if (NextCap > SIZE_MAX / 2U / sizeof(WSAPOLLFD))
+                {
+                    NextCap = Needed;
+                    break;
+                }
                 NextCap *= 2U;
             }
-            WSAPOLLFD* NewPfds = (WSAPOLLFD*)realloc(Pfds, NextCap * sizeof(WSAPOLLFD));
-            InkReactorEntry** NewSnap = (InkReactorEntry**)realloc(Snap, NextCap * sizeof(InkReactorEntry*));
-            InkWakeRecord** NewNotify = (InkWakeRecord**)realloc(ToNotify, NextCap * sizeof(InkWakeRecord*));
-            if (NewPfds == NULL || NewSnap == NULL || NewNotify == NULL)
+            if (Needed > PfdsCap)
             {
+                WSAPOLLFD* NewPfds = (WSAPOLLFD*)realloc(Pfds, NextCap * sizeof(WSAPOLLFD));
                 if (NewPfds != NULL)
                 {
                     Pfds = NewPfds;
+                    PfdsCap = NextCap;
                 }
+            }
+            if (Needed > SnapCap)
+            {
+                InkReactorEntry** NewSnap = (InkReactorEntry**)realloc(Snap, NextCap * sizeof(InkReactorEntry*));
                 if (NewSnap != NULL)
                 {
                     Snap = NewSnap;
+                    SnapCap = NextCap;
                 }
+            }
+            if (Needed > NotifyCap)
+            {
+                InkWakeRecord** NewNotify = (InkWakeRecord**)realloc(ToNotify, NextCap * sizeof(InkWakeRecord*));
                 if (NewNotify != NULL)
                 {
                     ToNotify = NewNotify;
+                    NotifyCap = NextCap;
                 }
+            }
+            if (Needed > PfdsCap || Needed > SnapCap || Needed > NotifyCap)
+            {
                 osLockRelease(&Reactor.Lock);
                 __ink_time_sleep_ns(INK_NS_PER_MS);
                 continue;
             }
-            Pfds = NewPfds;
-            Snap = NewSnap;
-            ToNotify = NewNotify;
-            Cap = NextCap;
         }
 
         Pfds[0].fd = (SOCKET)Reactor.WakeReadSock;
@@ -280,6 +371,7 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
                 continue;
             }
             ++E->RefCount;
+            E->InPoll = 1U;
             Snap[Index] = E;
             Pfds[Index + 1U].fd = (SOCKET)E->Sock;
             Pfds[Index + 1U].events = 0;
@@ -303,9 +395,18 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             palNetDrainLoopback(Reactor.WakeReadSock);
         }
 
+        bool WakeSockBroken = false;
         size_t NotifyCount = 0U;
         if (Rc < 0)
         {
+            int32_t WakeErr = 0;
+            WSAPOLLFD WakeOne = Pfds[0];
+            WakeOne.revents = 0;
+            const int32_t WakeRc = palNetWsaPollMany(&WakeOne, 1U, 0, &WakeErr);
+            if (WakeRc < 0 || (WakeOne.revents & (POLLERR | POLLNVAL)) != 0)
+            {
+                WakeSockBroken = true;
+            }
             // Probe individually so one invalid socket cannot disrupt unrelated waiters.
             for (size_t I = 0U; I < Index; ++I)
             {
@@ -365,10 +466,32 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             osLockRelease(&Reactor.Lock);
         }
 
+        if (Index > 0U)
+        {
+            osLockAcquire(&Reactor.Lock);
+            for (size_t I = 0U; I < Index; ++I)
+            {
+                Snap[I]->InPoll = 0U;
+            }
+            osCondSignalAll(&Reactor.PollDoneCond);
+            osLockRelease(&Reactor.Lock);
+        }
+
         reactorNotifyList(ToNotify, NotifyCount);
         for (size_t I = 0U; I < Index; ++I)
         {
             reactorEntryRelease(Snap[I]);
+        }
+        if (WakeSockBroken)
+        {
+            osLockAcquire(&Reactor.Lock);
+            const bool StopNow = Reactor.Stopping;
+            osLockRelease(&Reactor.Lock);
+            if (StopNow)
+            {
+                break;
+            }
+            __ink_time_sleep_ns(INK_NS_PER_MS);
         }
     }
 
@@ -382,6 +505,8 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
 {
     (void)Arg;
     struct epoll_event Events[64];
+    InkWakeRecord** ToNotify = NULL;
+    size_t NotifyCap = 0U;
     for (;;)
     {
         const int Ready = epoll_wait(Reactor.EpollFd, Events, 64, -1);
@@ -393,7 +518,6 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             }
             break;
         }
-        InkWakeRecord* ToNotify[128];
         size_t NotifyCount = 0U;
         bool ShouldStop = false;
 
@@ -411,13 +535,17 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             }
             const uint32_t Ev = Events[I].events;
             uint32_t Mapped = 0U;
-            if ((Ev & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) != 0U)
+            if ((Ev & (EPOLLIN | EPOLLRDHUP)) != 0U)
             {
                 Mapped |= INK_POLL_EVENT_READ;
             }
             if ((Ev & EPOLLOUT) != 0U)
             {
                 Mapped |= INK_POLL_EVENT_WRITE;
+            }
+            if ((Ev & EPOLLHUP) != 0U)
+            {
+                Mapped |= INK_POLL_EVENT_READ | INK_POLL_EVENT_WRITE;
             }
             if ((Ev & EPOLLERR) != 0U)
             {
@@ -435,21 +563,28 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
                     E->Revents = Mapped;
                     E->OsErr = 0;
                     E->Completed = 1U;
-                    if (E->Wake != NULL && NotifyCount < 128U)
-                    {
-                        ToNotify[NotifyCount++] = E->Wake;
-                        E->Wake = NULL;
-                    }
+                    InkWakeRecord* W = E->Wake;
+                    E->Wake = NULL;
                     const size_t Left = --E->RefCount;
                     if (Left == 0U)
                     {
                         free(E);
                     }
+                    if (W != NULL && !reactorPushWake(&ToNotify, &NotifyCount, &NotifyCap, W))
+                    {
+                        osLockRelease(&Reactor.Lock);
+                        reactorNotifyList(ToNotify, NotifyCount);
+                        NotifyCount = 0U;
+                        __ink_wait_token_notify(W);
+                        __ink_wait_token_release(W);
+                        osLockAcquire(&Reactor.Lock);
+                        Cur = &Reactor.Entries;
+                    }
                     continue;
                 }
                 Cur = &(*Cur)->Next;
             }
-            linuxUpdateFdInterestLocked(Fd);
+            (void)linuxUpdateFdInterestLocked(Fd);
         }
         ShouldStop = Reactor.Stopping;
         osLockRelease(&Reactor.Lock);
@@ -460,6 +595,7 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             break;
         }
     }
+    free(ToNotify);
     return INK_OS_THREAD_RETVAL;
 }
 #else
@@ -467,6 +603,8 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
 {
     (void)Arg;
     struct kevent Events[64];
+    InkWakeRecord** ToNotify = NULL;
+    size_t NotifyCap = 0U;
     for (;;)
     {
         const int Ready = kevent(Reactor.KqFd, NULL, 0, Events, 64, NULL);
@@ -478,7 +616,6 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             }
             break;
         }
-        InkWakeRecord* ToNotify[128];
         size_t NotifyCount = 0U;
         bool ShouldStop = false;
 
@@ -505,7 +642,7 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             }
             if ((Events[I].flags & EV_EOF) != 0)
             {
-                Mapped |= INK_POLL_EVENT_READ;
+                Mapped |= (Events[I].filter == EVFILT_WRITE) ? INK_POLL_EVENT_WRITE : INK_POLL_EVENT_READ;
             }
             if ((Events[I].flags & EV_ERROR) != 0)
             {
@@ -523,20 +660,28 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
                     E->Revents = Mapped;
                     E->OsErr = (Events[I].flags & EV_ERROR) != 0 ? (int32_t)Events[I].data : 0;
                     E->Completed = 1U;
-                    if (E->Wake != NULL && NotifyCount < 128U)
-                    {
-                        ToNotify[NotifyCount++] = E->Wake;
-                        E->Wake = NULL;
-                    }
+                    InkWakeRecord* W = E->Wake;
+                    E->Wake = NULL;
                     const size_t Left = --E->RefCount;
                     if (Left == 0U)
                     {
                         free(E);
                     }
+                    if (W != NULL && !reactorPushWake(&ToNotify, &NotifyCount, &NotifyCap, W))
+                    {
+                        osLockRelease(&Reactor.Lock);
+                        reactorNotifyList(ToNotify, NotifyCount);
+                        NotifyCount = 0U;
+                        __ink_wait_token_notify(W);
+                        __ink_wait_token_release(W);
+                        osLockAcquire(&Reactor.Lock);
+                        Cur = &Reactor.Entries;
+                    }
                     continue;
                 }
                 Cur = &(*Cur)->Next;
             }
+            (void)bsdUpdateFdInterestLocked(Fd);
         }
         ShouldStop = Reactor.Stopping;
         osLockRelease(&Reactor.Lock);
@@ -547,45 +692,13 @@ static INK_OS_THREAD_RETURN reactorWorkerMain(INK_OS_THREAD_ARG Arg)
             break;
         }
     }
+    free(ToNotify);
     return INK_OS_THREAD_RETVAL;
 }
 #endif
 
-static void reactorShutdownAtExit(void)
+static void reactorCloseOsHandles(void)
 {
-    osLockAcquire(&Reactor.Lock);
-    if (!Reactor.Running)
-    {
-        osLockRelease(&Reactor.Lock);
-        return;
-    }
-    Reactor.Stopping = true;
-    osLockRelease(&Reactor.Lock);
-
-    reactorSignalWake();
-    (void)osThreadJoin(Reactor.Thread);
-
-    osLockAcquire(&Reactor.Lock);
-    Reactor.Running = false;
-    while (Reactor.Entries != NULL)
-    {
-        InkReactorEntry* E = Reactor.Entries;
-        Reactor.Entries = E->Next;
-        E->Next = NULL;
-        E->Completed = 2U;
-        InkWakeRecord* W = E->Wake;
-        E->Wake = NULL;
-        const size_t Left = --E->RefCount;
-        osLockRelease(&Reactor.Lock);
-        inkWakeRelease(&W);
-        if (Left == 0U)
-        {
-            free(E);
-        }
-        osLockAcquire(&Reactor.Lock);
-    }
-    osLockRelease(&Reactor.Lock);
-
 #if defined(_WIN32)
     __ink_net_sock_close(Reactor.WakeReadSock);
     __ink_net_sock_close(Reactor.WakeWriteSock);
@@ -621,9 +734,49 @@ static void reactorShutdownAtExit(void)
 #endif
 }
 
+static void reactorShutdownAtExit(void)
+{
+    osLockAcquire(&Reactor.Lock);
+    if (!Reactor.Running)
+    {
+        osLockRelease(&Reactor.Lock);
+        return;
+    }
+    Reactor.Stopping = true;
+    osCondSignalAll(&Reactor.PollDoneCond);
+    osLockRelease(&Reactor.Lock);
+
+    reactorSignalWake();
+    (void)osThreadJoin(Reactor.Thread);
+
+    osLockAcquire(&Reactor.Lock);
+    Reactor.Running = false;
+    while (Reactor.Entries != NULL)
+    {
+        InkReactorEntry* E = Reactor.Entries;
+        Reactor.Entries = E->Next;
+        E->Next = NULL;
+        E->Completed = 2U;
+        InkWakeRecord* W = E->Wake;
+        E->Wake = NULL;
+        const size_t Left = --E->RefCount;
+        osLockRelease(&Reactor.Lock);
+        inkWakeRelease(&W);
+        if (Left == 0U)
+        {
+            free(E);
+        }
+        osLockAcquire(&Reactor.Lock);
+    }
+    osLockRelease(&Reactor.Lock);
+
+    reactorCloseOsHandles();
+}
+
 static void reactorStartOnce(void)
 {
     osLockInit(&Reactor.Lock);
+    osCondInit(&Reactor.PollDoneCond);
 #if defined(_WIN32)
     Reactor.WakeReadSock = -1;
     Reactor.WakeWriteSock = -1;
@@ -636,16 +789,7 @@ static void reactorStartOnce(void)
     Reactor.WakeEventFd = eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
     if (Reactor.EpollFd < 0 || Reactor.WakeEventFd < 0)
     {
-        if (Reactor.EpollFd >= 0)
-        {
-            close(Reactor.EpollFd);
-            Reactor.EpollFd = -1;
-        }
-        if (Reactor.WakeEventFd >= 0)
-        {
-            close(Reactor.WakeEventFd);
-            Reactor.WakeEventFd = -1;
-        }
+        reactorCloseOsHandles();
         return;
     }
     struct epoll_event WakeEv;
@@ -654,10 +798,7 @@ static void reactorStartOnce(void)
     WakeEv.data.fd = Reactor.WakeEventFd;
     if (epoll_ctl(Reactor.EpollFd, EPOLL_CTL_ADD, Reactor.WakeEventFd, &WakeEv) != 0)
     {
-        close(Reactor.WakeEventFd);
-        close(Reactor.EpollFd);
-        Reactor.WakeEventFd = -1;
-        Reactor.EpollFd = -1;
+        reactorCloseOsHandles();
         return;
     }
 #else
@@ -666,11 +807,7 @@ static void reactorStartOnce(void)
     Reactor.WakePipe[1] = -1;
     if (Reactor.KqFd < 0 || pipe(Reactor.WakePipe) != 0)
     {
-        if (Reactor.KqFd >= 0)
-        {
-            close(Reactor.KqFd);
-            Reactor.KqFd = -1;
-        }
+        reactorCloseOsHandles();
         return;
     }
     palSetCloexec(Reactor.KqFd);
@@ -682,27 +819,31 @@ static void reactorStartOnce(void)
     EV_SET(&WakeEv, (uintptr_t)Reactor.WakePipe[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
     if (kevent(Reactor.KqFd, &WakeEv, 1, NULL, 0, NULL) < 0)
     {
-        close(Reactor.WakePipe[0]);
-        close(Reactor.WakePipe[1]);
-        close(Reactor.KqFd);
-        Reactor.WakePipe[0] = -1;
-        Reactor.WakePipe[1] = -1;
-        Reactor.KqFd = -1;
+        reactorCloseOsHandles();
         return;
     }
 #endif
+    osLockAcquire(&Reactor.Lock);
+    Reactor.Running = true;
+    osLockRelease(&Reactor.Lock);
     if (osThreadCreate(&Reactor.Thread, reactorWorkerMain, NULL) != 0)
     {
+        osLockAcquire(&Reactor.Lock);
+        Reactor.Running = false;
+        osLockRelease(&Reactor.Lock);
+        reactorCloseOsHandles();
         return;
     }
-    Reactor.Running = true;
-    (void)atexit(reactorShutdownAtExit);
+    inkExitRegisterLateCleanup(reactorShutdownAtExit);
 }
 
 static bool ensureReactorStarted(void)
 {
     osCallOnce(&ReactorOnce, reactorStartOnce);
-    return Reactor.Running;
+    osLockAcquire(&Reactor.Lock);
+    const bool Live = Reactor.Running && !Reactor.Stopping;
+    osLockRelease(&Reactor.Lock);
+    return Live;
 }
 
 typedef struct InkNetWaitFrame
@@ -735,16 +876,36 @@ static void netWaitCancelEntry(InkNetWaitFrame* F)
             NeedWakeReactor = true;
         }
 #if defined(__linux__)
-        linuxUpdateFdInterestLocked((int)Entry->Sock);
+        (void)linuxUpdateFdInterestLocked((int)Entry->Sock);
+#elif !defined(_WIN32)
+        (void)bsdUpdateFdInterestLocked((int)Entry->Sock);
 #endif
     }
+#if defined(_WIN32)
+    const bool MustWaitPoll = (Entry->InPoll != 0U && Reactor.Running && !Reactor.Stopping);
+#endif
     osLockRelease(&Reactor.Lock);
 
     inkWakeRelease(&WakeToDrop);
-    if (NeedWakeReactor)
+    if (NeedWakeReactor
+#if defined(_WIN32)
+        || MustWaitPoll
+#endif
+    )
     {
         reactorSignalWake();
     }
+#if defined(_WIN32)
+    if (MustWaitPoll)
+    {
+        osLockAcquire(&Reactor.Lock);
+        while (Entry->InPoll != 0U && Reactor.Running && !Reactor.Stopping)
+        {
+            osCondWait(&Reactor.PollDoneCond, &Reactor.Lock);
+        }
+        osLockRelease(&Reactor.Lock);
+    }
+#endif
     reactorEntryRelease(Entry);
 }
 
@@ -771,7 +932,7 @@ static uint8_t netWaitPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         // Fast non-blocking readiness probe before registering with the reactor thread.
         uint32_t FastRevents = 0U;
         int32_t FastErr = 0;
-        const int32_t FastRc = __ink_net_poll_once(F->Sock, F->Events, 0, &FastRevents, &FastErr);
+        const int32_t FastRc = palNetPollOnce(F->Sock, F->Events, 0, &FastRevents, &FastErr);
         if (FastRc != 0)
         {
             if (Out != NULL)
@@ -802,11 +963,32 @@ static uint8_t netWaitPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
         osLockAcquire(&Reactor.Lock);
         Entry->Next = Reactor.Entries;
         Reactor.Entries = Entry;
+        int RegErr = 0;
 #if defined(__linux__)
-        linuxUpdateFdInterestLocked((int)Entry->Sock);
+        RegErr = linuxUpdateFdInterestLocked((int)Entry->Sock);
 #elif !defined(_WIN32)
-        bsdRegisterEntryLocked((int)Entry->Sock, Entry->Events);
+        RegErr = bsdUpdateFdInterestLocked((int)Entry->Sock);
 #endif
+        if (RegErr != 0)
+        {
+            if (reactorUnlinkEntryLocked(Entry))
+            {
+                --Entry->RefCount;
+            }
+            Entry->Completed = 1U;
+            InkWakeRecord* WakeToDrop = Entry->Wake;
+            Entry->Wake = NULL;
+            osLockRelease(&Reactor.Lock);
+            inkWakeRelease(&WakeToDrop);
+            reactorEntryRelease(Entry);
+            F->Entry = NULL;
+            if (Out != NULL)
+            {
+                const InkNetWaitResult Res = {INK_POLL_EVENT_ERR, (int32_t)RegErr};
+                memcpy(Out, &Res, sizeof(Res));
+            }
+            return INK_POLL_READY;
+        }
         osLockRelease(&Reactor.Lock);
         reactorSignalWake();
         return INK_POLL_PENDING;

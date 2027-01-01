@@ -114,8 +114,30 @@ static uint32_t winAttrTagToFileType(DWORD Attr, DWORD ReparseTag)
 
 static DWORD winQueryReparseTag(const wchar_t* WidePath)
 {
+    size_t Len = wcslen(WidePath);
+    while (Len > 1U && (WidePath[Len - 1U] == L'\\' || WidePath[Len - 1U] == L'/'))
+    {
+        if (Len == 3U && WidePath[1] == L':')
+        {
+            break;
+        }
+        --Len;
+    }
+    wchar_t* Trimmed = NULL;
+    const wchar_t* QueryPath = WidePath;
+    if (WidePath[Len] != L'\0')
+    {
+        Trimmed = (wchar_t*)malloc((Len + 1U) * sizeof(wchar_t));
+        if (Trimmed != NULL)
+        {
+            memcpy(Trimmed, WidePath, Len * sizeof(wchar_t));
+            Trimmed[Len] = L'\0';
+            QueryPath = Trimmed;
+        }
+    }
     WIN32_FIND_DATAW FindData;
-    HANDLE Find = FindFirstFileW(WidePath, &FindData);
+    HANDLE Find = FindFirstFileW(QueryPath, &FindData);
+    free(Trimmed);
     if (Find == INVALID_HANDLE_VALUE)
     {
         return 0U;
@@ -338,17 +360,23 @@ int64_t __ink_fs_open(const uint8_t* PathPtr, size_t PathLen, uint32_t Flags, ui
     {
         Access |= GENERIC_READ;
     }
-    if ((Flags & INK_FS_OPEN_TRUNCATE) != 0U)
+    if ((Flags & INK_FS_OPEN_APPEND) != 0U)
     {
-        Access |= GENERIC_WRITE;
-    }
-    else if ((Flags & INK_FS_OPEN_APPEND) != 0U)
-    {
+        // On Windows, FILE_APPEND_DATA only appends atomically to EOF when FILE_WRITE_DATA is NOT set.
+        // Only add FILE_WRITE_DATA when truncation is also requested (CreateFileW requires it for TRUNCATE_EXISTING/CREATE_ALWAYS).
         Access |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+        if ((Flags & INK_FS_OPEN_TRUNCATE) != 0U)
+        {
+            Access |= FILE_WRITE_DATA;
+        }
     }
-    else if ((Flags & INK_FS_OPEN_WRITE) != 0U)
+    else if ((Flags & (INK_FS_OPEN_WRITE | INK_FS_OPEN_TRUNCATE)) != 0U)
     {
         Access |= GENERIC_WRITE;
+    }
+    if (Access == 0U)
+    {
+        Access = GENERIC_READ;
     }
     DWORD Disposition = OPEN_EXISTING;
     if ((Flags & INK_FS_OPEN_CREATE_NEW) != 0U)
@@ -805,6 +833,12 @@ int32_t __ink_fs_copy(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* DstPt
         palSetErr(OutErr, SavedErr);
         return -1;
     }
+    if (S_ISDIR(SrcSt.st_mode))
+    {
+        __ink_fs_close(InH, NULL);
+        palSetErr(OutErr, EISDIR);
+        return -1;
+    }
     char* DstPath = palUtf8ToCStrAlloc(DstPtr, DstLen);
     if (DstPath == NULL)
     {
@@ -996,18 +1030,50 @@ int32_t __ink_fs_read_link(const uint8_t* PathPtr, size_t PathLen, uint8_t* OutB
     const InkWinReparseDataBuffer* Reparse = (const InkWinReparseDataBuffer*)RawBuf;
     const wchar_t* Target = NULL;
     size_t TargetWChars = 0U;
+    if (Returned < offsetof(InkWinReparseDataBuffer, Data))
+    {
+        free(RawBuf);
+        palSetErr(OutErr, (int32_t)ERROR_INVALID_DATA);
+        return INK_PAL_BUF_ERR;
+    }
     if (Reparse->ReparseTag == IO_REPARSE_TAG_SYMLINK)
     {
+        const size_t PathBase = offsetof(InkWinReparseDataBuffer, Data.SymbolicLinkReparseBuffer.PathBuffer);
+        if ((size_t)Returned < PathBase)
+        {
+            free(RawBuf);
+            palSetErr(OutErr, (int32_t)ERROR_INVALID_DATA);
+            return INK_PAL_BUF_ERR;
+        }
         const USHORT Offset = Reparse->Data.SymbolicLinkReparseBuffer.PrintNameLength > 0U ? Reparse->Data.SymbolicLinkReparseBuffer.PrintNameOffset : Reparse->Data.SymbolicLinkReparseBuffer.SubstituteNameOffset;
         const USHORT ByteLen = Reparse->Data.SymbolicLinkReparseBuffer.PrintNameLength > 0U ? Reparse->Data.SymbolicLinkReparseBuffer.PrintNameLength : Reparse->Data.SymbolicLinkReparseBuffer.SubstituteNameLength;
-        Target = (const wchar_t*)((const uint8_t*)Reparse->Data.SymbolicLinkReparseBuffer.PathBuffer + Offset);
+        if ((Offset % sizeof(wchar_t)) != 0U || (ByteLen % sizeof(wchar_t)) != 0U || (size_t)Offset + (size_t)ByteLen > (size_t)Returned - PathBase)
+        {
+            free(RawBuf);
+            palSetErr(OutErr, (int32_t)ERROR_INVALID_DATA);
+            return INK_PAL_BUF_ERR;
+        }
+        Target = (const wchar_t*)(RawBuf + PathBase + Offset);
         TargetWChars = (size_t)ByteLen / sizeof(wchar_t);
     }
     else if (Reparse->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
     {
+        const size_t PathBase = offsetof(InkWinReparseDataBuffer, Data.MountPointReparseBuffer.PathBuffer);
+        if ((size_t)Returned < PathBase)
+        {
+            free(RawBuf);
+            palSetErr(OutErr, (int32_t)ERROR_INVALID_DATA);
+            return INK_PAL_BUF_ERR;
+        }
         const USHORT Offset = Reparse->Data.MountPointReparseBuffer.PrintNameLength > 0U ? Reparse->Data.MountPointReparseBuffer.PrintNameOffset : Reparse->Data.MountPointReparseBuffer.SubstituteNameOffset;
         const USHORT ByteLen = Reparse->Data.MountPointReparseBuffer.PrintNameLength > 0U ? Reparse->Data.MountPointReparseBuffer.PrintNameLength : Reparse->Data.MountPointReparseBuffer.SubstituteNameLength;
-        Target = (const wchar_t*)((const uint8_t*)Reparse->Data.MountPointReparseBuffer.PathBuffer + Offset);
+        if ((Offset % sizeof(wchar_t)) != 0U || (ByteLen % sizeof(wchar_t)) != 0U || (size_t)Offset + (size_t)ByteLen > (size_t)Returned - PathBase)
+        {
+            free(RawBuf);
+            palSetErr(OutErr, (int32_t)ERROR_INVALID_DATA);
+            return INK_PAL_BUF_ERR;
+        }
+        Target = (const wchar_t*)(RawBuf + PathBase + Offset);
         TargetWChars = (size_t)ByteLen / sizeof(wchar_t);
     }
     else
@@ -1017,6 +1083,10 @@ int32_t __ink_fs_read_link(const uint8_t* PathPtr, size_t PathLen, uint8_t* OutB
         return INK_PAL_BUF_ERR;
     }
     const int32_t Status = winEmitStrippedNtPath(Target, TargetWChars, OutBuf, OutCap, OutLen, OutErr);
+    if (Status == INK_PAL_BUF_ERR && OutErr != NULL && *OutErr == 0)
+    {
+        *OutErr = INK_OS_EINVAL;
+    }
     free(RawBuf);
     return Status;
 #else
@@ -1208,6 +1278,12 @@ void* __ink_fs_dir_open(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
     free(Pattern);
     if (Iter->FindHandle == INVALID_HANDLE_VALUE)
     {
+        if (Err == ERROR_FILE_NOT_FOUND)
+        {
+            Iter->HasBuffered = false;
+            Iter->Done = true;
+            return Iter;
+        }
         free(Iter);
         palSetErr(OutErr, (int32_t)Err);
         return NULL;
@@ -1292,7 +1368,12 @@ int32_t __ink_fs_dir_next(void* IterRaw, uint8_t* OutNameBuf, size_t NameCap, si
             return INK_PAL_BUF_DIR_TOO_SMALL;
         }
         Iter->HasBuffered = false;
-        return Status == INK_PAL_BUF_OK ? 1 : -1;
+        if (Status != INK_PAL_BUF_OK)
+        {
+            palSetErr(OutErr, INK_OS_EINVAL);
+            return -1;
+        }
+        return 1;
     }
     return 0;
 #else

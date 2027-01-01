@@ -2,15 +2,40 @@
 
 from std.core import Hasher, Hashable, Result;
 from std.core.util import splitMix64Mix;
-
-#[abi("C"), linkImport("__ink_rand_seed_u64")]
-private func rtRandSeedU64() -> u64;
+from std.atomic import Atomic, MemoryOrder;
 
 #[abi("C"), linkImport("__ink_rand_os_bytes")]
 private func rtRandOsBytes(buf: *u8, len: usize) -> bool;
 
+#[abi("C"), linkImport("__ink_time_monotonic_ns")]
+private func rtTimeMonotonicNs() -> u64;
+
+private const processSeedState: Atomic[u64] = Atomic[u64](0);
+private const hashFallbackCounter: Atomic[u64] = Atomic[u64](1);
+
 public func defaultSeed() -> u64 {
-    return rtRandSeedU64();
+    const existing = processSeedState.load(MemoryOrder.Acquire);
+    if (existing != 0) {
+        return existing;
+    }
+    var raw: array[u8, 8] = [0; 8];
+    const dst: mut_slice[u8] = raw;
+    var candidate: u64 = 0;
+    if (rtRandOsBytes(dst.asMutPtr(), 8)) {
+        for (var i: usize = 0; i < 8; i += 1) {
+            candidate |= cast[u64](raw[i]) << cast[u32](i * 8);
+        }
+    } else {
+        candidate = splitMix64Mix(rtTimeMonotonicNs() ^ 0x9E3779B97F4A7C15);
+    }
+    if (candidate == 0) {
+        candidate = 0x243F6A8885A308D3;
+    }
+    var expected: u64 = 0;
+    if (processSeedState.compareExchange(expected, candidate, MemoryOrder.AcqRel, MemoryOrder.Acquire)) {
+        return candidate;
+    }
+    return expected;
 }
 
 public func mixHash64(v: u64) -> u64 {
@@ -33,7 +58,8 @@ public func randomHashKeys() -> tuple[u64, u64] {
         }
         return (k0, k1);
     }
-    const base = rtRandSeedU64();
+    const seq = hashFallbackCounter.fetchAdd(1, MemoryOrder.Relaxed);
+    const base = defaultSeed() ^ seq.wrappingMul(0x9E3779B97F4A7C15);
     const k0 = mixHash64(base ^ 0x243F6A8885A308D3);
     const k1 = mixHash64(k0 ^ 0xA0761D6478BD642F);
     return (k0, k1);
@@ -367,10 +393,15 @@ public func hashInto(value: &const T, hasher: &Hasher) -> void {
     } elif (kind == TypeKind.Ptr || kind == TypeKind.ConstPtr) ${
         hasher.writeU64(cast[u64](ptrAddr(value)));
     } elif (kind == TypeKind.Array || kind == TypeKind.Slice || kind == TypeKind.MutSlice) ${
-        const n = value.len();
-        hasher.writeU64(cast[u64](n));
-        for (var i: usize = 0; i < n; i += 1) {
-            hashInto(value.getUnchecked(i), hasher);
+        comptime if (info.elementType.hasValue() && info.elementType.value() == u8) ${
+            const bytes: slice[u8] = value;
+            hasher.write(bytes);
+        } else ${
+            const n = value.len();
+            hasher.writeU64(cast[u64](n));
+            for (var i: usize = 0; i < n; i += 1) {
+                hashInto(value.getUnchecked(i), hasher);
+            }
         }
     } elif (kind == TypeKind.Tuple) ${
         hasher.writeU64(cast[u64](info.tupleElems.len()));
@@ -417,7 +448,8 @@ public func hashValueWithKeys(value: &const T, k0: u64, k1: u64) -> u64 {
 
 template[T: type]
 public func hashValueKeyed(value: &const T) -> u64 {
-    var hasher = SipHasher.random();
+    const s = defaultSeed();
+    var hasher = SipHasher.withKeys(s, mixHash64(s ^ 0xA0761D6478BD642F));
     hashInto[T](value, hasher);
     return hasher.finish();
 }

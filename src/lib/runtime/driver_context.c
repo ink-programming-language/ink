@@ -15,8 +15,3 @@ void inkTaskSetCurrentDriver(struct InkDriverRecord* Driver)
 {
     CurrentDriver = Driver;
 }
-
-void* __ink_current_driver(void)
-{
-    return CurrentDriver;
-}

@@ -45,6 +45,9 @@ public func formatUnsignedDecimalBytes(value: u64, out: mut_slice[u8]) -> usize 
     }
     var cur: u64 = value;
     while (cur > 0) {
+        if (pos == 0) {
+            return out.len();
+        }
         pos -= 1;
         out[pos] = cast[u8](48 + (cur % 10));
         cur = cur / 10;
@@ -59,14 +62,17 @@ public func formatSignedDecimalBytes(value: i64, out: mut_slice[u8]) -> usize {
         return formatUnsignedDecimalBytes(cast[u64](value), out);
     }
     var pos: usize = out.len();
-    if (pos == 0) {
-        return 0;
+    if (pos < 2) {
+        return out.len();
     }
     // Avoid overflow on i64.MIN (-9223372036854775808) by peeling off the last digit first.
     pos -= 1;
     out[pos] = cast[u8](48 + cast[u64](-(value % 10)));
     var cur: u64 = cast[u64](-(value / 10));
     while (cur > 0) {
+        if (pos <= 1) {
+            return out.len();
+        }
         pos -= 1;
         out[pos] = cast[u8](48 + (cur % 10));
         cur = cur / 10;
@@ -91,6 +97,9 @@ public func formatUnsignedRadixBytes(value: u64, radix: u32, uppercase: bool, ou
     const alphaBase: u8 = if (uppercase) cast[u8](55) else cast[u8](87);
     var cur: u64 = value;
     while (cur > 0) {
+        if (pos == 0) {
+            return out.len();
+        }
         pos -= 1;
         const d: u8 = cast[u8](cur % base);
         if (d < 10) {
@@ -111,6 +120,9 @@ public func formatSignedRadixBytes(value: i64, radix: u32, uppercase: bool, out:
     if (value >= 0) {
         return formatUnsignedRadixBytes(cast[u64](value), radix, uppercase, out);
     }
+    if (out.len() < 2) {
+        return out.len();
+    }
     const base: i64 = cast[i64](radix);
     const alphaBase: u8 = if (uppercase) cast[u8](55) else cast[u8](87);
     var pos: usize = out.len();
@@ -124,6 +136,9 @@ public func formatSignedRadixBytes(value: i64, radix: u32, uppercase: bool, out:
     var cur: u64 = cast[u64](-(value / base));
     const ubase: u64 = cast[u64](radix);
     while (cur > 0) {
+        if (pos <= 1) {
+            return out.len();
+        }
         pos -= 1;
         const d: u8 = cast[u8](cur % ubase);
         if (d < 10) {
@@ -138,24 +153,28 @@ public func formatSignedRadixBytes(value: i64, radix: u32, uppercase: bool, out:
     return pos;
 }
 
-// Encode a Unicode scalar value as UTF-8 into `out` (len >= utf8ScalarByteLen(ch)) and return byte length (1..=4).
+// Encode a Unicode scalar value as UTF-8 into `out` (len >= utf8ScalarByteLen(ch)) and return byte length (1..=4), or 0 if `out` is too small.
 public func encodeUtf8Scalar(ch: char, out: mut_slice[u8]) -> usize {
     const code: u32 = cast[u32](ch);
     if (code <= 0x7F) {
+        if (out.len() < 1) { return 0; }
         out[0] = cast[u8](code);
         return 1;
     }
     if (code <= 0x7FF) {
+        if (out.len() < 2) { return 0; }
         out[0] = cast[u8](0xC0 | (code >> 6));
         out[1] = cast[u8](0x80 | (code & 0x3F));
         return 2;
     }
     if (code <= 0xFFFF) {
+        if (out.len() < 3) { return 0; }
         out[0] = cast[u8](0xE0 | (code >> 12));
         out[1] = cast[u8](0x80 | ((code >> 6) & 0x3F));
         out[2] = cast[u8](0x80 | (code & 0x3F));
         return 3;
     }
+    if (out.len() < 4) { return 0; }
     out[0] = cast[u8](0xF0 | (code >> 18));
     out[1] = cast[u8](0x80 | ((code >> 12) & 0x3F));
     out[2] = cast[u8](0x80 | ((code >> 6) & 0x3F));

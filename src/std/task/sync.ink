@@ -161,16 +161,21 @@ public struct CancellationToken {
         return fromCallback[void](lambda[st = move(st)](src: CompletionSource[void]) -> func() -> void {
             const s: &const CancelState = st.get();
             var id: u64 = 0;
+            var alreadyCancelled = false;
             {
                 var g = s.mtx.lock();
                 _ = &g;
                 if (s.cancelled.load(MemoryOrder.Acquire) != 0) {
-                    _ = src.complete();
-                    return lambda[src = move(src)]() -> void {
-                        src.confirmStopped();
-                    };
+                    alreadyCancelled = true;
+                } else {
+                    id = s.waiters.push(src);
                 }
-                id = s.waiters.push(src);
+            }
+            if (alreadyCancelled) {
+                _ = src.complete();
+                return lambda[src = move(src)]() -> void {
+                    src.confirmStopped();
+                };
             }
             return lambda[st = st.clone(), src = move(src), id]() -> void {
                 const sh: &const CancelState = st.get();
@@ -470,7 +475,7 @@ public struct AsyncSemaphorePermit {
         owned.dropPermit();
     }
 
-    private func dropPermit(&self) -> void {
+    func dropPermit(&self) -> void {
         if (!self.active) {
             return;
         }
@@ -583,6 +588,8 @@ public struct AsyncMutexGuard {
         if (addrOf(self) == addrOf(other)) {
             return;
         }
+        // Release self's current permit immediately instead of deferring unlock until other drops.
+        self.permit.dropPermit();
         swap(self.permit, other.permit);
         swap(self.inner, other.inner);
     }

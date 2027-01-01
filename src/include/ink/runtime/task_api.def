@@ -21,7 +21,6 @@ INK_TASK_API(void, __ink_mt_handle_destroy, (void* handle))
 
 // Built-in wait source task constructors for std.task.
 INK_TASK_API(void, __ink_yield_now_create, (void** out_frame, const InkTaskDispatch** out_dispatch))
-INK_TASK_API(void, __ink_sleep_create, (uint64_t milliseconds, void** out_frame, const InkTaskDispatch** out_dispatch))
 INK_TASK_API(void, __ink_sleep_ns_create, (uint64_t nanoseconds, void** out_frame, const InkTaskDispatch** out_dispatch))
 INK_TASK_API(void, __ink_sleep_until_ns_create, (uint64_t deadline_ns, void** out_frame, const InkTaskDispatch** out_dispatch))
 
@@ -45,7 +44,6 @@ INK_TASK_API(void*, __ink_join_take_next, (void* combination))
 INK_TASK_API(void, __ink_join_release, (void* combination))
 
 // Timeout runtime adapters.
-INK_TASK_API(void, __ink_timeout_create, (void* frame, const InkTaskDispatch* dispatch, uint64_t milliseconds, size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const InkTaskDispatch** out_dispatch))
 INK_TASK_API(void, __ink_timeout_ns_create, (void* frame, const InkTaskDispatch* dispatch, uint64_t nanoseconds, size_t result_size, size_t result_align, void (*result_drop)(void*), void** out_frame, const InkTaskDispatch** out_dispatch))
 
 // CompletionSource / fromCallback runtime adapter.

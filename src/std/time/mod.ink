@@ -181,7 +181,15 @@ public struct Duration : Display {
         const totalNanos = cast[u64](self.nanos) * f;
         const carry = totalNanos / NanosPerSec;
         const remNanos = cast[u32](totalNanos % NanosPerSec);
-        return Duration(secs = satMulU64(self.secs, f).saturatingAdd(carry), nanos = remNanos);
+        const prodOpt = self.secs.checkedMul(f);
+        if (!prodOpt.hasValue()) {
+            return Self.MAX;
+        }
+        const secsOpt = prodOpt.value().checkedAdd(carry);
+        if (!secsOpt.hasValue()) {
+            return Self.MAX;
+        }
+        return Duration(secs = secsOpt.value(), nanos = remNanos);
     }
 
     public func checkedDiv(&const self, divisor: u32) -> optional[Duration] {
@@ -397,8 +405,8 @@ public struct DateTime : Display {
         }
         const era = floorDivI64(y, 400);
         const yoe = cast[u64](y - era * 400);
-        const m = cast[u64](self.month);
-        const d = cast[u64](self.day);
+        const m = if (self.month < 1) cast[u64](1) else cast[u64](self.month);
+        const d = if (self.day < 1) cast[u64](1) else cast[u64](self.day);
         const mp = if (m > 2) (m - 3) else (m + 9);
         const doy = (153 * mp + 2) / 5 + d - 1;
         const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
@@ -454,7 +462,7 @@ public struct DateTime : Display {
         const hour = hRes.value();
         const minute = miRes.value();
         const second = sRes.value();
-        if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 60) {
+        if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 60 || (second == 60 && (hour != 23 || minute != 59))) {
             return Result[DateTime, ParseTimeError].err(ParseTimeError("out-of-range calendar field in RFC 3339"));
         }
         var pos: usize = 19;

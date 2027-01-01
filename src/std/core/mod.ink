@@ -1695,7 +1695,14 @@ extend slice[T] {
             } elif (target < self.getUnchecked(mid)) {
                 hi = mid;
             } else {
-                return Result[usize, usize].ok(mid);
+                comptime if (hasEq(T)) ${
+                    if (self.getUnchecked(mid) == target) {
+                        return Result[usize, usize].ok(mid);
+                    }
+                    return Result[usize, usize].err(mid);
+                } else ${
+                    return Result[usize, usize].ok(mid);
+                }
             }
         }
         return Result[usize, usize].err(lo);
@@ -1931,7 +1938,7 @@ private func ensureU8Cap(buf: &mut_slice[u8], len: usize, extra: usize) -> void 
         newCap = 32;
     }
     while (newCap < need) {
-        if (newCap > (usize.MAX >> 1)) {
+        if (newCap > (cast[usize](isize.MAX) >> 1)) {
             newCap = need;
             break;
         }

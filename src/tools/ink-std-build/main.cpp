@@ -150,6 +150,10 @@ namespace
             {
                 return std::unexpected(makeDiagnostic<DiagnosticKind::DriverSourceReadFailed>({}, ManifestUtf8, "package entry missing non-empty 'name'"));
             }
+            if (NameStr->find('/') != std::string::npos || NameStr->find('\\') != std::string::npos || NameStr->find("..") != std::string::npos)
+            {
+                return std::unexpected(makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, *NameStr, "package name must not contain path separators or '..'"));
+            }
             Spec.Name = *NameStr;
             Spec.Version = formats::getStringOr(*Obj, "version", DefaultPackageSemVer);
             const std::string ModeStr = formats::getStringOr(*Obj, "bootstrapMode", "normal");
@@ -160,7 +164,15 @@ namespace
             }
             Spec.BootstrapMode = *Mode;
             Spec.RootMode = formats::getStringOr(*Obj, "rootMode", "directory");
+            if (Spec.RootMode != "single-file" && Spec.RootMode != "directory")
+            {
+                return std::unexpected(makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, Spec.Name, "unknown rootMode '" + Spec.RootMode + "'"));
+            }
             Spec.PackageRoot = formats::getStringOr(*Obj, "packageRoot");
+            if (Spec.RootMode == "directory" && Spec.PackageRoot.empty())
+            {
+                return std::unexpected(makeDiagnostic<DiagnosticKind::DriverInvalidArgument>({}, Spec.Name, "directory rootMode requires non-empty 'packageRoot'"));
+            }
 
             const auto* SrcsVal = formats::findKey(*Obj, "sources");
             const auto* SrcsArr = SrcsVal != nullptr ? SrcsVal->asArray() : nullptr;

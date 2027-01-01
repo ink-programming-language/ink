@@ -48,9 +48,12 @@ public func assertMsg(cond: bool, msg: &const string) -> void {
     }
 }
 
-public func debugAssert(cond: bool, msg: &const string = "debug assertion failed") -> void {
+public func debugAssert(cond: bool, msg: &const string = "") -> void {
     #if (build.mode == BuildMode.Debug)
     if (!cond) {
+        if (msg.isEmpty()) {
+            panic("debug assertion failed");
+        }
         panic("debug assertion failed: " + msg);
     }
     #else
@@ -134,7 +137,7 @@ private func appendStrBytes(buf: &mut_slice[u8], len: &usize, text: &const strin
     if (need > buf.len()) {
         var newCap = if (buf.len() == 0) cast[usize](128) else buf.len();
         while (newCap < need) {
-            if (newCap > (usize.MAX >> 1)) {
+            if (newCap > (cast[usize](isize.MAX) >> 1)) {
                 newCap = need;
                 break;
             }
@@ -185,11 +188,12 @@ public struct Backtrace {
         if (maxFrames == 0) {
             return bt;
         }
-        bt.frames = allocBuffer[usize](maxFrames);
-        for (var i: usize = 0; i < maxFrames; i += 1) {
+        const capped = if (maxFrames > 128) cast[usize](128) else maxFrames;
+        bt.frames = allocBuffer[usize](capped);
+        for (var i: usize = 0; i < capped; i += 1) {
             _ = new[bt.frames.asMutPtr().add(cast[isize](i))] usize(0);
         }
-        bt.count = rtBacktraceCapture(bt.frames.asMutPtr(), maxFrames, skipFrames);
+        bt.count = rtBacktraceCapture(bt.frames.asMutPtr(), capped, skipFrames);
         return bt;
     }
 

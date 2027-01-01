@@ -176,7 +176,8 @@ public struct JsonValue {
         }
         if (self.tag == JsonTag.NumF64) {
             const v = self.payload.f64Val;
-            if (v.isFinite() && v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
+            // Strict lower bound > -2^63 avoids rounding out-of-range negative integers (e.g. i64.MIN - 1) to i64.MIN.
+            if (v.isFinite() && v > -9223372036854775808.0 && v < 9223372036854775808.0) {
                 const iv = cast[i64](v);
                 if (cast[f64](iv) == v) {
                     return optional[i64](iv);
@@ -1100,7 +1101,17 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
             if (!errOpt.hasValue()) {
                 const jsonField = val.get(comptime(f.name));
                 if (jsonField == nullptr) {
-                    errOpt = optional[JsonError](JsonError("missing JSON field '" + comptime(f.name) + "'"));
+                    comptime if (isJsonOptionalType(f.fieldType)) ${
+                        const nullVal = JsonValue.null();
+                        var fRes = fromJsonFieldIntoAt[$(f.fieldType)](nullVal, rawBase, comptime(f.offset.value()));
+                        if (fRes.isErr()) {
+                            errOpt = optional[JsonError](fRes.takeError());
+                        } else {
+                            initCount += 1;
+                        }
+                    } else ${
+                        errOpt = optional[JsonError](JsonError("missing JSON field '" + comptime(f.name) + "'"));
+                    }
                 } else {
                     var fRes = fromJsonFieldIntoAt[$(f.fieldType)](*jsonField, rawBase, comptime(f.offset.value()));
                     if (fRes.isErr()) {
@@ -1112,12 +1123,17 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
             }
         }
         if (errOpt.hasValue()) {
-            var curIdx: usize = 0;
-            comptime for (f in typeInfo(T).fields) {
-                if (curIdx < initCount) {
-                    dropJsonFieldAt[$(f.fieldType)](rawBase, comptime(f.offset.value()));
+            // Drop initialized fields in reverse declaration order.
+            var remaining = initCount;
+            while (remaining > 0) {
+                remaining -= 1;
+                var curIdx: usize = 0;
+                comptime for (f in typeInfo(T).fields) {
+                    if (curIdx == remaining) {
+                        dropJsonFieldAt[$(f.fieldType)](rawBase, comptime(f.offset.value()));
+                    }
+                    curIdx += 1;
                 }
-                curIdx += 1;
             }
             return Result[T, JsonError].err(errOpt.take());
         }

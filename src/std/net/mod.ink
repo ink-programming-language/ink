@@ -3,11 +3,12 @@
 from std.core import Display, Result, TextSink;
 from std.core.util import decodeHexNibble;
 from std.collections import List;
+from std.memory import Arc;
 from std.fmt import StringBuilder;
 from std.fmt.strconv import formatHex;
 from std.io import Closer, IoError, IoErrorKind, Reader, Writer;
 from std.time import Duration;
-from std.task import Task, timeout, waitIoReady;
+from std.task import PollEventRead, PollEventWrite, Task, timeout, waitIoReady;
 
 #[abi("C"), linkImport("__ink_net_tcp_listen")]
 private func rtNetTcpListen(ipBytes: *const u8, isV6: u8, port: u16, backlog: i32, outPort: *u16, outErr: *i32) -> i64;
@@ -63,9 +64,6 @@ private func rtNetUdpRecvFrom(sock: i64, buf: *u8, len: usize, outIp: *u8, outV6
 #[abi("C"), linkImport("__ink_net_resolve_host")]
 private func rtNetResolveHost(hostPtr: *const u8, hostLen: usize, port: u16, outIps: *u8, outV6s: *u8, outPorts: *u16, maxAddrs: usize, outCount: *usize, outErr: *i32) -> i32;
 
-private comptime const PollEventRead: u32 = 1;
-private comptime const PollEventWrite: u32 = 2;
-
 private func timeoutToMillis(timeout: Duration) -> u64 {
     var ms = timeout.asMillis();
     if (ms == 0 && !timeout.isZero()) {
@@ -76,7 +74,7 @@ private func timeoutToMillis(timeout: Duration) -> u64 {
 
 private func parsePortStrict(bytes: slice[u8]) -> optional[u16] {
     const n = bytes.len();
-    if (n == 0 || n > 5) {
+    if (n == 0 || n > 5 || (n > 1 && bytes[0] == 48)) {
         return optional[u16]();
     }
     var acc: u32 = 0;
@@ -576,6 +574,12 @@ private struct RawSocket {
     public func raw(&const self) -> i64 { return self.sock; }
     public func isOpen(&const self) -> bool { return self.sock >= 0; }
 
+    public func takeRaw(&self) -> i64 {
+        const s = self.sock;
+        self.sock = -1;
+        return s;
+    }
+
     public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
         if (self.sock < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
         if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
@@ -649,6 +653,9 @@ private struct RawSocket {
 
     public func setTimeout(&self, isRead: bool, timeout: optional[Duration]) -> Result[tuple[], IoError] {
         if (self.sock < 0) { return Result[tuple[], IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        if (timeout.hasValue() && timeout.value().isZero()) {
+            return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "cannot set a zero timeout; pass None to clear timeout"));
+        }
         const ms: u64 = if (timeout.hasValue()) timeoutToMillis(timeout.value()) else cast[u64](0);
         var err: i32 = 0;
         if (rtNetSockSetTimeout(self.sock, if (isRead) cast[u8](1) else cast[u8](0), ms, addrOf(err)) != 0) {
@@ -699,6 +706,9 @@ public struct TcpStream : Reader, Writer, Closer {
     }
 
     public static func connectTimeout(addr: SocketAddr, dur: Duration) -> Result[TcpStream, IoError] {
+        if (dur.isZero()) {
+            return Result[TcpStream, IoError].err(IoError(IoErrorKind.InvalidInput, "connect timeout must be greater than zero"));
+        }
         var err: i32 = 0;
         const s = rtNetTcpConnect(addr.ip.rawBytesPtr(), addr.ip.rawIsV6(), addr.port, timeoutToMillis(dur), addrOf(err));
         if (s < 0) {
@@ -708,6 +718,7 @@ public struct TcpStream : Reader, Writer, Closer {
     }
 
     func rawSocket(&const self) -> i64 { return self.raw.raw(); }
+    func takeRawSocket(&self) -> i64 { return self.raw.takeRaw(); }
 
     public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] { return self.raw.read(buf); }
     public func write(&self, buf: slice[u8]) -> Result[usize, IoError] { return self.raw.write(buf); }
@@ -1009,11 +1020,170 @@ public struct AsyncTcpStream : AsyncReader, AsyncWriter, Closer {
         return self.inner.close();
     }
 
+    public func intoSplit(self) -> tuple[AsyncTcpReadHalf, AsyncTcpWriteHalf] {
+        var owned = move(self);
+        const rawFd = owned.inner.takeRawSocket();
+        var shared = Arc[SharedAsyncSocket].make(rawFd);
+        var wr = AsyncTcpWriteHalf(shared.clone());
+        var rd = AsyncTcpReadHalf(move(shared));
+        return (move(rd), move(wr));
+    }
+
     public func __move_assign__(&self, other: &Self) -> void {
         if (addrOf(self) == addrOf(other)) { return; }
         _ = self.inner.close();
         swap(self.inner, other.inner);
     }
+}
+
+#[noncopyable, nonmovable]
+private struct SharedAsyncSocket {
+    public var sock: i64;
+
+    public func __construct__(&self, sock: i64) -> void {
+        self.sock = sock;
+    }
+
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] {
+        if (self.sock < 0) { return Result[SocketAddr, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        var ip: array[u8, 16] = [0; 16];
+        var isV6: u8 = 0;
+        var port: u16 = 0;
+        var err: i32 = 0;
+        const ipMut: mut_slice[u8] = ip;
+        if (rtNetSockLocalAddr(self.sock, ipMut.asMutPtr(), addrOf(isV6), addrOf(port), addrOf(err)) != 0) {
+            return Result[SocketAddr, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[SocketAddr, IoError].ok(SocketAddr(ipFromRaw(ip, isV6), port));
+    }
+
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] {
+        if (self.sock < 0) { return Result[SocketAddr, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        var ip: array[u8, 16] = [0; 16];
+        var isV6: u8 = 0;
+        var port: u16 = 0;
+        var err: i32 = 0;
+        const ipMut: mut_slice[u8] = ip;
+        if (rtNetSockPeerAddr(self.sock, ipMut.asMutPtr(), addrOf(isV6), addrOf(port), addrOf(err)) != 0) {
+            return Result[SocketAddr, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[SocketAddr, IoError].ok(SocketAddr(ipFromRaw(ip, isV6), port));
+    }
+
+    public func __deinit__(&self) -> void {
+        if (self.sock >= 0) {
+            rtNetSockClose(self.sock);
+            self.sock = -1;
+        }
+    }
+}
+
+#[noncopyable]
+public struct AsyncTcpReadHalf : AsyncReader {
+    private var shared: Arc[SharedAsyncSocket];
+
+    private func __construct__(&self, shared: Arc[SharedAsyncSocket]) -> void {
+        self.shared = move(shared);
+    }
+
+    public async func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]] {
+        const sock = self.shared.get().sock;
+        if (sock < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        while (true) {
+            var err: i32 = 0;
+            const n = rtNetSockRead(sock, buf.asMutPtr(), buf.len(), addrOf(err));
+            if (n < 0) {
+                const ioErr = IoError.fromOsError(err);
+                if (ioErr.kind == IoErrorKind.Interrupted) {
+                    continue;
+                }
+                if (ioErr.kind == IoErrorKind.WouldBlock) {
+                    var ready = await waitSocketReady(sock, PollEventRead);
+                    if (ready.isErr()) {
+                        return Result[usize, IoError].err(ready.takeError());
+                    }
+                    continue;
+                }
+                return Result[usize, IoError].err(move(ioErr));
+            }
+            return Result[usize, IoError].ok(cast[usize](n));
+        }
+    }
+
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] { return self.shared.get().localAddr(); }
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] { return self.shared.get().peerAddr(); }
+}
+
+#[noncopyable]
+public struct AsyncTcpWriteHalf : AsyncWriter {
+    private var shared: Arc[SharedAsyncSocket];
+
+    private func __construct__(&self, shared: Arc[SharedAsyncSocket]) -> void {
+        self.shared = move(shared);
+    }
+
+    public async func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]] {
+        const sock = self.shared.get().sock;
+        if (sock < 0) { return Result[usize, IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        while (true) {
+            var err: i32 = 0;
+            const n = rtNetSockWrite(sock, buf.asPtr(), buf.len(), addrOf(err));
+            if (n < 0) {
+                const ioErr = IoError.fromOsError(err);
+                if (ioErr.kind == IoErrorKind.Interrupted) {
+                    continue;
+                }
+                if (ioErr.kind == IoErrorKind.WouldBlock) {
+                    var ready = await waitSocketReady(sock, PollEventWrite);
+                    if (ready.isErr()) {
+                        return Result[usize, IoError].err(ready.takeError());
+                    }
+                    continue;
+                }
+                return Result[usize, IoError].err(move(ioErr));
+            }
+            return Result[usize, IoError].ok(cast[usize](n));
+        }
+    }
+
+    public async func flush(&self) -> Task[Result[tuple[], IoError]] {
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public async func writeAll(&self, data: slice[u8]) -> Task[Result[tuple[], IoError]] {
+        var offset: usize = 0;
+        const total = data.len();
+        while (offset < total) {
+            var w = await self.write(data[offset..total]);
+            if (w.isErr()) {
+                if (w.error().kind == IoErrorKind.Interrupted) {
+                    continue;
+                }
+                return Result[tuple[], IoError].err(w.takeError());
+            }
+            const n = w.value();
+            if (n == 0) {
+                return Result[tuple[], IoError].err(IoError(IoErrorKind.WriteZero, "async tcp write returned zero"));
+            }
+            offset += n;
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func shutdown(&self, how: Shutdown) -> Result[tuple[], IoError] {
+        const sock = self.shared.get().sock;
+        if (sock < 0) { return Result[tuple[], IoError].err(IoError(IoErrorKind.NotConnected, "socket is closed")); }
+        var err: i32 = 0;
+        if (rtNetSockShutdown(sock, cast[u32](how), addrOf(err)) != 0) {
+            return Result[tuple[], IoError].err(IoError.fromOsError(err));
+        }
+        return Result[tuple[], IoError].ok(());
+    }
+
+    public func localAddr(&const self) -> Result[SocketAddr, IoError] { return self.shared.get().localAddr(); }
+    public func peerAddr(&const self) -> Result[SocketAddr, IoError] { return self.shared.get().peerAddr(); }
 }
 
 #[noncopyable]

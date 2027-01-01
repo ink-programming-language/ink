@@ -11,6 +11,11 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
 #endif
 
 #ifndef INK_ENABLE_TRAP_TEST_EVENT
@@ -73,23 +78,36 @@ static void emitTrapTestEvent(uint32_t KindCode)
         }
     }
 #else
-    palEnvLock();
-    const char* EnvFd = getenv(INK_TEST_EVENT_ENV_POSIX);
-    char LocalBuf[64];
-    bool HasEnv = false;
-    if (EnvFd != NULL)
+    // Scan process environ directly without acquiring palEnvLock() so trapping while
+    // holding EnvLock or inside a signal handler can never deadlock.
+    const char* EnvFd = NULL;
+    char** EnvList =
+#if defined(__APPLE__)
+        (*_NSGetEnviron());
+#else
+        environ;
+#endif
+    const size_t KeyLen = sizeof(INK_TEST_EVENT_ENV_POSIX) - 1U;
+    if (EnvList != NULL)
     {
-        const size_t EnvLen = strlen(EnvFd);
-        if (EnvLen > 0U && EnvLen < sizeof(LocalBuf))
+        for (size_t I = 0U; EnvList[I] != NULL; ++I)
         {
-            memcpy(LocalBuf, EnvFd, EnvLen + 1U);
-            HasEnv = true;
+            const char* Entry = EnvList[I];
+            size_t Match = 0U;
+            while (Match < KeyLen && Entry[Match] == INK_TEST_EVENT_ENV_POSIX[Match])
+            {
+                ++Match;
+            }
+            if (Match == KeyLen && Entry[KeyLen] == '=')
+            {
+                EnvFd = Entry + KeyLen + 1U;
+                break;
+            }
         }
     }
-    palEnvUnlock();
 
     uint64_t RawFd = 0U;
-    if (HasEnv && parseUnsignedDecimal(LocalBuf, &RawFd) && RawFd > 0U && RawFd <= (uint64_t)INT32_MAX)
+    if (EnvFd != NULL && parseUnsignedDecimal(EnvFd, &RawFd) && RawFd > 0U && RawFd <= (uint64_t)INT32_MAX)
     {
         const int Fd = (int)RawFd;
         size_t WrittenTotal = 0U;

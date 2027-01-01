@@ -331,7 +331,7 @@ private func writePadded(sink: &TextSink, text: &const string, spec: &const Form
         return;
     }
     const pad = spec.width - len;
-    const fillCh: char = if (spec.zeroPad && spec.align == FormatAlign.Default) '0' else spec.fill;
+    const fillCh: char = spec.fill;
     var align = spec.align;
     if (align == FormatAlign.Default) {
         align = if (defaultRight) FormatAlign.Right else FormatAlign.Left;

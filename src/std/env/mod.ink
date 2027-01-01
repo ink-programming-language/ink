@@ -45,9 +45,6 @@ private func rtEnvCurrentExe(outBuf: *u8, outCap: usize, outLen: *usize, outErr:
 #[abi("C"), linkImport("__ink_env_temp_dir")]
 private func rtEnvTempDir(outBuf: *u8, outCap: usize, outLen: *usize, outErr: *i32) -> i32;
 
-#[abi("C"), linkImport("__ink_env_home_dir")]
-private func rtEnvHomeDir(outBuf: *u8, outCap: usize, outLen: *usize) -> i32;
-
 // ============================================================================
 // Command-line arguments
 // ============================================================================
@@ -183,13 +180,17 @@ public func tempDir() -> Result[PathBuf, IoError] {
 }
 
 public func homeDir() -> optional[PathBuf] {
-    var r = queryPalOptionalString(lambda(buf: *u8, cap: usize, outLen: *usize) -> i32 {
-        return rtEnvHomeDir(buf, cap, outLen);
-    }, 512);
-    if (!r.hasValue()) {
-        return optional[PathBuf]();
+    #if (target.os == TargetOS.Windows)
+    var up = getVar("USERPROFILE");
+    if (up.hasValue() && !up.value().isEmpty()) {
+        return optional[PathBuf](PathBuf(up.take()));
     }
-    return optional[PathBuf](PathBuf(r.take()));
+    #endif
+    var home = getVar("HOME");
+    if (home.hasValue() && !home.value().isEmpty()) {
+        return optional[PathBuf](PathBuf(home.take()));
+    }
+    return optional[PathBuf]();
 }
 
 // ============================================================================

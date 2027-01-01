@@ -3,7 +3,7 @@
 from std.core import Result, fromUtf8Lossy, zeroed;
 from std.platform import isWindowsHost;
 from std.collections import List;
-from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, Seeker, Writer, checkOsSize, checkOsUnit, queryPalString, readAll, readToString as ioReadToString, writeAll;
+from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, SeekOrigin, Seeker, Writer, checkOsSize, checkOsUnit, queryPalString, readAll, readToString as ioReadToString, writeAll;
 from std.path import PathBuf;
 from std.time import SystemTime;
 
@@ -259,6 +259,9 @@ public struct File : Reader, Writer, Seeker, Closer {
 
     public func seek(&self, pos: SeekFrom) -> Result[u64, IoError] {
         if (self.handle < 0) { return Result[u64, IoError].err(closedFileError()); }
+        if (pos.origin == SeekOrigin.Start && pos.startPos > cast[u64](i64.MAX)) {
+            return Result[u64, IoError].err(IoError(IoErrorKind.InvalidInput, "seek position exceeds i64.MAX"));
+        }
         var err: i32 = 0;
         const next = rtFsSeek(self.handle, pos.offset, cast[u32](pos.origin), addrOf(err));
         if (next < 0) {

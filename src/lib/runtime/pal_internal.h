@@ -56,23 +56,6 @@ enum InkSeekWhence
     INK_SEEK_END = 2U,
 };
 
-enum InkPlatformId
-{
-    INK_PLATFORM_UNKNOWN = 0U,
-    INK_PLATFORM_WINDOWS = 1U,
-    INK_PLATFORM_LINUX = 2U,
-    INK_PLATFORM_MACOS = 3U,
-};
-
-enum InkArchId
-{
-    INK_ARCH_UNKNOWN = 0U,
-    INK_ARCH_X86_64 = 1U,
-    INK_ARCH_AARCH64 = 2U,
-    INK_ARCH_X86 = 3U,
-    INK_ARCH_ARM = 4U,
-};
-
 static inline void palSetErr(int32_t* OutErr, int32_t Err)
 {
     if (OutErr != NULL)
@@ -154,12 +137,7 @@ static inline HMODULE palLoadSystemLibrary(const wchar_t* Name)
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
-    HMODULE Mod = LoadLibraryExW(Name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (Mod == NULL)
-    {
-        Mod = LoadLibraryW(Name);
-    }
-    return Mod;
+    return LoadLibraryExW(Name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 // Growable UTF-16 buffer builder with checked reallocations.
@@ -285,6 +263,20 @@ static inline ptrdiff_t palWriteWinHandle(HANDLE Handle, const uint8_t* Buf, siz
     return (ptrdiff_t)Written;
 }
 #else
+#include <limits.h>
+#include <signal.h>
+
+static void palIgnoreSigpipeCallback(void)
+{
+    (void)signal(SIGPIPE, SIG_IGN);
+}
+
+static inline void palIgnoreSigpipeOnce(void)
+{
+    static InkOsOnce SigpipeOnce = INK_OS_ONCE_INIT;
+    osCallOnce(&SigpipeOnce, palIgnoreSigpipeCallback);
+}
+
 static inline void palSetCloexec(int Fd)
 {
     const int Flags = fcntl(Fd, F_GETFD);
@@ -305,9 +297,10 @@ static inline ptrdiff_t palReadPosixFd(int Fd, uint8_t* Buf, size_t Len, int32_t
         palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
+    const size_t Chunk = Len > (size_t)INT_MAX ? (size_t)INT_MAX : Len;
     for (;;)
     {
-        const ssize_t Res = read(Fd, Buf, Len);
+        const ssize_t Res = read(Fd, Buf, Chunk);
         if (Res < 0)
         {
             if (errno == EINTR)
@@ -332,9 +325,11 @@ static inline ptrdiff_t palWritePosixFd(int Fd, const uint8_t* Buf, size_t Len, 
         palSetErr(OutErr, INK_OS_EINVAL);
         return -1;
     }
+    palIgnoreSigpipeOnce();
+    const size_t Chunk = Len > (size_t)INT_MAX ? (size_t)INT_MAX : Len;
     for (;;)
     {
-        const ssize_t Res = write(Fd, Buf, Len);
+        const ssize_t Res = write(Fd, Buf, Chunk);
         if (Res < 0)
         {
             if (errno == EINTR)
@@ -355,6 +350,7 @@ void palEnvUnlock(void);
 
 // Internal Winsock readiness & reactor helpers (implemented in pal_net.c, consumed by task_reactor.c).
 bool palNetEnsureReady(void);
+int32_t palNetPollOnce(int64_t Sock, uint32_t Events, int32_t TimeoutMs, uint32_t* OutRevents, int32_t* OutErr);
 #if defined(_WIN32)
 bool palNetCreateLoopbackPair(int64_t* OutReadSock, int64_t* OutWriteSock);
 void palNetWakeLoopback(int64_t WriteSock);

@@ -5,9 +5,6 @@ from std.collections import List;
 from std.unicode import decodeUtf16, encodeUtf16;
 from std.io import IoError, IoErrorKind;
 
-#[abi("C"), linkImport("__ink_cstr_len")]
-private func rtCStrLen(ptr: *const u8) -> usize;
-
 #[abi("C"), linkImport("__ink_dylib_open")]
 private func rtDylibOpen(pathPtr: *const u8, pathLen: usize, outErr: *i32) -> *u8;
 
@@ -91,7 +88,11 @@ public struct CStr {
         if (ptr == nullptr) {
             return Self(nullptr, 0);
         }
-        return Self(ptr, rtCStrLen(ptr));
+        var n: usize = 0;
+        while (*ptr.add(cast[isize](n)) != 0) {
+            n += 1;
+        }
+        return Self(ptr, n);
     }
 
     public func asPtr(&const self) -> *const u8 { return self.ptr; }
@@ -185,6 +186,10 @@ public struct CString {
 
     public func toBytesWithNul(&const self) -> slice[u8] {
         return self.buf.asSlice();
+    }
+
+    public func toString(&const self) -> Result[string, IoError] {
+        return self.asCStr().toString();
     }
 
     public func toStringLossy(&const self) -> string {

@@ -8,6 +8,8 @@
 #include "ink/sema/session/sem_decl.h"
 
 #include <algorithm>
+#include <llvm/IR/Intrinsics.h>
+#include <string_view>
 
 namespace ink::codegen
 {
@@ -1122,8 +1124,78 @@ namespace ink::codegen
         {
             emitDropFlagStore(Flag, false, Builder);
         }
-        llvm::CallInst* CallInst = Builder.CreateCall(Fixed.LlvmFuncType, CalleeVal, LlvmArgs);
-        Abi.applyCallAttributes(*CallInst, CallAbi);
+        llvm::CallInst* CallInst = nullptr;
+        if (const auto* DirectFn = llvm::dyn_cast<llvm::Function>(CalleeVal); DirectFn != nullptr && DirectFn->isDeclaration())
+        {
+            std::string_view Sym = DirectFn->getName();
+            if (Sym.starts_with("___ink_"))
+            {
+                Sym.remove_prefix(1U);
+            }
+            if ((Sym == "__ink_mem_copy" || Sym == "__ink_mem_move" || Sym == "__ink_mem_set") && LlvmArgs.size() == 3U && ReturnRole == hir::LoweredReturnRole::Void)
+            {
+                auto& Ctx = Abi.llvmContext();
+                auto* NonZero = Builder.CreateICmpNE(LlvmArgs[2], llvm::ConstantInt::get(LlvmArgs[2]->getType(), 0U), "mem.nz");
+                auto* DoMemBB = llvm::BasicBlock::Create(Ctx, "mem.do", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "mem.done", ActiveFunction);
+                Builder.CreateCondBr(NonZero, DoMemBB, DoneBB);
+                Builder.SetInsertPoint(DoMemBB);
+                if (Sym == "__ink_mem_copy")
+                {
+                    Builder.CreateMemCpy(LlvmArgs[0], llvm::Align(1), LlvmArgs[1], llvm::Align(1), LlvmArgs[2]);
+                }
+                else if (Sym == "__ink_mem_move")
+                {
+                    Builder.CreateMemMove(LlvmArgs[0], llvm::Align(1), LlvmArgs[1], llvm::Align(1), LlvmArgs[2]);
+                }
+                else
+                {
+                    Builder.CreateMemSet(LlvmArgs[0], LlvmArgs[1], LlvmArgs[2], llvm::Align(1));
+                }
+                Builder.CreateBr(DoneBB);
+                Builder.SetInsertPoint(DoneBB);
+                return ExpressionStatus::Void;
+            }
+            llvm::Intrinsic::ID MathIntr = llvm::Intrinsic::not_intrinsic;
+            if ((Sym == "__ink_f32_sqrt" || Sym == "__ink_f64_sqrt") && LlvmArgs.size() == 1U)
+            {
+                MathIntr = llvm::Intrinsic::sqrt;
+            }
+            else if ((Sym == "__ink_f32_floor" || Sym == "__ink_f64_floor") && LlvmArgs.size() == 1U)
+            {
+                MathIntr = llvm::Intrinsic::floor;
+            }
+            else if ((Sym == "__ink_f32_ceil" || Sym == "__ink_f64_ceil") && LlvmArgs.size() == 1U)
+            {
+                MathIntr = llvm::Intrinsic::ceil;
+            }
+            else if ((Sym == "__ink_f32_round" || Sym == "__ink_f64_round") && LlvmArgs.size() == 1U)
+            {
+                MathIntr = llvm::Intrinsic::round;
+            }
+            else if ((Sym == "__ink_f32_trunc" || Sym == "__ink_f64_trunc") && LlvmArgs.size() == 1U)
+            {
+                MathIntr = llvm::Intrinsic::trunc;
+            }
+            else if ((Sym == "__ink_f32_fma" || Sym == "__ink_f64_fma") && LlvmArgs.size() == 3U)
+            {
+                MathIntr = llvm::Intrinsic::fma;
+            }
+            else if ((Sym == "__ink_f32_copysign" || Sym == "__ink_f64_copysign") && LlvmArgs.size() == 2U)
+            {
+                MathIntr = llvm::Intrinsic::copysign;
+            }
+            if (MathIntr != llvm::Intrinsic::not_intrinsic && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
+            {
+                llvm::Function* IntrFn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, MathIntr, {Fixed.LlvmFuncType->getReturnType()});
+                CallInst = Builder.CreateCall(IntrFn, LlvmArgs);
+            }
+        }
+        if (CallInst == nullptr)
+        {
+            CallInst = Builder.CreateCall(Fixed.LlvmFuncType, CalleeVal, LlvmArgs);
+            Abi.applyCallAttributes(*CallInst, CallAbi);
+        }
         if (IsNoReturn)
         {
             CallInst->setDoesNotReturn();

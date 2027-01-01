@@ -233,9 +233,9 @@ public func isAlphabetic(ch: char) -> bool {
     if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F)) { return true; }
     // Katakana letters (excluding punctuation U+30A0, U+30FB)
     if ((cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF)) { return true; }
-    // CJK Unified Ideographs and Hangul Syllables
+    // CJK Unified Ideographs and Hangul Syllables (U+AC00..U+D7A3)
     if (cp >= 0x4E00 && cp <= 0x9FFF) { return true; }
-    if (cp >= 0xAC00 && cp <= 0xD7AF) { return true; }
+    if (cp >= 0xAC00 && cp <= 0xD7A3) { return true; }
     return false;
 }
 
@@ -247,6 +247,9 @@ public func toLowercaseChar(ch: char) -> char {
     const cp = cast[u32](ch);
     if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE)) {
         return char.fromU32(cp + 0x20).value();
+    }
+    if (cp == 0x0130) {
+        return 'i'; // İ -> i (single-char simple lowercase)
     }
     if (cp == 0x0178) {
         return char.fromU32(0x00FF).value(); // Ÿ -> ÿ
@@ -270,6 +273,9 @@ public func toUppercaseChar(ch: char) -> char {
     }
     if (cp == 0x00FF) {
         return char.fromU32(0x0178).value(); // ÿ -> Ÿ
+    }
+    if (cp == 0x0131) {
+        return 'I'; // ı (dotless i) -> I
     }
     if (cp == 0x017F) {
         return 'S'; // long s -> S
@@ -346,7 +352,13 @@ public func toLowercase(s: &const string) -> string {
 public func toUppercase(s: &const string) -> string {
     var buf = List[u8].withCapacity(s.len());
     for (ch in s.chars()) {
-        appendScalarUtf8(buf, toUppercaseChar(ch));
+        if (cast[u32](ch) == 0x00DF) {
+            // Unicode SpecialCasing: ß -> SS
+            buf.push(cast[u8]('S'));
+            buf.push(cast[u8]('S'));
+        } else {
+            appendScalarUtf8(buf, toUppercaseChar(ch));
+        }
     }
     var parsed = fromUtf8(buf.asSlice());
     return parsed.take();

@@ -211,17 +211,23 @@ private func computeSeekTarget(currentPos: usize, totalLen: usize, pos: SeekFrom
             return Result[usize, IoError].ok(cast[usize](pos.startPos));
         }
         case SeekOrigin.Current: {
+            if (currentPos > cast[usize](i64.MAX)) {
+                return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek position overflow"));
+            }
             const base = cast[i64](currentPos);
             const nextOpt = base.checkedAdd(pos.offset);
-            if (!nextOpt.hasValue() || nextOpt.value() < 0) {
+            if (!nextOpt.hasValue() || nextOpt.value() < 0 || cast[u64](nextOpt.value()) > cast[u64](usize.MAX)) {
                 return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek before start or overflow"));
             }
             return Result[usize, IoError].ok(cast[usize](nextOpt.value()));
         }
         case SeekOrigin.End: {
+            if (totalLen > cast[usize](i64.MAX)) {
+                return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek position overflow"));
+            }
             const base = cast[i64](totalLen);
             const nextOpt = base.checkedAdd(pos.offset);
-            if (!nextOpt.hasValue() || nextOpt.value() < 0) {
+            if (!nextOpt.hasValue() || nextOpt.value() < 0 || cast[u64](nextOpt.value()) > cast[u64](usize.MAX)) {
                 return Result[usize, IoError].err(IoError(IoErrorKind.InvalidInput, "seek before start or overflow"));
             }
             return Result[usize, IoError].ok(cast[usize](nextOpt.value()));
@@ -869,11 +875,7 @@ public struct BufWriter : Writer {
                 return Result[usize, IoError].err(fl.takeError());
             }
             if (n >= self.buf.len()) {
-                var direct = writeAll(self.inner.valueMut(), buf);
-                if (direct.isErr()) {
-                    return Result[usize, IoError].err(direct.takeError());
-                }
-                return Result[usize, IoError].ok(n);
+                return self.inner.valueMut().write(buf);
             }
         }
         copyNonOverlapping[u8](self.buf.asMutPtr().add(cast[isize](self.len)), buf.asPtr(), n);
@@ -951,7 +953,8 @@ public struct LimitReader : Reader {
         const maxLen = if (cast[u64](buf.len()) > self.remaining) cast[usize](self.remaining) else buf.len();
         var r = self.inner.read(buf[0..maxLen]);
         if (r.isOk()) {
-            self.remaining -= cast[u64](r.value());
+            const got = cast[u64](r.value());
+            self.remaining = if (got >= self.remaining) cast[u64](0) else (self.remaining - got);
         }
         return r;
     }

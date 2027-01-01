@@ -62,9 +62,6 @@ private func rtMtHandleDestroy(handle: *u8) -> void;
 #[abi("C"), linkImport("__ink_yield_now_create")]
 private func rtYieldNowCreate(outFrame: **u8, outDispatch: **const u8) -> void;
 
-#[abi("C"), linkImport("__ink_sleep_create")]
-private func rtSleepCreate(ms: u64, outFrame: **u8, outDispatch: **const u8) -> void;
-
 #[abi("C"), linkImport("__ink_sleep_ns_create")]
 private func rtSleepNsCreate(nanos: u64, outFrame: **u8, outDispatch: **const u8) -> void;
 
@@ -109,9 +106,6 @@ private func rtJoinTakeNext(state: *u8) -> *u8;
 
 #[abi("C"), linkImport("__ink_join_release")]
 private func rtJoinRelease(state: *u8) -> void;
-
-#[abi("C"), linkImport("__ink_timeout_create")]
-private func rtTimeoutCreate(frame: *u8, dispatch: *const u8, ms: u64, resSize: usize, resAlign: usize, resDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
 
 #[abi("C"), linkImport("__ink_timeout_ns_create")]
 private func rtTimeoutNsCreate(frame: *u8, dispatch: *const u8, nanos: u64, resSize: usize, resAlign: usize, resDrop: NativeAction, outFrame: **u8, outDispatch: **const u8) -> void;
@@ -346,10 +340,18 @@ public func sleep(duration: Duration) -> Task[void] {
     return Task[void](f, d);
 }
 
+private func millisToNanosSaturating(milliseconds: u64) -> u64 {
+    comptime const NsPerMs: u64 = 1000000;
+    if (milliseconds > u64.MAX / NsPerMs) {
+        return u64.MAX;
+    }
+    return milliseconds * NsPerMs;
+}
+
 public func sleep(milliseconds: u64) -> Task[void] {
     var f: *u8 = nullptr;
     var d: *const u8 = nullptr;
-    rtSleepCreate(milliseconds, addrOf(f), addrOf(d));
+    rtSleepNsCreate(millisToNanosSaturating(milliseconds), addrOf(f), addrOf(d));
     return Task[void](f, d);
 }
 
@@ -373,6 +375,9 @@ public struct Interval {
     private var nextTick: Instant;
 
     public func __construct__(&self, period: Duration) -> void {
+        if (period.isZero()) {
+            trapContractAssertion();
+        }
         self.period = period;
         self.nextTick = Instant.now().addDuration(period);
     }
@@ -387,6 +392,10 @@ public struct Interval {
         return sleepUntil(target);
     }
 }
+
+public comptime const PollEventRead: u32 = 1;
+public comptime const PollEventWrite: u32 = 2;
+public comptime const PollEventErr: u32 = 4;
 
 #[repr("C")]
 public struct IoReadyResult {
@@ -629,7 +638,7 @@ public func timeout(task: Task[T], milliseconds: u64) -> Task[TimeoutResult[T]] 
     var outF: *u8 = nullptr;
     var outD: *const u8 = nullptr;
     const layout = slotLayout[T]();
-    rtTimeoutCreate(f, d, milliseconds, layout.size, layout.align, layout.drop, addrOf(outF), addrOf(outD));
+    rtTimeoutNsCreate(f, d, millisToNanosSaturating(milliseconds), layout.size, layout.align, layout.drop, addrOf(outF), addrOf(outD));
     return Task[TimeoutResult[T]](outF, outD);
 }
 

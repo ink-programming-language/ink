@@ -1251,6 +1251,7 @@ namespace ink::toolchain::loader
         // Drain registered global destructors while all JITLink mappings and package leases are still pinned alive!
         __ink_exit_service_set_host_hooks(nullptr, nullptr, nullptr);
         __ink_exit_service_drain();
+        __ink_exit_service_reset();
 
         {
             std::unique_lock<std::shared_mutex> Lock(Cb.SnapshotMutex);
