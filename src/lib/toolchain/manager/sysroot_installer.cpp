@@ -9,7 +9,7 @@
 #include "ink/core/support/native_path.h"
 #include "ink/core/support/sha256.h"
 #include "ink/core/support/subprocess.h"
-#include "ink/toolchain/formats/json_mini.h"
+#include "ink/toolchain/formats/delivery_manifest.h"
 
 #include <algorithm>
 #include <atomic>
@@ -116,23 +116,12 @@ namespace ink::toolchain::manager
 
         std::expected<fs::path, core::Diagnostic> resolveManifestSafeRelPath(const fs::path& GenDir, std::string_view Rel, std::string_view Context)
         {
-            if (Rel.empty() || Rel.front() == '/' || Rel.front() == '\\' || Rel.find(':') != std::string_view::npos)
+            const auto Resolved = formats::resolveSafeRelativeManifestPath(GenDir, Rel);
+            if (!Resolved)
             {
                 return std::unexpected(makeMgrErr(Context, "invalid delivery_manifest.json relative path '" + std::string(Rel) + "'"));
             }
-            INK_TRY_ASSIGN(const auto ParsedRel, managerPath(Rel));
-            if (ParsedRel.is_absolute())
-            {
-                return std::unexpected(makeMgrErr(Context, "absolute path forbidden in delivery_manifest.json: '" + std::string(Rel) + "'"));
-            }
-            for (const auto& Part : ParsedRel)
-            {
-                if (Part == "..")
-                {
-                    return std::unexpected(makeMgrErr(Context, "path traversal forbidden in delivery_manifest.json: '" + std::string(Rel) + "'"));
-                }
-            }
-            return GenDir / ParsedRel;
+            return *Resolved;
         }
 
         std::expected<void, core::Diagnostic> verifyManifestFileEntry(const fs::path& GenDir, std::string_view RelPath, std::string_view ExpectedShaHex, std::string_view Context)
@@ -173,81 +162,25 @@ namespace ink::toolchain::manager
             {
                 return std::unexpected(makeMgrErr(TargetTriple, "unable to read delivery_manifest.json: " + RawText.error().message()));
             }
-            auto Parsed = formats::parseJson(*RawText);
-            if (!Parsed || !Parsed->isObject())
+            auto Parsed = formats::parseDeliveryManifest(*RawText, TargetTriple);
+            if (!Parsed)
             {
-                return std::unexpected(makeMgrErr(TargetTriple, "invalid JSON in delivery_manifest.json"));
+                return std::unexpected(makeMgrErr(TargetTriple, Parsed.error()));
             }
-            const auto& Root = *Parsed->asObject();
-            const auto* SchemaVerVal = formats::findKey(Root, "schemaVersion");
-            const auto* SchemaVer = SchemaVerVal != nullptr ? SchemaVerVal->asInt() : nullptr;
-            if (SchemaVer == nullptr || *SchemaVer != 1)
+            if (Parsed->Runtime.has_value())
             {
-                return std::unexpected(makeMgrErr(TargetTriple, "unsupported schemaVersion in delivery_manifest.json"));
+                INK_TRY(verifyManifestFileEntry(GenDir, Parsed->Runtime->Path, Parsed->Runtime->Sha256, TargetTriple));
             }
-            const std::string ManifestTarget = formats::getStringOr(Root, "target");
-            if (!ManifestTarget.empty() && ManifestTarget != TargetTriple)
+            for (const auto& Sup : Parsed->SupportLibraries)
             {
-                return std::unexpected(makeMgrErr(TargetTriple, "delivery_manifest.json target '" + ManifestTarget + "' does not match requested target '" + std::string(TargetTriple) + "'"));
+                INK_TRY(verifyManifestFileEntry(GenDir, Sup.Path, Sup.Sha256, TargetTriple));
             }
-            if (const auto* RtVal = formats::findKey(Root, "runtime"); RtVal != nullptr)
+            for (const auto& Pkg : Parsed->Packages)
             {
-                const auto* RtObj = RtVal->asObject();
-                if (RtObj == nullptr)
+                INK_TRY(verifyManifestFileEntry(GenDir, Pkg.MetaPath, Pkg.MetaSha256, TargetTriple));
+                for (const auto& Comp : Pkg.Companions)
                 {
-                    return std::unexpected(makeMgrErr(TargetTriple, "invalid runtime entry in delivery_manifest.json"));
-                }
-                INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*RtObj, "path"), formats::getStringOr(*RtObj, "sha256"), TargetTriple));
-            }
-            if (const auto* SupVal = formats::findKey(Root, "supportLibraries"); SupVal != nullptr)
-            {
-                const auto* SupArr = SupVal->asArray();
-                if (SupArr == nullptr)
-                {
-                    return std::unexpected(makeMgrErr(TargetTriple, "invalid supportLibraries array in delivery_manifest.json"));
-                }
-                for (const auto& Elem : *SupArr)
-                {
-                    const auto* Obj = Elem.asObject();
-                    if (Obj == nullptr)
-                    {
-                        return std::unexpected(makeMgrErr(TargetTriple, "invalid supportLibraries item in delivery_manifest.json"));
-                    }
-                    INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*Obj, "path"), formats::getStringOr(*Obj, "sha256"), TargetTriple));
-                }
-            }
-            if (const auto* PkgsVal = formats::findKey(Root, "packages"); PkgsVal != nullptr)
-            {
-                const auto* PkgsArr = PkgsVal->asArray();
-                if (PkgsArr == nullptr)
-                {
-                    return std::unexpected(makeMgrErr(TargetTriple, "invalid packages array in delivery_manifest.json"));
-                }
-                for (const auto& Elem : *PkgsArr)
-                {
-                    const auto* Obj = Elem.asObject();
-                    if (Obj == nullptr)
-                    {
-                        return std::unexpected(makeMgrErr(TargetTriple, "invalid package item in delivery_manifest.json"));
-                    }
-                    INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*Obj, "metaPath"), formats::getStringOr(*Obj, "metaSha256"), TargetTriple));
-                    if (const auto* CompsVal = formats::findKey(*Obj, "companions"); CompsVal != nullptr)
-                    {
-                        const auto* CompsArr = CompsVal->asArray();
-                        if (CompsArr == nullptr)
-                        {
-                            return std::unexpected(makeMgrErr(TargetTriple, "invalid companions array in delivery_manifest.json"));
-                        }
-                        for (const auto& CompElem : *CompsArr)
-                        {
-                            const auto* CompObj = CompElem.asObject();
-                            if (CompObj == nullptr)
-                            {
-                                return std::unexpected(makeMgrErr(TargetTriple, "invalid companion item in delivery_manifest.json"));
-                            }
-                            INK_TRY(verifyManifestFileEntry(GenDir, formats::getStringOr(*CompObj, "path"), formats::getStringOr(*CompObj, "sha256"), TargetTriple));
-                        }
-                    }
+                    INK_TRY(verifyManifestFileEntry(GenDir, Comp.Path, Comp.Sha256, TargetTriple));
                 }
             }
             return {};

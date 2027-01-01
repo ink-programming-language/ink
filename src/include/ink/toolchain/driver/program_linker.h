@@ -166,6 +166,9 @@ namespace ink::toolchain::driver
     // Verifies Mach-O LC_UUID load commands match between linked image and companion .dSYM DWARF binary.
     std::expected<void, core::Diagnostic> verifyMachODsymUuidMatch(std::string_view MachOImagePath, std::string_view DsymBundlePath);
 
+    // Returns the canonical static archive file name for Target (e.g. ink_runtime.lib on MSVC, libink_runtime.a / libatomic.a on Unix & Windows-GNU).
+    std::string staticArchiveFileName(const target::TargetContext& Target, std::string_view BaseName);
+
     // Verifies a static archive or object file matches Target arch/format/endianness and optionally contains a symbol table and required global symbols.
     std::expected<void, core::Diagnostic> verifyStaticArchiveForTarget(std::string_view ArchivePath, const target::TargetContext& Target, std::span<const std::string> RequiredSymbols = {}, bool RequireSymtab = false, core::DiagnosticKind FailureKind = core::DiagnosticKind::DriverSysrootNotFound);
 

@@ -231,7 +231,7 @@ def stage1_imports(layer: str, public: bool) -> set[str]:
     if not public:
         if layer.startswith("tools/"):
             allowed.add("toolchain/cli")
-        if layer in {"toolchain/manager", "toolchain/workspace_model", "toolchain/workspace", "toolchain/driver", "toolchain/fmt", "toolchain/docgen", "toolchain/testing", "toolchain/inspect", "toolchain/lsp", "toolchain/lint"}:
+        if layer in {"toolchain/manager", "toolchain/workspace_model", "toolchain/workspace", "toolchain/driver_options", "toolchain/driver", "toolchain/fmt", "toolchain/docgen", "toolchain/testing", "toolchain/inspect", "toolchain/lsp", "toolchain/lint"}:
             allowed.add("toolchain/formats")
         if layer in {"toolchain/driver", "toolchain/driver_options", "toolchain/testing"}:
             allowed.add("toolchain/cli")

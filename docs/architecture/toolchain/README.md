@@ -71,6 +71,7 @@ flowchart LR
     spec --> target
     spec --> opts
     spec --> cli
+    spec -->|PRIVATE| formats
     model --> spec
     model -->|PRIVATE| inkmeta
     model -->|PRIVATE| formats

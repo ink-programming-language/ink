@@ -6,203 +6,15 @@
 #include "ink/core/support/file_io.h"
 #include "ink/core/support/generation_lease.h"
 #include "ink/core/support/macro_utils.h"
+#include "ink/toolchain/formats/delivery_manifest.h"
 
 #include <algorithm>
-#include <cctype>
 #include <system_error>
 
 namespace ink::toolchain::driver
 {
     namespace
     {
-        struct MiniJsonParser
-        {
-                std::string_view Text;
-                std::size_t Pos = 0U;
-
-                void skipWs() noexcept
-                {
-                    while (Pos < Text.size() && (Text[Pos] == ' ' || Text[Pos] == '\t' || Text[Pos] == '\r' || Text[Pos] == '\n'))
-                    {
-                        ++Pos;
-                    }
-                }
-
-                bool consume(char Ch) noexcept
-                {
-                    skipWs();
-                    if (Pos < Text.size() && Text[Pos] == Ch)
-                    {
-                        ++Pos;
-                        return true;
-                    }
-                    return false;
-                }
-
-                std::optional<std::string> parseString()
-                {
-                    skipWs();
-                    if (Pos >= Text.size() || Text[Pos] != '"')
-                    {
-                        return std::nullopt;
-                    }
-                    ++Pos;
-                    std::string Out;
-                    while (Pos < Text.size())
-                    {
-                        const char Ch = Text[Pos++];
-                        if (Ch == '"')
-                        {
-                            return Out;
-                        }
-                        if (Ch == '\\')
-                        {
-                            if (Pos >= Text.size())
-                            {
-                                return std::nullopt;
-                            }
-                            const char Esc = Text[Pos++];
-                            switch (Esc)
-                            {
-                            case '"':
-                            case '\\':
-                            case '/':
-                                Out.push_back(Esc);
-                                break;
-                            case 'b':
-                                Out.push_back('\b');
-                                break;
-                            case 'f':
-                                Out.push_back('\f');
-                                break;
-                            case 'n':
-                                Out.push_back('\n');
-                                break;
-                            case 'r':
-                                Out.push_back('\r');
-                                break;
-                            case 't':
-                                Out.push_back('\t');
-                                break;
-                            default:
-                                return std::nullopt;
-                            }
-                        }
-                        else if (static_cast<unsigned char>(Ch) < 0x20U)
-                        {
-                            return std::nullopt;
-                        }
-                        else
-                        {
-                            Out.push_back(Ch);
-                        }
-                    }
-                    return std::nullopt;
-                }
-
-                bool skipValue()
-                {
-                    skipWs();
-                    if (Pos >= Text.size())
-                    {
-                        return false;
-                    }
-                    const char Ch = Text[Pos];
-                    if (Ch == '"')
-                    {
-                        return parseString().has_value();
-                    }
-                    if (Ch == '{')
-                    {
-                        ++Pos;
-                        if (consume('}'))
-                        {
-                            return true;
-                        }
-                        for (;;)
-                        {
-                            if (!parseString().has_value() || !consume(':') || !skipValue())
-                            {
-                                return false;
-                            }
-                            if (consume('}'))
-                            {
-                                return true;
-                            }
-                            if (!consume(','))
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    if (Ch == '[')
-                    {
-                        ++Pos;
-                        if (consume(']'))
-                        {
-                            return true;
-                        }
-                        for (;;)
-                        {
-                            if (!skipValue())
-                            {
-                                return false;
-                            }
-                            if (consume(']'))
-                            {
-                                return true;
-                            }
-                            if (!consume(','))
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    if (Text.substr(Pos).starts_with("true"))
-                    {
-                        Pos += 4U;
-                        return true;
-                    }
-                    if (Text.substr(Pos).starts_with("false"))
-                    {
-                        Pos += 5U;
-                        return true;
-                    }
-                    if (Text.substr(Pos).starts_with("null"))
-                    {
-                        Pos += 4U;
-                        return true;
-                    }
-                    const std::size_t Start = Pos;
-                    if (Text[Pos] == '-')
-                    {
-                        ++Pos;
-                    }
-                    while (Pos < Text.size() && (std::isdigit(static_cast<unsigned char>(Text[Pos])) || Text[Pos] == '.' || Text[Pos] == 'e' || Text[Pos] == 'E' || Text[Pos] == '+' || Text[Pos] == '-'))
-                    {
-                        ++Pos;
-                    }
-                    return Pos > Start;
-                }
-        };
-
-        std::optional<std::filesystem::path> resolveSafeRelativeSysrootFile(const std::filesystem::path& TargetLibDir, std::string_view RelUtf8)
-        {
-            const auto Rel = pathFromUtf8(RelUtf8);
-            if (!Rel || Rel->empty() || Rel->is_absolute())
-            {
-                return std::nullopt;
-            }
-            for (const auto& Part : *Rel)
-            {
-                if (Part == ".." || Part == ".")
-                {
-                    return std::nullopt;
-                }
-            }
-            return TargetLibDir / *Rel;
-        }
-
         bool loadFromDeliveryManifest(const std::filesystem::path& TargetLibDir, const std::filesystem::path& ManifestPath, std::string_view ExpectedTriple, ResolvedSysroot& Result, std::string& OutError)
         {
             auto Text = core::readFileText(ManifestPath);
@@ -211,293 +23,52 @@ namespace ink::toolchain::driver
                 OutError = "unable to read delivery_manifest.json";
                 return false;
             }
-            MiniJsonParser P{*Text, 0U};
-            if (!P.consume('{'))
+            auto Parsed = formats::parseDeliveryManifest(*Text, ExpectedTriple);
+            if (!Parsed)
             {
-                OutError = "malformed delivery_manifest.json root object";
+                OutError = std::move(Parsed.error());
                 return false;
             }
-            if (!P.consume('}'))
+            if (Parsed->Runtime.has_value())
             {
-                for (;;)
+                const auto Full = formats::resolveSafeRelativeManifestPath(TargetLibDir, Parsed->Runtime->Path);
+                std::error_code Ec;
+                if (!Full || !std::filesystem::is_regular_file(*Full, Ec) || Ec)
                 {
-                    auto Key = P.parseString();
-                    if (!Key || !P.consume(':'))
-                    {
-                        OutError = "malformed key in delivery_manifest.json";
-                        return false;
-                    }
-                    if (*Key == "target")
-                    {
-                        auto Val = P.parseString();
-                        if (!Val)
-                        {
-                            OutError = "malformed target field in delivery_manifest.json";
-                            return false;
-                        }
-                        if (!ExpectedTriple.empty() && *Val != ExpectedTriple)
-                        {
-                            OutError = "delivery_manifest.json target '" + *Val + "' does not match requested target '" + std::string(ExpectedTriple) + "'";
-                            return false;
-                        }
-                    }
-                    else if (*Key == "runtime")
-                    {
-                        if (!P.consume('{'))
-                        {
-                            OutError = "malformed runtime object in delivery_manifest.json";
-                            return false;
-                        }
-                        std::string RuntimeRel;
-                        if (!P.consume('}'))
-                        {
-                            for (;;)
-                            {
-                                auto Rk = P.parseString();
-                                if (!Rk || !P.consume(':'))
-                                {
-                                    OutError = "malformed runtime entry in delivery_manifest.json";
-                                    return false;
-                                }
-                                if (*Rk == "path")
-                                {
-                                    auto Rv = P.parseString();
-                                    if (!Rv)
-                                    {
-                                        OutError = "malformed runtime path in delivery_manifest.json";
-                                        return false;
-                                    }
-                                    RuntimeRel = std::move(*Rv);
-                                }
-                                else if (!P.skipValue())
-                                {
-                                    OutError = "malformed runtime value in delivery_manifest.json";
-                                    return false;
-                                }
-                                if (P.consume('}'))
-                                {
-                                    break;
-                                }
-                                if (!P.consume(','))
-                                {
-                                    OutError = "malformed runtime object separator in delivery_manifest.json";
-                                    return false;
-                                }
-                            }
-                        }
-                        if (!RuntimeRel.empty())
-                        {
-                            const auto Full = resolveSafeRelativeSysrootFile(TargetLibDir, RuntimeRel);
-                            std::error_code Ec;
-                            if (!Full || !std::filesystem::is_regular_file(*Full, Ec) || Ec)
-                            {
-                                OutError = "delivery_manifest.json runtime library missing or invalid: '" + RuntimeRel + "'";
-                                return false;
-                            }
-                            Result.RuntimeStaticLibPath = *Full;
-                        }
-                    }
-                    else if (*Key == "packages")
-                    {
-                        if (!P.consume('['))
-                        {
-                            OutError = "malformed packages array in delivery_manifest.json";
-                            return false;
-                        }
-                        if (!P.consume(']'))
-                        {
-                            for (;;)
-                            {
-                                if (!P.consume('{'))
-                                {
-                                    OutError = "malformed package entry in delivery_manifest.json";
-                                    return false;
-                                }
-                                std::string PkgName;
-                                std::string MetaRel;
-                                if (!P.consume('}'))
-                                {
-                                    for (;;)
-                                    {
-                                        auto Pk = P.parseString();
-                                        if (!Pk || !P.consume(':'))
-                                        {
-                                            OutError = "malformed package key in delivery_manifest.json";
-                                            return false;
-                                        }
-                                        if (*Pk == "name")
-                                        {
-                                            auto Pv = P.parseString();
-                                            if (!Pv)
-                                            {
-                                                OutError = "malformed package name in delivery_manifest.json";
-                                                return false;
-                                            }
-                                            PkgName = std::move(*Pv);
-                                        }
-                                        else if (*Pk == "metaPath")
-                                        {
-                                            auto Pv = P.parseString();
-                                            if (!Pv)
-                                            {
-                                                OutError = "malformed package metaPath in delivery_manifest.json";
-                                                return false;
-                                            }
-                                            MetaRel = std::move(*Pv);
-                                        }
-                                        else if (!P.skipValue())
-                                        {
-                                            OutError = "malformed package value in delivery_manifest.json";
-                                            return false;
-                                        }
-                                        if (P.consume('}'))
-                                        {
-                                            break;
-                                        }
-                                        if (!P.consume(','))
-                                        {
-                                            OutError = "malformed package separator in delivery_manifest.json";
-                                            return false;
-                                        }
-                                    }
-                                }
-                                if (PkgName.empty() || MetaRel.empty())
-                                {
-                                    OutError = "package entry in delivery_manifest.json missing name or metaPath";
-                                    return false;
-                                }
-                                const auto Full = resolveSafeRelativeSysrootFile(TargetLibDir, MetaRel);
-                                std::error_code Ec;
-                                if (!Full || !std::filesystem::is_regular_file(*Full, Ec) || Ec)
-                                {
-                                    OutError = "delivery_manifest.json metadata file missing: '" + MetaRel + "'";
-                                    return false;
-                                }
-                                if (PkgName == core::BuiltinModulePath)
-                                {
-                                    Result.BuiltinInkMetaPath = *Full;
-                                }
-                                else if (PkgName == core::CoreModulePath)
-                                {
-                                    Result.CoreInkMetaPath = *Full;
-                                }
-                                Result.StdPackages.emplace_back(std::move(PkgName), *Full);
-                                if (P.consume(']'))
-                                {
-                                    break;
-                                }
-                                if (!P.consume(','))
-                                {
-                                    OutError = "malformed packages array separator in delivery_manifest.json";
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    else if (*Key == "supportLibraries")
-                    {
-                        if (!P.consume('['))
-                        {
-                            OutError = "malformed supportLibraries array in delivery_manifest.json";
-                            return false;
-                        }
-                        if (!P.consume(']'))
-                        {
-                            for (;;)
-                            {
-                                if (!P.consume('{'))
-                                {
-                                    OutError = "malformed supportLibrary entry in delivery_manifest.json";
-                                    return false;
-                                }
-                                std::string Kind;
-                                std::string PathRel;
-                                if (!P.consume('}'))
-                                {
-                                    for (;;)
-                                    {
-                                        auto Sk = P.parseString();
-                                        if (!Sk || !P.consume(':'))
-                                        {
-                                            OutError = "malformed supportLibrary key in delivery_manifest.json";
-                                            return false;
-                                        }
-                                        if (*Sk == "kind")
-                                        {
-                                            auto Sv = P.parseString();
-                                            if (!Sv)
-                                            {
-                                                OutError = "malformed supportLibrary kind in delivery_manifest.json";
-                                                return false;
-                                            }
-                                            Kind = std::move(*Sv);
-                                        }
-                                        else if (*Sk == "path")
-                                        {
-                                            auto Sv = P.parseString();
-                                            if (!Sv)
-                                            {
-                                                OutError = "malformed supportLibrary path in delivery_manifest.json";
-                                                return false;
-                                            }
-                                            PathRel = std::move(*Sv);
-                                        }
-                                        else if (!P.skipValue())
-                                        {
-                                            OutError = "malformed supportLibrary value in delivery_manifest.json";
-                                            return false;
-                                        }
-                                        if (P.consume('}'))
-                                        {
-                                            break;
-                                        }
-                                        if (!P.consume(','))
-                                        {
-                                            OutError = "malformed supportLibrary separator in delivery_manifest.json";
-                                            return false;
-                                        }
-                                    }
-                                }
-                                if (Kind.empty() || PathRel.empty())
-                                {
-                                    OutError = "supportLibrary entry missing kind or path in delivery_manifest.json";
-                                    return false;
-                                }
-                                const auto Full = resolveSafeRelativeSysrootFile(TargetLibDir, PathRel);
-                                std::error_code Ec;
-                                if (!Full || !std::filesystem::is_regular_file(*Full, Ec) || Ec)
-                                {
-                                    OutError = "delivery_manifest.json support library missing: '" + PathRel + "'";
-                                    return false;
-                                }
-                                Result.CompilerSupportLibs.emplace_back(std::move(Kind), *Full);
-                                if (P.consume(']'))
-                                {
-                                    break;
-                                }
-                                if (!P.consume(','))
-                                {
-                                    OutError = "malformed supportLibraries separator in delivery_manifest.json";
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    else if (!P.skipValue())
-                    {
-                        OutError = "malformed value in delivery_manifest.json";
-                        return false;
-                    }
-                    if (P.consume('}'))
-                    {
-                        break;
-                    }
-                    if (!P.consume(','))
-                    {
-                        OutError = "malformed root object separator in delivery_manifest.json";
-                        return false;
-                    }
+                    OutError = "delivery_manifest.json runtime library missing or invalid: '" + Parsed->Runtime->Path + "'";
+                    return false;
                 }
+                Result.RuntimeStaticLibPath = *Full;
+            }
+            for (const auto& Pkg : Parsed->Packages)
+            {
+                const auto Full = formats::resolveSafeRelativeManifestPath(TargetLibDir, Pkg.MetaPath);
+                std::error_code Ec;
+                if (!Full || !std::filesystem::is_regular_file(*Full, Ec) || Ec)
+                {
+                    OutError = "delivery_manifest.json metadata file missing: '" + Pkg.MetaPath + "'";
+                    return false;
+                }
+                if (Pkg.Name == core::BuiltinModulePath)
+                {
+                    Result.BuiltinInkMetaPath = *Full;
+                }
+                else if (Pkg.Name == core::CoreModulePath)
+                {
+                    Result.CoreInkMetaPath = *Full;
+                }
+                Result.StdPackages.emplace_back(Pkg.Name, *Full);
+            }
+            for (const auto& Sup : Parsed->SupportLibraries)
+            {
+                const auto Full = formats::resolveSafeRelativeManifestPath(TargetLibDir, Sup.Path);
+                std::error_code Ec;
+                if (!Full || !std::filesystem::is_regular_file(*Full, Ec) || Ec)
+                {
+                    OutError = "delivery_manifest.json support library missing: '" + Sup.Path + "'";
+                    return false;
+                }
+                Result.CompilerSupportLibs.emplace_back(Sup.Kind, *Full);
             }
             std::ranges::sort(Result.StdPackages, {}, &std::pair<std::string, std::filesystem::path>::first);
             std::ranges::sort(Result.CompilerSupportLibs, {}, &std::pair<std::string, std::filesystem::path>::first);
@@ -578,7 +149,7 @@ namespace ink::toolchain::driver
         Result.TargetLibDir = TargetLibDir;
         Result.Exists = RootExists;
 
-        // Prefer authoritative delivery_manifest.json when present (inkc.md#arch-driver-target-sysroot & debug.md#arch-ecosystem-sysroot-delivery).
+        // Prefer authoritative delivery_manifest.json when present.
         const std::filesystem::path DeliveryManifest = TargetLibDir / "delivery_manifest.json";
         const std::filesystem::path MetaDir = TargetLibDir / "meta";
         const std::filesystem::path LibDir = TargetLibDir / "lib";

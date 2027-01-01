@@ -35,6 +35,7 @@ namespace ink::toolchain::driver
     };
 
     std::optional<DriverBootstrapMode> parseBootstrapMode(std::string_view Text) noexcept;
+    std::optional<DriverBootstrapMode> parseAnyBootstrapMode(std::string_view Text) noexcept;
     std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept;
 
     using DriverBuildMode = core::BuildMode;

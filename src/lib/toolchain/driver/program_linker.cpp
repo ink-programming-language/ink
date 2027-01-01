@@ -1625,6 +1625,28 @@ namespace ink::toolchain::driver
         }
     } // namespace
 
+    std::string staticArchiveFileName(const target::TargetContext& Target, std::string_view BaseName)
+    {
+        const bool UseMsvcLib = Target.os() == target::TargetOS::Windows && Target.abiEnvironment() != "gnu";
+        if (UseMsvcLib)
+        {
+            if (BaseName.ends_with(".lib"))
+            {
+                return std::string(BaseName);
+            }
+            return std::string(BaseName) + ".lib";
+        }
+        if (BaseName.ends_with(".a"))
+        {
+            return std::string(BaseName);
+        }
+        if (BaseName.starts_with("lib"))
+        {
+            return std::string(BaseName) + ".a";
+        }
+        return "lib" + std::string(BaseName) + ".a";
+    }
+
     std::string ProgramLinker::buildHelpText()
     {
         ProgramLinkRequest Dummy;

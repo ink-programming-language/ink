@@ -6,7 +6,7 @@ ink_add_library(cli_support cli/arguments.cpp cli/option_parser.cpp cli/response
 target_link_libraries(ink_cli_support PUBLIC ink::core)
 
 ink_add_library(driver_options ${INK_DRIVER_OPTIONS_SOURCES})
-target_link_libraries(ink_driver_options PUBLIC ink::core ink::target ink::codegen_options ink::cli_support PRIVATE ink::llvm_target)
+target_link_libraries(ink_driver_options PUBLIC ink::core ink::target ink::codegen_options ink::cli_support PRIVATE ink::llvm_target ink::toolchain_formats)
 
 ink_add_library(demangle demangle/symbol_demangler.cpp)
 target_link_libraries(ink_demangle PUBLIC ink::core)
@@ -14,7 +14,7 @@ target_link_libraries(ink_demangle PUBLIC ink::core)
 ink_add_library(inspect inspect/hir_printer.cpp inspect/hir_snapshot.cpp inspect/meta_inspector.cpp inspect/abi_differ.cpp)
 target_link_libraries(ink_inspect PUBLIC ink::core ink::hir ink::sema ink::inkmeta ink::demangle PRIVATE ink::toolchain_formats)
 
-ink_add_library(toolchain_formats formats/json_mini.cpp formats/toml_codec.cpp)
+ink_add_library(toolchain_formats formats/json_mini.cpp formats/toml_codec.cpp formats/delivery_manifest.cpp)
 target_link_libraries(ink_toolchain_formats PUBLIC ink::core)
 
 ink_add_library(workspace_model ${INK_WORKSPACE_MODEL_SOURCES})

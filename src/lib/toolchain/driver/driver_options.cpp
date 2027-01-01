@@ -63,6 +63,11 @@ namespace ink::toolchain::driver
         return core::parseEnumFromTable(BootstrapCliModes, Text);
     }
 
+    std::optional<DriverBootstrapMode> parseAnyBootstrapMode(std::string_view Text) noexcept
+    {
+        return core::parseEnumFromTable(BootstrapModeNames, Text);
+    }
+
     std::string_view bootstrapModeName(DriverBootstrapMode Mode) noexcept
     {
         return core::lookupEnumName(BootstrapModeNames, Mode, "unknown");
