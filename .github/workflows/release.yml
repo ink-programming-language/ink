@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (without leading 'v')"
         required: true
-        default: "0.0.1"
+        default: "0.0.2"
         type: string
       publish_release:
         description: "Publish GitHub Release for v<version>"

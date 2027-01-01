@@ -37,7 +37,7 @@ def detect_default_version() -> str:
         match = re.search(r'INK_CONFIG\(\s*InkVersion\s*,\s*"INK_VERSION"\s*,\s*"([^"]+)"\s*\)', content)
         if match:
             return match.group(1)
-    return "0.0.1"
+    return "0.0.2"
 
 
 def sha256_file(path: Path) -> str:

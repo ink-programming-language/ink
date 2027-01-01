@@ -26,7 +26,7 @@
 
 // INK_CONFIG(Kind, EnvironmentName, DefaultValue)
 // Ink version, expressed as major.minor.patch.
-INK_CONFIG(InkVersion, "INK_VERSION", "0.0.1")
+INK_CONFIG(InkVersion, "INK_VERSION", "0.0.2")
 
 // INK_CONFIG_FRONTEND_LIMIT(Kind, EnvironmentName, SnakeKey, CliFlag, TomlKey, Type, DefaultValue, Minimum)
 // Maximum nesting depth for Layer 1 preprocessor conditionals and condition expressions.

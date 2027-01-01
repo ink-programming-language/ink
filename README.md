@@ -51,7 +51,7 @@ Core 的公共头文件按职责放在 `src/include/ink/core` 下的 `support`�
 
 Core 的资源限制和默认配置见 [config.def](src/include/ink/core/config/config.def)。内部编译错误经 spdlog 输出后触发 panic，普通源码错误通过诊断引擎报告。
 
-Core 配置 `InkVersion` 的默认值为 `0.0.1`，可在请求级经 `resolveRequestConfig()` 按显式覆写、`INK_VERSION` 与默认值解析校验。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境；[`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h) 复用 `core::DefaultInkVersion`（来自 [config.def](src/include/ink/core/config/config.def)），不会自动读取运行时环境变量。
+Core 配置 `InkVersion` 的默认值为 `0.0.2`，可在请求级经 `resolveRequestConfig()` 按显式覆写、`INK_VERSION` 与默认值解析校验。预处理条件中的 [`ink.version`](docs/semantic/08-comptime-and-metaprog.md#ct-preprocess-cond) 取自调用方创建的环境；[`PreprocessorStandardOptions::InkVersion`](src/include/ink/frontend/preprocessor/preprocessor.h) 复用 `core::DefaultInkVersion`（来自 [config.def](src/include/ink/core/config/config.def)），不会自动读取运行时环境变量。
 
 `ink::frontend` 是 C++23 静态库，提供共享上下文、词法分析、条件预处理、语法分析与 AST。公共接口位于 [src/include/ink/frontend](src/include/ink/frontend)，实现位于 [src/lib/frontend](src/lib/frontend)。词法测试用辅助函数将 `char8_t` UTF-8 字面量显式转换为字节字符串，与其他前端测试链接同一套库。
 
@@ -87,11 +87,11 @@ powershell -ExecutionPolicy Bypass -File scripts/install-from-source.ps1
 
 ### 预编译二进制安装包（GitHub Releases）
 
-[发布工作流](.github/workflows/release.yml)支持在推送标签（如 `v0.0.1`）或手动触发 `workflow_dispatch` 时，自动构建、端到端验证并发布各平台直接可执行安装包，下载运行即可完成工具链、标准库、运行库、调试视图、TextMate 语法与环境变量安装：
+[发布工作流](.github/workflows/release.yml)支持在推送标签（如 `v0.0.2`）或手动触发 `workflow_dispatch` 时，自动构建、端到端验证并发布各平台直接可执行安装包，下载运行即可完成工具链、标准库、运行库、调试视图、TextMate 语法与环境变量安装：
 
-- **Windows (x64)**：`ink-0.0.1-x86_64-pc-windows-msvc-setup.exe`（图形化安装器，使用 `/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 可为当前用户静默安装，支持从系统应用列表卸载）及便携版 `.zip`（内置 `install.cmd` / `install.ps1` / `uninstall.ps1`）。
-- **macOS (arm64 / x64)**：`ink-0.0.1-<triple>.pkg`（双击原生安装器，安装至 `/Library/Ink` 并写入 `/etc/paths.d/ink`）、用户级自解压安装器 `ink-0.0.1-<triple>-installer.run` 及便携版 `.tar.gz`。
-- **Linux (x64 / arm64)**：自解压安装器 `ink-0.0.1-<triple>-installer.run`（`chmod +x` 后直接运行，安装至 `~/.ink` 并配置 shell 环境变量与 `inkup default`）及便携版 `.tar.gz`。
+- **Windows (x64)**：`ink-0.0.2-x86_64-pc-windows-msvc-setup.exe`（图形化安装器，使用 `/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 可为当前用户静默安装，支持从系统应用列表卸载）及便携版 `.zip`（内置 `install.cmd` / `install.ps1` / `uninstall.ps1`）。
+- **macOS (arm64 / x64)**：`ink-0.0.2-<triple>.pkg`（双击原生安装器，安装至 `/Library/Ink` 并写入 `/etc/paths.d/ink`）、用户级自解压安装器 `ink-0.0.2-<triple>-installer.run` 及便携版 `.tar.gz`。
+- **Linux (x64 / arm64)**：自解压安装器 `ink-0.0.2-<triple>-installer.run`（`chmod +x` 后直接运行，安装至 `~/.ink` 并配置 shell 环境变量与 `inkup default`）及便携版 `.tar.gz`。
 - 随发布同时生成 `SHA256SUMS.txt` 与 `release-manifest.json`。
 
 ### 手动安装与独立验证
