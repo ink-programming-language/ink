@@ -3,6 +3,7 @@
 
 #include "ink/core/diagnostic/diagnostic_builder.h"
 #include "ink/core/support/ascii.h"
+#include "ink/core/support/expected.h"
 #include "ink/core/support/native_path.h"
 #include "ink/hir/hir_arena.h"
 #include "ink/hir/layout.h"
@@ -31,6 +32,36 @@ namespace ink::toolchain::ffigen
     {
         namespace fs = std::filesystem;
 
+        std::optional<std::string> detectConflictingTargetArg(std::span<const std::string> ClangArgs, const target::TargetContext& Target)
+        {
+            for (std::size_t I = 0U; I < ClangArgs.size(); ++I)
+            {
+                const std::string_view Arg = ClangArgs[I];
+                if (Arg == "-target" || Arg == "--target" || Arg.starts_with("--target=") || Arg.starts_with("-target="))
+                {
+                    return "passthrough Clang argument '" + std::string(Arg) + "' cannot override the resolved Ink target";
+                }
+                if (Arg == "-m32" && Target.pointerWidth() == target::PointerWidth::Bits64)
+                {
+                    return "passthrough Clang argument '-m32' conflicts with 64-bit Ink target";
+                }
+                if (Arg == "-m64" && Target.pointerWidth() == target::PointerWidth::Bits32)
+                {
+                    return "passthrough Clang argument '-m64' conflicts with 32-bit Ink target";
+                }
+                if (Arg == "-mbig-endian" && Target.byteOrder() == target::ByteOrder::LittleEndian)
+                {
+                    return "passthrough Clang argument '-mbig-endian' conflicts with little-endian Ink target";
+                }
+                if (Arg == "-mlittle-endian" && Target.byteOrder() == target::ByteOrder::BigEndian)
+                {
+                    return "passthrough Clang argument '-mlittle-endian' conflicts with big-endian Ink target";
+                }
+            }
+            return std::nullopt;
+        }
+
+#if defined(INK_ENABLE_CLANG_IMPORT) && INK_ENABLE_CLANG_IMPORT
         // Exception-free pattern matcher supporting `^`, `$`, `.*`, `.+`, `*`, `?`, `|`, and substring matching.
         bool matchSimpleAtom(std::string_view Pattern, std::string_view Text) noexcept
         {
@@ -161,35 +192,6 @@ namespace ink::toolchain::ffigen
             return false;
         }
 
-        std::optional<std::string> detectConflictingTargetArg(std::span<const std::string> ClangArgs, const target::TargetContext& Target)
-        {
-            for (std::size_t I = 0U; I < ClangArgs.size(); ++I)
-            {
-                const std::string_view Arg = ClangArgs[I];
-                if (Arg == "-target" || Arg == "--target" || Arg.starts_with("--target=") || Arg.starts_with("-target="))
-                {
-                    return "passthrough Clang argument '" + std::string(Arg) + "' cannot override the resolved Ink target";
-                }
-                if (Arg == "-m32" && Target.pointerWidth() == target::PointerWidth::Bits64)
-                {
-                    return "passthrough Clang argument '-m32' conflicts with 64-bit Ink target";
-                }
-                if (Arg == "-m64" && Target.pointerWidth() == target::PointerWidth::Bits32)
-                {
-                    return "passthrough Clang argument '-m64' conflicts with 32-bit Ink target";
-                }
-                if (Arg == "-mbig-endian" && Target.byteOrder() == target::ByteOrder::LittleEndian)
-                {
-                    return "passthrough Clang argument '-mbig-endian' conflicts with little-endian Ink target";
-                }
-                if (Arg == "-mlittle-endian" && Target.byteOrder() == target::ByteOrder::BigEndian)
-                {
-                    return "passthrough Clang argument '-mlittle-endian' conflicts with big-endian Ink target";
-                }
-            }
-            return std::nullopt;
-        }
-
         std::string safeInkIdent(std::string_view Raw)
         {
             std::string Out;
@@ -209,7 +211,6 @@ namespace ink::toolchain::ffigen
             return Out;
         }
 
-#if defined(INK_ENABLE_CLANG_IMPORT) && INK_ENABLE_CLANG_IMPORT
         std::string takeCxString(CXString Str)
         {
             const char* Ptr = clang_getCString(Str);
@@ -607,7 +608,7 @@ namespace ink::toolchain::ffigen
                 RoundTripVerifier(const ImporterState& State, const target::TargetContext& Target)
                     : State(State),
                       Target(Target),
-                      Types(Target),
+                      Types(Arena, Target),
                       Layouts(Arena, Types)
                 {
                 }
@@ -637,19 +638,19 @@ namespace ink::toolchain::ffigen
                     switch (Canon.kind)
                     {
                     case CXType_Void:
-                        return Types.voidType();
+                        return hir::TypeTable::builtinVoid();
                     case CXType_Bool:
-                        return Types.boolType();
+                        return hir::TypeTable::builtinBool();
                     case CXType_Char_S:
                     case CXType_SChar:
-                        return Types.intType(8U);
+                        return Types.builtinInt(8U, hir::Signedness::Signed);
                     case CXType_Char_U:
                     case CXType_UChar:
-                        return Types.uintType(8U);
+                        return Types.builtinInt(8U, hir::Signedness::Unsigned);
                     case CXType_Short:
-                        return Types.intType(16U);
+                        return Types.builtinInt(16U, hir::Signedness::Signed);
                     case CXType_UShort:
-                        return Types.uintType(16U);
+                        return Types.builtinInt(16U, hir::Signedness::Unsigned);
                     case CXType_Int:
                     case CXType_Long:
                     case CXType_LongLong:
@@ -657,7 +658,7 @@ namespace ink::toolchain::ffigen
                             const long long Sz = clang_Type_getSizeOf(Canon);
                             if (Sz == 2 || Sz == 4 || Sz == 8)
                             {
-                                return Types.intType(static_cast<std::uint32_t>(Sz * 8));
+                                return Types.builtinInt(static_cast<std::uint16_t>(Sz * 8), hir::Signedness::Signed);
                             }
                             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported signed integer width in layout check"));
                         }
@@ -668,14 +669,14 @@ namespace ink::toolchain::ffigen
                             const long long Sz = clang_Type_getSizeOf(Canon);
                             if (Sz == 2 || Sz == 4 || Sz == 8)
                             {
-                                return Types.uintType(static_cast<std::uint32_t>(Sz * 8));
+                                return Types.builtinInt(static_cast<std::uint16_t>(Sz * 8), hir::Signedness::Unsigned);
                             }
                             return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported unsigned integer width in layout check"));
                         }
                     case CXType_Float:
-                        return Types.float32Type();
+                        return Types.builtinFloat(32U);
                     case CXType_Double:
-                        return Types.float64Type();
+                        return Types.builtinFloat(64U);
                     case CXType_Pointer:
                         {
                             const CXType Pointee = clang_getPointeeType(Canon);
@@ -688,10 +689,10 @@ namespace ink::toolchain::ffigen
                                 {
                                     return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "target ABI classifier rejected callback function pointer signature"));
                                 }
-                                return Types.internFunction(Sig);
+                                return Types.internFunc(Sig);
                             }
                             INK_TRY_ASSIGN(const auto Inner, lowerType(Pointee, PathTrace));
-                            return Types.internPointer(Inner, clang_isConstQualifiedType(Pointee) != 0);
+                            return Types.internPointer(Inner, clang_isConstQualifiedType(Pointee) != 0 ? hir::Qualifier::Const : hir::Qualifier::Mut);
                         }
                     case CXType_ConstantArray:
                         {
@@ -707,7 +708,7 @@ namespace ink::toolchain::ffigen
                         {
                             const CXType Elem = clang_getArrayElementType(Canon);
                             INK_TRY_ASSIGN(const auto Inner, lowerType(Elem, PathTrace));
-                            return Types.internPointer(Inner, clang_isConstQualifiedType(Elem) != 0);
+                            return Types.internPointer(Inner, clang_isConstQualifiedType(Elem) != 0 ? hir::Qualifier::Const : hir::Qualifier::Mut);
                         }
                     case CXType_Enum:
                         {
@@ -725,7 +726,7 @@ namespace ink::toolchain::ffigen
                             {
                                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::ToolFfiImportUnsupported>({}, std::string(PathTrace), "unsupported enum storage size (" + std::to_string(ClangSz) + " bytes)"));
                             }
-                            const hir::TypeId StorageTy = Unsigned ? Types.uintType(static_cast<std::uint32_t>(ClangSz * 8)) : Types.intType(static_cast<std::uint32_t>(ClangSz * 8));
+                            const hir::TypeId StorageTy = Types.builtinInt(static_cast<std::uint16_t>(ClangSz * 8), Unsigned ? hir::Signedness::Unsigned : hir::Signedness::Signed);
                             INK_TRY_ASSIGN(const auto StorageLayout, sizeAndAlignOf(StorageTy, PathTrace));
                             if (ClangSz != static_cast<long long>(StorageLayout.first) || (ClangAl > 0 && ClangAl != static_cast<long long>(StorageLayout.second)))
                             {
@@ -854,7 +855,7 @@ namespace ink::toolchain::ffigen
                     for (int I = 0; I < NumArgs; ++I)
                     {
                         INK_TRY_ASSIGN(const auto ArgTy, lowerType(clang_getArgType(FnTy, static_cast<unsigned>(I)), std::string(PathTrace) + " -> param[" + std::to_string(I) + "]"));
-                        Params.push_back(hir::SemFuncParam{ArgTy, false});
+                        Params.push_back(hir::SemFuncParam{ArgTy});
                     }
                     hir::SemFuncSig Sig;
                     Sig.Abi = Abi;
@@ -1416,7 +1417,7 @@ namespace ink::toolchain::ffigen
                 for (const auto& [PName, PTy] : Fn.Params)
                 {
                     INK_TRY_ASSIGN(const auto LoweredP, Verifier.lowerType(PTy, Fn.RawName + " -> param '" + PName + "'"));
-                    LoweredParams.push_back(hir::SemFuncParam{LoweredP, false});
+                    LoweredParams.push_back(hir::SemFuncParam{LoweredP});
                 }
                 hir::SemFuncSig Sig;
                 Sig.Abi = Abi;

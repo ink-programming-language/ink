@@ -52,7 +52,7 @@ void __ink_time_sleep_ns(uint64_t Nanoseconds)
 #else
     uint64_t RemainingSec = Nanoseconds / INK_NS_PER_SEC;
     long RemainingNsec = (long)(Nanoseconds % INK_NS_PER_SEC);
-    const uint64_t MaxSec = sizeof(time_t) == 4U ? (uint64_t)INT32_MAX : (uint64_t)INT64_MAX;
+    const uint64_t MaxSec = (uint64_t)INT32_MAX;
     while (RemainingSec > 0ULL || RemainingNsec > 0L)
     {
         const uint64_t SliceSec = RemainingSec > MaxSec ? MaxSec : RemainingSec;

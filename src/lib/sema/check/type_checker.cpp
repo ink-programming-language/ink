@@ -246,7 +246,32 @@ namespace ink::sema
                     ProbeScope = Instantiator->createSubstitutionScope(*Skel, *InstanceKey);
                 }
             }
-            const auto ScanLeading = [&](this auto&& Self, std::span<const frontend::ast::Stmt* const> Stmts) -> bool
+            auto& Checker = *this;
+            const auto EvalBool = [&Checker, ProbeScope, Source = Header->Origin.Source](const frontend::ast::Expr* Cond) -> std::optional<bool>
+            {
+                const auto CondVal = Checker.evalConstantExpr(Cond, Checker.Session.typeTable().builtinBool(), ProbeScope, Source, false);
+                INK_RETURN_IF(!CondVal.has_value(), std::nullopt);
+                return Checker.Session.constValPool().get(*CondVal).boolValue();
+            };
+            const auto TryBranch = [&EvalBool](auto&& Scan, const frontend::ast::Expr* Cond, const frontend::ast::ComptimeStmtBranch& Branch) -> std::optional<bool>
+            {
+                const auto CondBool = EvalBool(Cond);
+                INK_RETURN_IF(!CondBool.has_value(), std::nullopt);
+                if (!*CondBool)
+                {
+                    return false;
+                }
+                if (const auto* Blk = Branch.block())
+                {
+                    return Scan(Blk->Statements);
+                }
+                if (const auto* SBlk = Branch.spliceBlock())
+                {
+                    return Scan(SBlk->Statements);
+                }
+                return true;
+            };
+            const auto ScanLeading = [&EvalBool, &TryBranch, Header, &SuperCall, &Delegation](this auto&& Self, std::span<const frontend::ast::Stmt* const> Stmts) -> bool
             {
                 for (const auto* Statement : Stmts)
                 {
@@ -264,33 +289,14 @@ namespace ink::sema
                     }
                     if (const auto* CIf = frontend::ast::dynCast<frontend::ast::ComptimeIfStmt>(Statement))
                     {
-                        const auto TryBranch = [&](const frontend::ast::Expr* Cond, const frontend::ast::ComptimeStmtBranch& Branch) -> std::optional<bool>
-                        {
-                            const auto CondVal = evalConstantExpr(Cond, Session.typeTable().builtinBool(), ProbeScope, Header->Origin.Source, false);
-                            INK_RETURN_IF(!CondVal.has_value(), std::nullopt);
-                            if (!Session.constValPool().get(*CondVal).boolValue())
-                            {
-                                return false;
-                            }
-                            if (const auto* Blk = Branch.block())
-                            {
-                                return Self(Blk->Statements);
-                            }
-                            if (const auto* SBlk = Branch.spliceBlock())
-                            {
-                                return Self(SBlk->Statements);
-                            }
-                            return true;
-                        };
                         bool Matched = false;
-                        if (const auto Taken = TryBranch(CIf->Condition, CIf->ThenBranch); Taken.has_value())
+                        if (const auto Taken = TryBranch(Self, CIf->Condition, CIf->ThenBranch); Taken.has_value())
                         {
                             if (*Taken)
                             {
                                 return true;
                             }
-                            const auto Val = evalConstantExpr(CIf->Condition, Session.typeTable().builtinBool(), ProbeScope, Header->Origin.Source, false);
-                            if (Val && Session.constValPool().get(*Val).boolValue())
+                            if (const auto Val = EvalBool(CIf->Condition); Val.has_value() && *Val)
                             {
                                 Matched = true;
                             }
@@ -301,14 +307,13 @@ namespace ink::sema
                             {
                                 break;
                             }
-                            if (const auto Taken = TryBranch(Elif.Condition, Elif.Branch); Taken.has_value())
+                            if (const auto Taken = TryBranch(Self, Elif.Condition, Elif.Branch); Taken.has_value())
                             {
                                 if (*Taken)
                                 {
                                     return true;
                                 }
-                                const auto Val = evalConstantExpr(Elif.Condition, Session.typeTable().builtinBool(), ProbeScope, Header->Origin.Source, false);
-                                if (Val && Session.constValPool().get(*Val).boolValue())
+                                if (const auto Val = EvalBool(Elif.Condition); Val.has_value() && *Val)
                                 {
                                     Matched = true;
                                 }

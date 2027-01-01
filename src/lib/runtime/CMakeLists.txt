@@ -12,6 +12,8 @@ function(ink_configure_runtime_target TargetName ForceTargetCrt)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_compile_definitions("${TargetName}" PRIVATE _GNU_SOURCE)
+    elseif(APPLE)
+        target_compile_definitions("${TargetName}" PRIVATE _DARWIN_C_SOURCE)
     endif()
 
     if(MSVC)

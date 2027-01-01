@@ -726,7 +726,7 @@ namespace ink::toolchain::driver
             INK_TRY(resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, {}, false));
             if (Target.Target.os() == target::TargetOS::Linux)
             {
-                Out.CrtAfter = {"-lpthread", "-lm"};
+                Out.CrtAfter = {"-lpthread", "-lm", "-ldl"};
             }
         }
 #endif

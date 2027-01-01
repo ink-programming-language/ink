@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <ranges>
 #include <cmath>
 #include <limits>
 #include <string>

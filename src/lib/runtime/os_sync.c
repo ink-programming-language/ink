@@ -132,7 +132,7 @@ void osCondInit(InkOsCond* Cond)
 bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
 {
 #if defined(__APPLE__)
-    const uint64_t MaxSignedSec = sizeof(time_t) == 4U ? (uint64_t)INT32_MAX : (uint64_t)INT64_MAX;
+    const uint64_t MaxSignedSec = (uint64_t)INT32_MAX;
     struct timespec Rel;
     const uint64_t RawSec = Millis / INK_MS_PER_SEC;
     if (RawSec >= MaxSignedSec)
@@ -154,11 +154,11 @@ bool osCondWaitMs(InkOsCond* Cond, InkOsLock* Lock, uint64_t Millis)
 #else
     clock_gettime(CLOCK_REALTIME, &Ts);
 #endif
-    const uint64_t MaxSignedSec = sizeof(time_t) == 4U ? (uint64_t)INT32_MAX : (uint64_t)INT64_MAX;
+    const uint64_t MaxDeltaSec = (uint64_t)INT32_MAX;
     const uint64_t CurSec = Ts.tv_sec > 0 ? (uint64_t)Ts.tv_sec : 0ULL;
-    const uint64_t MaxAddSec = CurSec + 1ULL < MaxSignedSec ? (MaxSignedSec - CurSec - 1ULL) : 0ULL;
+    const uint64_t MaxAddSec = sizeof(time_t) == 4U ? (CurSec + 1ULL < MaxDeltaSec ? (MaxDeltaSec - CurSec - 1ULL) : 0ULL) : MaxDeltaSec;
     const uint64_t RawAddSec = Millis / INK_MS_PER_SEC;
-    const bool Clamped = (CurSec + 1ULL >= MaxSignedSec) || (RawAddSec > MaxAddSec);
+    const bool Clamped = (sizeof(time_t) == 4U && CurSec + 1ULL >= MaxDeltaSec) || (RawAddSec > MaxAddSec);
     const uint64_t AddSec = Clamped ? MaxAddSec : RawAddSec;
     const uint64_t AddNs = Clamped ? 0ULL : (Millis % INK_MS_PER_SEC) * INK_NS_PER_MS;
     Ts.tv_sec += (time_t)AddSec;

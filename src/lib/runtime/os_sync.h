@@ -7,9 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static const uint64_t INK_MS_PER_SEC = 1000ULL;
-static const uint64_t INK_NS_PER_MS = 1000000ULL;
-static const uint64_t INK_NS_PER_SEC = 1000000000ULL;
+#define INK_MS_PER_SEC 1000ULL
+#define INK_NS_PER_MS 1000000ULL
+#define INK_NS_PER_SEC 1000000000ULL
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN

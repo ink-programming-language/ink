@@ -11,6 +11,7 @@
 #include "ink/sema/session/module_interface.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <utility>

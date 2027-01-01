@@ -272,7 +272,7 @@ namespace ink::sema
                 }
                 else if (const auto* Block = Lam->blockBody())
                 {
-                    const auto ScanStmt = [&](this auto&& Self, const ast::Stmt* Stmt) -> void
+                    const auto ScanStmt = [&, &Expander = *this](this auto&& Self, const ast::Stmt* Stmt) -> void
                     {
                         INK_RETURN_IF(Stmt == nullptr, );
                         switch (Stmt->getKind())
@@ -290,13 +290,13 @@ namespace ink::sema
                             }
                             break;
                         case ast::StmtKind::Expr:
-                            scanExprForPacks(ast::cast<ast::ExprStmt>(Stmt)->Expression, KnownPacks, OutNames);
+                            Expander.scanExprForPacks(ast::cast<ast::ExprStmt>(Stmt)->Expression, KnownPacks, OutNames);
                             break;
                         case ast::StmtKind::Assign:
                             {
                                 const auto* Asg = ast::cast<ast::AssignStmt>(Stmt);
-                                scanExprForPacks(Asg->Target, KnownPacks, OutNames);
-                                scanExprForPacks(Asg->Value, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(Asg->Target, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(Asg->Value, KnownPacks, OutNames);
                                 break;
                             }
                         case ast::StmtKind::Decl:
@@ -304,8 +304,8 @@ namespace ink::sema
                             {
                                 for (const auto& B : Var->Bindings)
                                 {
-                                    scanTypeForPacks(B.Type, KnownPacks, OutNames);
-                                    scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                    Expander.scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                    Expander.scanExprForPacks(B.Init, KnownPacks, OutNames);
                                 }
                             }
                             break;
@@ -320,11 +320,11 @@ namespace ink::sema
                                 {
                                     for (const auto& B : Var->Bindings)
                                     {
-                                        scanTypeForPacks(B.Type, KnownPacks, OutNames);
-                                        scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                        Expander.scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                        Expander.scanExprForPacks(B.Init, KnownPacks, OutNames);
                                     }
                                 }
-                                scanExprForPacks(IfS->Header.Condition, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(IfS->Header.Condition, KnownPacks, OutNames);
                                 Self(IfS->ThenBlock);
                                 for (const auto& Elif : IfS->ElifBranches)
                                 {
@@ -336,11 +336,11 @@ namespace ink::sema
                                     {
                                         for (const auto& B : Var->Bindings)
                                         {
-                                            scanTypeForPacks(B.Type, KnownPacks, OutNames);
-                                            scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                            Expander.scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                            Expander.scanExprForPacks(B.Init, KnownPacks, OutNames);
                                         }
                                     }
-                                    scanExprForPacks(Elif.Header.Condition, KnownPacks, OutNames);
+                                    Expander.scanExprForPacks(Elif.Header.Condition, KnownPacks, OutNames);
                                     Self(Elif.ThenBlock);
                                 }
                                 Self(IfS->ElseBlock);
@@ -349,12 +349,12 @@ namespace ink::sema
                         case ast::StmtKind::ComptimeIf:
                             {
                                 const auto* CIf = ast::cast<ast::ComptimeIfStmt>(Stmt);
-                                scanExprForPacks(CIf->Condition, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(CIf->Condition, KnownPacks, OutNames);
                                 Self(CIf->ThenBranch.block());
                                 Self(CIf->ThenBranch.spliceBlock());
                                 for (const auto& Elif : CIf->ElifBranches)
                                 {
-                                    scanExprForPacks(Elif.Condition, KnownPacks, OutNames);
+                                    Expander.scanExprForPacks(Elif.Condition, KnownPacks, OutNames);
                                     Self(Elif.Branch.block());
                                     Self(Elif.Branch.spliceBlock());
                                 }
@@ -376,16 +376,16 @@ namespace ink::sema
                                 {
                                     for (const auto& B : Var->Bindings)
                                     {
-                                        scanTypeForPacks(B.Type, KnownPacks, OutNames);
-                                        scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                        Expander.scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                        Expander.scanExprForPacks(B.Init, KnownPacks, OutNames);
                                     }
                                 }
-                                scanExprForPacks(Sw->Header.Condition, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(Sw->Header.Condition, KnownPacks, OutNames);
                                 for (const auto& Arm : Sw->Arms)
                                 {
                                     for (const ast::Expr* Item : Arm.CaseItems)
                                     {
-                                        scanExprForPacks(Item, KnownPacks, OutNames);
+                                        Expander.scanExprForPacks(Item, KnownPacks, OutNames);
                                     }
                                     Self(Arm.Body);
                                 }
@@ -394,7 +394,7 @@ namespace ink::sema
                         case ast::StmtKind::While:
                             {
                                 const auto* W = ast::cast<ast::WhileStmt>(Stmt);
-                                scanExprForPacks(W->Condition, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(W->Condition, KnownPacks, OutNames);
                                 Self(W->Body);
                                 break;
                             }
@@ -402,7 +402,7 @@ namespace ink::sema
                             {
                                 const auto* DW = ast::cast<ast::DoWhileStmt>(Stmt);
                                 Self(DW->Body);
-                                scanExprForPacks(DW->Condition, KnownPacks, OutNames);
+                                Expander.scanExprForPacks(DW->Condition, KnownPacks, OutNames);
                                 break;
                             }
                         case ast::StmtKind::For:
@@ -410,8 +410,8 @@ namespace ink::sema
                                 const auto* F = ast::cast<ast::ForStmt>(Stmt);
                                 if (const auto* In = F->Header.forIn())
                                 {
-                                    scanTypeForPacks(In->Type, KnownPacks, OutNames);
-                                    scanExprForPacks(In->Iterable, KnownPacks, OutNames);
+                                    Expander.scanTypeForPacks(In->Type, KnownPacks, OutNames);
+                                    Expander.scanExprForPacks(In->Iterable, KnownPacks, OutNames);
                                 }
                                 else if (const auto* Cl = F->Header.classic())
                                 {
@@ -423,11 +423,11 @@ namespace ink::sema
                                     {
                                         for (const auto& B : Var->Bindings)
                                         {
-                                            scanTypeForPacks(B.Type, KnownPacks, OutNames);
-                                            scanExprForPacks(B.Init, KnownPacks, OutNames);
+                                            Expander.scanTypeForPacks(B.Type, KnownPacks, OutNames);
+                                            Expander.scanExprForPacks(B.Init, KnownPacks, OutNames);
                                         }
                                     }
-                                    scanExprForPacks(Cl->Condition, KnownPacks, OutNames);
+                                    Expander.scanExprForPacks(Cl->Condition, KnownPacks, OutNames);
                                     for (const ast::Stmt* SS : Cl->StepStmts)
                                     {
                                         Self(SS);
@@ -441,8 +441,8 @@ namespace ink::sema
                                 const auto* CF = ast::cast<ast::ComptimeForStmt>(Stmt);
                                 if (const auto* In = CF->Header.forIn())
                                 {
-                                    scanTypeForPacks(In->Type, KnownPacks, OutNames);
-                                    scanExprForPacks(In->Iterable, KnownPacks, OutNames);
+                                    Expander.scanTypeForPacks(In->Type, KnownPacks, OutNames);
+                                    Expander.scanExprForPacks(In->Iterable, KnownPacks, OutNames);
                                 }
                                 Self(CF->Body.block());
                                 Self(CF->Body.spliceBlock());
@@ -455,13 +455,13 @@ namespace ink::sema
                             Self(ast::cast<ast::ComptimeBlockStmt>(Stmt)->Body);
                             break;
                         case ast::StmtKind::Return:
-                            scanExprForPacks(ast::cast<ast::ReturnStmt>(Stmt)->Value, KnownPacks, OutNames);
+                            Expander.scanExprForPacks(ast::cast<ast::ReturnStmt>(Stmt)->Value, KnownPacks, OutNames);
                             break;
                         case ast::StmtKind::Defer:
                             Self(ast::cast<ast::DeferStmt>(Stmt)->Body);
                             break;
                         case ast::StmtKind::Yield:
-                            scanExprForPacks(ast::cast<ast::YieldStmt>(Stmt)->Value, KnownPacks, OutNames);
+                            Expander.scanExprForPacks(ast::cast<ast::YieldStmt>(Stmt)->Value, KnownPacks, OutNames);
                             break;
                         default:
                             break;

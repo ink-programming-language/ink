@@ -19,6 +19,7 @@
 #include <unistd.h>
 #elif !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/types.h>
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -110,13 +111,15 @@ static void reactorSignalWake(void)
     if (Reactor.WakeEventFd >= 0)
     {
         const uint64_t One = 1ULL;
-        (void)write(Reactor.WakeEventFd, &One, sizeof(One));
+        const ssize_t Ignored = write(Reactor.WakeEventFd, &One, sizeof(One));
+        (void)Ignored;
     }
 #else
     if (Reactor.WakePipe[1] >= 0)
     {
         const uint8_t Byte = 1U;
-        (void)write(Reactor.WakePipe[1], &Byte, sizeof(Byte));
+        const ssize_t Ignored = write(Reactor.WakePipe[1], &Byte, sizeof(Byte));
+        (void)Ignored;
     }
 #endif
 }
@@ -174,25 +177,24 @@ static int bsdUpdateFdInterestLocked(int Fd)
         }
     }
     struct kevent Changes[2];
-    int Count = 0;
     if ((Mask & INK_POLL_EVENT_READ) != 0U)
     {
-        EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+        EV_SET(&Changes[0], (uintptr_t)Fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
     }
     else
     {
-        EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+        EV_SET(&Changes[0], (uintptr_t)Fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     }
     if ((Mask & INK_POLL_EVENT_WRITE) != 0U)
     {
-        EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+        EV_SET(&Changes[1], (uintptr_t)Fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
     }
     else
     {
-        EV_SET(&Changes[Count++], (uintptr_t)Fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+        EV_SET(&Changes[1], (uintptr_t)Fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     }
     int Err = 0;
-    for (int I = 0; I < Count; ++I)
+    for (int I = 0; I < 2; ++I)
     {
         if (kevent(Reactor.KqFd, &Changes[I], 1, NULL, 0, NULL) < 0)
         {

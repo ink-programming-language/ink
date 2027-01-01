@@ -264,18 +264,8 @@ static inline ptrdiff_t palWriteWinHandle(HANDLE Handle, const uint8_t* Buf, siz
 }
 #else
 #include <limits.h>
-#include <signal.h>
 
-static void palIgnoreSigpipeCallback(void)
-{
-    (void)signal(SIGPIPE, SIG_IGN);
-}
-
-static inline void palIgnoreSigpipeOnce(void)
-{
-    static InkOsOnce SigpipeOnce = INK_OS_ONCE_INIT;
-    osCallOnce(&SigpipeOnce, palIgnoreSigpipeCallback);
-}
+void palIgnoreSigpipeOnce(void);
 
 static inline void palSetCloexec(int Fd)
 {

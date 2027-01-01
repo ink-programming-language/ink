@@ -469,6 +469,7 @@ namespace ink::sema
 
     void ComptimeEvaluator::popEvaluationFrame(std::size_t FrameIdx, core::SourceId Source, core::SourceRange Span, bool PopBudget)
     {
+        static_cast<void>(FrameIdx);
         INK_CHECK(FrameIdx + 1U == CallStack.size());
         const auto& Frame = CallStack.back();
         for (std::size_t I = Frame.LocalSlotAllocIds.size(); I-- > 0U;)

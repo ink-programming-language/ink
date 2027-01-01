@@ -10,7 +10,19 @@
 #include <io.h>
 #include <winerror.h>
 #else
+#include <signal.h>
 #include <unistd.h>
+
+static void palIgnoreSigpipeCallback(void)
+{
+    (void)signal(SIGPIPE, SIG_IGN);
+}
+
+void palIgnoreSigpipeOnce(void)
+{
+    static InkOsOnce SigpipeOnce = INK_OS_ONCE_INIT;
+    osCallOnce(&SigpipeOnce, palIgnoreSigpipeCallback);
+}
 #endif
 
 // IoErrorKind discriminant values matching std.io.IoErrorKind.

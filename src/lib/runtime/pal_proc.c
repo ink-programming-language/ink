@@ -1025,6 +1025,7 @@ win_cleanup_fail:
     }
     if (Pid == 0)
     {
+        (void)signal(SIGPIPE, SIG_DFL);
         close(ExecErrPipe[0]);
         int ChildErrWr = posixMoveFdAboveStdio(ExecErrPipe[1]);
         int ChildInRd = StdinMode == INK_STDIO_PIPED ? posixMoveFdAboveStdio(InPipe[0]) : -1;
@@ -1049,7 +1050,8 @@ win_cleanup_fail:
             if (NullFd < 0 || dup2(NullFd, STDIN_FILENO) < 0)
             {
                 const int Err = errno;
-                (void)write(ChildErrWr, &Err, sizeof(Err));
+                const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+                (void)Ignored;
                 _exit(127);
             }
             if (NullFd != STDIN_FILENO)
@@ -1062,7 +1064,8 @@ win_cleanup_fail:
             if (dup2(ChildInRd, STDIN_FILENO) < 0)
             {
                 const int Err = errno;
-                (void)write(ChildErrWr, &Err, sizeof(Err));
+                const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+                (void)Ignored;
                 _exit(127);
             }
             if (ChildInRd != STDIN_FILENO)
@@ -1077,7 +1080,8 @@ win_cleanup_fail:
             if (NullFd < 0 || dup2(NullFd, STDOUT_FILENO) < 0)
             {
                 const int Err = errno;
-                (void)write(ChildErrWr, &Err, sizeof(Err));
+                const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+                (void)Ignored;
                 _exit(127);
             }
             if (NullFd != STDOUT_FILENO)
@@ -1090,7 +1094,8 @@ win_cleanup_fail:
             if (dup2(ChildOutWr, STDOUT_FILENO) < 0)
             {
                 const int Err = errno;
-                (void)write(ChildErrWr, &Err, sizeof(Err));
+                const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+                (void)Ignored;
                 _exit(127);
             }
             if (ChildOutWr != STDOUT_FILENO)
@@ -1105,7 +1110,8 @@ win_cleanup_fail:
             if (NullFd < 0 || dup2(NullFd, STDERR_FILENO) < 0)
             {
                 const int Err = errno;
-                (void)write(ChildErrWr, &Err, sizeof(Err));
+                const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+                (void)Ignored;
                 _exit(127);
             }
             if (NullFd != STDERR_FILENO)
@@ -1118,7 +1124,8 @@ win_cleanup_fail:
             if (dup2(ChildErrPipeWr, STDERR_FILENO) < 0)
             {
                 const int Err = errno;
-                (void)write(ChildErrWr, &Err, sizeof(Err));
+                const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+                (void)Ignored;
                 _exit(127);
             }
             if (ChildErrPipeWr != STDERR_FILENO)
@@ -1130,13 +1137,15 @@ win_cleanup_fail:
         if (Cwd != NULL && chdir(Cwd) != 0)
         {
             const int Err = errno;
-            (void)write(ChildErrWr, &Err, sizeof(Err));
+            const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
+            (void)Ignored;
             _exit(127);
         }
 
         posixExecWithEnv(Prog, Argv, Envp);
         const int ExecErr = errno;
-        (void)write(ChildErrWr, &ExecErr, sizeof(ExecErr));
+        const ssize_t Ignored = write(ChildErrWr, &ExecErr, sizeof(ExecErr));
+        (void)Ignored;
         _exit(127);
     }
 
