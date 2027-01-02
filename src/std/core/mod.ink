@@ -1502,6 +1502,23 @@ extend array[T, N] {
         const s: mut_slice[T] = self;
         return std.core.SliceMutIterator[T](s);
     }
+
+    comptime if (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly) ${
+        public func iter(&const self) -> std.core.Iter[T] {
+            const s: slice[T] = self;
+            return std.core.Iter[T].fromSlice(s);
+        }
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        public func iterRef(&const self) -> std.core.Iter[*const T] {
+            return std.core.iterFromRef[std.core.SliceRefIterator[T], T](self.__iter_ref__());
+        }
+
+        public func iterMut(&self) -> std.core.Iter[*T] {
+            return std.core.iterFromMut[std.core.SliceMutIterator[T], T](self.__iter_mut__());
+        }
+    }
 }
 
 template[T: type]
@@ -1541,6 +1558,18 @@ extend slice[T] {
 
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] {
         return std.core.SliceRefIterator[T](self);
+    }
+
+    comptime if (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly) ${
+        public func iter(&const self) -> std.core.Iter[T] {
+            return std.core.Iter[T].fromSlice(self);
+        }
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        public func iterRef(&const self) -> std.core.Iter[*const T] {
+            return std.core.iterFromRef[std.core.SliceRefIterator[T], T](self.__iter_ref__());
+        }
     }
 }
 
@@ -1685,6 +1714,23 @@ extend mut_slice[T] {
 
     public func __iter_mut__(&const self) -> std.core.SliceMutIterator[T] {
         return std.core.SliceMutIterator[T](self);
+    }
+
+    comptime if (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly) ${
+        public func iter(&const self) -> std.core.Iter[T] {
+            const s: slice[T] = self;
+            return std.core.Iter[T].fromSlice(s);
+        }
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        public func iterRef(&const self) -> std.core.Iter[*const T] {
+            return std.core.iterFromRef[std.core.SliceRefIterator[T], T](self.__iter_ref__());
+        }
+
+        public func iterMut(&const self) -> std.core.Iter[*T] {
+            return std.core.iterFromMut[std.core.SliceMutIterator[T], T](self.__iter_mut__());
+        }
     }
 }
 
@@ -1986,6 +2032,10 @@ public struct Range {
         public func __iter__(&const self) -> std.core.RangeIterator[T] {
             return std.core.RangeIterator[T](self.start, self.end, false, self.start >= self.end);
         }
+
+        public func iter(&const self) -> std.core.Iter[T] {
+            return std.core.iterFrom[std.core.RangeIterator[T], T](self.__iter__());
+        }
     }
 }
 
@@ -1997,6 +2047,10 @@ public struct RangeInclusive {
     comptime if (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt || T == char) ${
         public func __iter__(&const self) -> std.core.RangeIterator[T] {
             return std.core.RangeIterator[T](self.start, self.end, true, self.start > self.end);
+        }
+
+        public func iter(&const self) -> std.core.Iter[T] {
+            return std.core.iterFrom[std.core.RangeIterator[T], T](self.__iter__());
         }
     }
 }
@@ -2013,6 +2067,10 @@ public struct RangeFrom {
             } else ${
                 return std.core.RangeIterator[T](self.start, T.MAX, true, false);
             }
+        }
+
+        public func iter(&const self) -> std.core.Iter[T] {
+            return std.core.iterFrom[std.core.RangeIterator[T], T](self.__iter__());
         }
     }
 }
@@ -2086,6 +2144,10 @@ public struct CharIterator {
         return std.core.CharIterator(self.view, self.offset);
     }
 
+    public func iter(&const self) -> std.core.Iter[char] {
+        return std.core.iterFrom[std.core.CharIterator, char](std.core.CharIterator(self.view, self.offset));
+    }
+
     public func __next__(&self) -> optional[char] {
         const decoded = decodeUtf8Scalar(self.view, self.offset);
         if (!decoded.hasValue()) {
@@ -2109,6 +2171,10 @@ public struct CharIndicesIterator {
 
     public func __iter__(&const self) -> std.core.CharIndicesIterator {
         return std.core.CharIndicesIterator(self.view, self.offset);
+    }
+
+    public func iter(&const self) -> std.core.Iter[tuple[usize, char]] {
+        return std.core.iterFrom[std.core.CharIndicesIterator, tuple[usize, char]](std.core.CharIndicesIterator(self.view, self.offset));
     }
 
     public func __next__(&self) -> optional[tuple[usize, char]] {
@@ -2251,6 +2317,18 @@ extend string {
 
     public func charIndices(&const self) -> std.core.CharIndicesIterator {
         return std.core.CharIndicesIterator(self.bytes(), 0);
+    }
+
+    public func charsIter(&const self) -> std.core.Iter[char] {
+        return std.core.iterFrom[std.core.CharIterator, char](self.chars());
+    }
+
+    public func charIndicesIter(&const self) -> std.core.Iter[tuple[usize, char]] {
+        return std.core.iterFrom[std.core.CharIndicesIterator, tuple[usize, char]](self.charIndices());
+    }
+
+    public func bytesIter(&const self) -> std.core.Iter[u8] {
+        return self.bytes().iter();
     }
 
     public func charCount(&const self) -> usize {
@@ -2553,4 +2631,620 @@ extend string {
     public func toString(&const self) -> string {
         return self;
     }
+}
+
+// ============================================================================
+// Lazy functional iterator pipeline: Iter[T] & generic factories
+// ============================================================================
+
+private comptime func hasPublicStaticMethod(C: type, name: string) -> bool {
+    const ti = typeInfo(C);
+    for (var i: usize = 0; i < ti.methods.len(); i += 1) {
+        if (ti.methods[i].isPublic && ti.methods[i].isStatic && ti.methods[i].name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public struct IterCursor {
+    private const source: &const Iter[T];
+
+    func __construct__(&self, source: &const Iter[T]) -> void {
+        self.source = source;
+    }
+
+    public func __next__(&self) -> optional[T] {
+        return self.source.stepNext();
+    }
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+#[noncopyable]
+public struct Iter {
+    private var stepFn: func() -> optional[T];
+
+    public func __construct__(&self, stepFn: func() -> optional[T]) -> void {
+        self.stepFn = move(stepFn);
+    }
+
+    public static func fromFn(stepFn: func() -> optional[T]) -> Self {
+        return Self(move(stepFn));
+    }
+
+    public static func empty() -> Self {
+        return Self(lambda() -> optional[T] {
+            return optional[T]();
+        });
+    }
+
+    public static func once(value: T) -> Self {
+        return Self(lambda[cell = Cell[optional[T]](optional[T](move(value)))]() -> optional[T] {
+            return cell.replace(optional[T]());
+        });
+    }
+
+    comptime if (isCopyConstructible(T)) ${
+        public static func fromSlice(s: slice[T]) -> Self {
+            return Self(lambda[s, idx = Cell[usize](cast[usize](0))]() -> optional[T] {
+                const cur = idx.get();
+                if (cur >= s.len()) {
+                    return optional[T]();
+                }
+                idx.set(cur + 1);
+                return optional[T](s.getUnchecked(cur));
+            });
+        }
+
+        public static func repeat(value: T, count: usize) -> Self {
+            return Self(lambda[value = move(value), rem = Cell[usize](count)]() -> optional[T] {
+                const cur = rem.get();
+                if (cur == 0) {
+                    return optional[T]();
+                }
+                rem.set(cur - 1);
+                return optional[T](value);
+            });
+        }
+    }
+
+    private func stepNext(&const self) -> optional[T] {
+        return (self.stepFn)();
+    }
+
+    public func next(&self) -> optional[T] {
+        return (self.stepFn)();
+    }
+
+    public func __next__(&self) -> optional[T] {
+        return (self.stepFn)();
+    }
+
+    public func __iter__(&const self) -> IterCursor[T] {
+        return IterCursor[T](self);
+    }
+
+    // ---- Lazy adapters ----
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func map(self, f: func(T) -> U) -> Iter[U] {
+        return Iter[U](lambda[src = move(self).stepFn, f = move(f)]() -> optional[U] {
+            var item = src();
+            if (!item.hasValue()) {
+                return optional[U]();
+            }
+            return optional[U](f(item.take()));
+        });
+    }
+
+    public func filter(self, pred: func(&const T) -> bool) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, pred = move(pred)]() -> optional[T] {
+            while (true) {
+                var item = src();
+                if (!item.hasValue()) {
+                    return optional[T]();
+                }
+                if (pred(item.value())) {
+                    return item;
+                }
+            }
+        });
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func filterMap(self, f: func(T) -> optional[U]) -> Iter[U] {
+        return Iter[U](lambda[src = move(self).stepFn, f = move(f)]() -> optional[U] {
+            while (true) {
+                var item = src();
+                if (!item.hasValue()) {
+                    return optional[U]();
+                }
+                var mapped = f(item.take());
+                if (mapped.hasValue()) {
+                    return mapped;
+                }
+            }
+        });
+    }
+
+    public func take(self, n: usize) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, rem = Cell[usize](n)]() -> optional[T] {
+            const cur = rem.get();
+            if (cur == 0) {
+                return optional[T]();
+            }
+            rem.set(cur - 1);
+            return src();
+        });
+    }
+
+    public func skip(self, n: usize) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, toSkip = Cell[usize](n)]() -> optional[T] {
+            var rem = toSkip.get();
+            while (rem > 0) {
+                rem -= 1;
+                toSkip.set(rem);
+                if (!src().hasValue()) {
+                    return optional[T]();
+                }
+            }
+            return src();
+        });
+    }
+
+    public func takeWhile(self, pred: func(&const T) -> bool) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, pred = move(pred), done = Cell[bool](false)]() -> optional[T] {
+            if (done.get()) {
+                return optional[T]();
+            }
+            var item = src();
+            if (!item.hasValue() || !pred(item.value())) {
+                done.set(true);
+                return optional[T]();
+            }
+            return item;
+        });
+    }
+
+    public func skipWhile(self, pred: func(&const T) -> bool) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, pred = move(pred), skipping = Cell[bool](true)]() -> optional[T] {
+            while (true) {
+                var item = src();
+                if (!item.hasValue()) {
+                    return optional[T]();
+                }
+                if (!skipping.get() || !pred(item.value())) {
+                    skipping.set(false);
+                    return item;
+                }
+            }
+        });
+    }
+
+    public func stepBy(self, step: usize) -> Iter[T] {
+        coreAssert(step != 0);
+        return Iter[T](lambda[src = move(self).stepFn, step, first = Cell[bool](true)]() -> optional[T] {
+            if (first.get()) {
+                first.set(false);
+                return src();
+            }
+            for (var i: usize = 1; i < step; i += 1) {
+                if (!src().hasValue()) {
+                    return optional[T]();
+                }
+            }
+            return src();
+        });
+    }
+
+    template[Idx: type = usize]
+    public func enumerate(self) -> Iter[tuple[Idx, T]] {
+        return Iter[tuple[Idx, T]](lambda[src = move(self).stepFn, idx = Cell[usize](cast[usize](0))]() -> optional[tuple[Idx, T]] {
+            var item = src();
+            if (!item.hasValue()) {
+                return optional[tuple[Idx, T]]();
+            }
+            const cur = idx.get();
+            idx.set(cur + 1);
+            return optional[tuple[Idx, T]]((cast[Idx](cur), item.take()));
+        });
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func zip(self, other: Iter[U]) -> Iter[tuple[T, U]] {
+        return Iter[tuple[T, U]](lambda[a = move(self).stepFn, b = move(other).stepFn]() -> optional[tuple[T, U]] {
+            var lhs = a();
+            if (!lhs.hasValue()) {
+                return optional[tuple[T, U]]();
+            }
+            var rhs = b();
+            if (!rhs.hasValue()) {
+                return optional[tuple[T, U]]();
+            }
+            return optional[tuple[T, U]]((lhs.take(), rhs.take()));
+        });
+    }
+
+    public func chain(self, other: Iter[T]) -> Iter[T] {
+        return Iter[T](lambda[a = move(self).stepFn, b = move(other).stepFn, onSecond = Cell[bool](false)]() -> optional[T] {
+            if (!onSecond.get()) {
+                var item = a();
+                if (item.hasValue()) {
+                    return item;
+                }
+                onSecond.set(true);
+            }
+            return b();
+        });
+    }
+
+    public func inspect(self, f: func(&const T) -> void) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, f = move(f)]() -> optional[T] {
+            var item = src();
+            if (item.hasValue()) {
+                f(item.value());
+            }
+            return item;
+        });
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func flatMap(self, f: func(T) -> Iter[U]) -> Iter[U] {
+        return Iter[U](lambda[src = move(self).stepFn, f = move(f), inner = Cell[optional[Iter[U]]](optional[Iter[U]]())]() -> optional[U] {
+            while (true) {
+                const curPtr = inner.asPtr();
+                if (curPtr->hasValue()) {
+                    var nextVal = curPtr->asMutPtr()->next();
+                    if (nextVal.hasValue()) {
+                        return nextVal;
+                    }
+                    inner.set(optional[Iter[U]]());
+                }
+                var outerItem = src();
+                if (!outerItem.hasValue()) {
+                    return optional[U]();
+                }
+                inner.set(optional[Iter[U]](f(outerItem.take())));
+            }
+        });
+    }
+
+    // ---- Consumers ----
+
+    public func forEach(self, f: func(T) -> void) -> void {
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                break;
+            }
+            f(item.take());
+        }
+    }
+
+    template[Acc: type] where (isMovable(Acc) && !typeInfo(Acc).isComptimeOnly)
+    public func fold(self, init: Acc, f: func(Acc, T) -> Acc) -> Acc {
+        var acc = move(init);
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                break;
+            }
+            acc = f(move(acc), item.take());
+        }
+        return acc;
+    }
+
+    public func reduce(self, f: func(T, T) -> T) -> optional[T] {
+        var first = (self.stepFn)();
+        if (!first.hasValue()) {
+            return optional[T]();
+        }
+        var acc = first.take();
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                break;
+            }
+            acc = f(move(acc), item.take());
+        }
+        return optional[T](move(acc));
+    }
+
+    public func count(self) -> usize {
+        var n: usize = 0;
+        while ((self.stepFn)().hasValue()) {
+            n += 1;
+        }
+        return n;
+    }
+
+    public func any(self, pred: func(&const T) -> bool) -> bool {
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return false;
+            }
+            if (pred(item.value())) {
+                return true;
+            }
+        }
+    }
+
+    public func all(self, pred: func(&const T) -> bool) -> bool {
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return true;
+            }
+            if (!pred(item.value())) {
+                return false;
+            }
+        }
+    }
+
+    public func find(self, pred: func(&const T) -> bool) -> optional[T] {
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return optional[T]();
+            }
+            if (pred(item.value())) {
+                return item;
+            }
+        }
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func findMap(self, f: func(T) -> optional[U]) -> optional[U] {
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return optional[U]();
+            }
+            var mapped = f(item.take());
+            if (mapped.hasValue()) {
+                return mapped;
+            }
+        }
+    }
+
+    public func position(self, pred: func(&const T) -> bool) -> optional[usize] {
+        var idx: usize = 0;
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return optional[usize]();
+            }
+            if (pred(item.value())) {
+                return optional[usize](idx);
+            }
+            idx += 1;
+        }
+    }
+
+    public func first(self) -> optional[T] {
+        return (self.stepFn)();
+    }
+
+    public func single(self) -> optional[T] {
+        var firstItem = (self.stepFn)();
+        if (!firstItem.hasValue()) {
+            return optional[T]();
+        }
+        if ((self.stepFn)().hasValue()) {
+            return optional[T]();
+        }
+        return firstItem;
+    }
+
+    public func nth(self, n: usize) -> optional[T] {
+        var i: usize = 0;
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return optional[T]();
+            }
+            if (i == n) {
+                return item;
+            }
+            i += 1;
+        }
+    }
+
+    public func last(self) -> optional[T] {
+        var result = optional[T]();
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return result;
+            }
+            result = move(item);
+        }
+    }
+
+    public func minBy(self, cmp: func(&const T, &const T) -> Ordering) -> optional[T] {
+        var best = (self.stepFn)();
+        if (!best.hasValue()) {
+            return best;
+        }
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return best;
+            }
+            if (cmp(item.value(), best.value()) == Ordering.Less) {
+                best = move(item);
+            }
+        }
+    }
+
+    public func maxBy(self, cmp: func(&const T, &const T) -> Ordering) -> optional[T] {
+        var best = (self.stepFn)();
+        if (!best.hasValue()) {
+            return best;
+        }
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return best;
+            }
+            if (cmp(best.value(), item.value()) == Ordering.Less) {
+                best = move(item);
+            }
+        }
+    }
+
+    comptime if (hasLt(T)) ${
+        public func min(self) -> optional[T] {
+            var best = (self.stepFn)();
+            if (!best.hasValue()) {
+                return best;
+            }
+            while (true) {
+                var item = (self.stepFn)();
+                if (!item.hasValue()) {
+                    return best;
+                }
+                if (item.value() < best.value()) {
+                    best = move(item);
+                }
+            }
+        }
+
+        public func max(self) -> optional[T] {
+            var best = (self.stepFn)();
+            if (!best.hasValue()) {
+                return best;
+            }
+            while (true) {
+                var item = (self.stepFn)();
+                if (!item.hasValue()) {
+                    return best;
+                }
+                if (best.value() < item.value()) {
+                    best = move(item);
+                }
+            }
+        }
+    }
+
+    comptime if (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt || typeInfo(T).kind == TypeKind.Float) ${
+        public func sum(self) -> T {
+            var total: T = cast[T](0);
+            while (true) {
+                var item = (self.stepFn)();
+                if (!item.hasValue()) {
+                    return total;
+                }
+                total = total + item.take();
+            }
+        }
+
+        public func product(self) -> T {
+            var total: T = cast[T](1);
+            while (true) {
+                var item = (self.stepFn)();
+                if (!item.hasValue()) {
+                    return total;
+                }
+                total = total * item.take();
+            }
+        }
+    }
+
+    template[C: type] where (isMovable(C) && !typeInfo(C).isComptimeOnly)
+    public func collect(self) -> C {
+        comptime if (hasPublicStaticMethod(C, "__list_builder__")) ${
+            var builder = C.__list_builder__(cast[usize](0));
+            while (true) {
+                var item = (self.stepFn)();
+                if (!item.hasValue()) {
+                    return builder.__list_finish__();
+                }
+                builder.__list_push__(item.take());
+            }
+        } elif (hasPublicStaticMethod(C, "__map_builder__")) ${
+            comptime if (typeInfo(T).kind != TypeKind.Tuple || typeInfo(T).tupleElems.len() != 2) ${
+                compileError("collect into a map builder requires Iter[tuple[K, V]]");
+            } else ${
+                var builder = C.__map_builder__(cast[usize](0));
+                while (true) {
+                    var item = (self.stepFn)();
+                    if (!item.hasValue()) {
+                        return builder.__map_finish__();
+                    }
+                    var (k, v) = item.take();
+                    builder.__map_insert__(move(k), move(v));
+                }
+            }
+        } else ${
+            compileError("collect target type must implement __list_builder__ or __map_builder__ protocol");
+        }
+    }
+}
+
+template[It: type, T: type] where (isMovable(It) && isMovable(T) && !typeInfo(It).isComptimeOnly && !typeInfo(T).isComptimeOnly)
+public func iterFrom(it: It) -> Iter[T] {
+    return Iter[T](lambda[cell = Cell[It](move(it))]() -> optional[T] {
+        return cell.asPtr()->__next__();
+    });
+}
+
+template[It: type, T: type] where (isMovable(It) && !typeInfo(It).isComptimeOnly && !typeInfo(T).isComptimeOnly)
+public func iterFromRef(it: It) -> Iter[*const T] {
+    return Iter[*const T](lambda[cell = Cell[It](move(it))]() -> optional[*const T] {
+        const p: *const T = cell.asPtr()->__next__();
+        if (p == nullptr) {
+            return optional[*const T]();
+        }
+        return optional[*const T](p);
+    });
+}
+
+template[It: type, T: type] where (isMovable(It) && !typeInfo(It).isComptimeOnly && !typeInfo(T).isComptimeOnly)
+public func iterFromMut(it: It) -> Iter[*T] {
+    return Iter[*T](lambda[cell = Cell[It](move(it))]() -> optional[*T] {
+        const p: *T = cell.asPtr()->__next__();
+        if (p == nullptr) {
+            return optional[*T]();
+        }
+        return optional[*T](p);
+    });
+}
+
+template[T: type] where (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly)
+public func iterSlice(s: slice[T]) -> Iter[T] {
+    return Iter[T].fromSlice(s);
+}
+
+public func iterRange(start: i64, end: i64) -> Iter[i64] {
+    return Iter[i64](lambda[cur = Cell[i64](start), end]() -> optional[i64] {
+        const v = cur.get();
+        if (v >= end) {
+            return optional[i64]();
+        }
+        cur.set(v + 1);
+        return optional[i64](v);
+    });
+}
+
+public func iterRangeStep(start: i64, end: i64, step: i64) -> Iter[i64] {
+    coreAssert(step != 0);
+    const initialDone = (step > 0 && start >= end) || (step < 0 && start <= end);
+    return Iter[i64](lambda[state = Cell[tuple[i64, bool]]((start, initialDone)), end, step]() -> optional[i64] {
+        const (cur, done) = state.get();
+        if (done) {
+            return optional[i64]();
+        }
+        const nextOpt = cur.checkedAdd(step);
+        if (!nextOpt.hasValue()) {
+            state.set((cur, true));
+        } else {
+            const next = nextOpt.value();
+            const nextDone = (step > 0 && next >= end) || (step < 0 && next <= end);
+            state.set((next, nextDone));
+        }
+        return optional[i64](cur);
+    });
 }

@@ -81,7 +81,15 @@ extend array[T, N] {
     }
 
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
-    public func __iter_mut__(&const self) -> std.core.SliceMutIterator[T] { /* ... */ }
+    public func __iter_mut__(&self) -> std.core.SliceMutIterator[T] { /* ... */ }
+
+    comptime if (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly) ${
+        public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
+    }
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        public func iterRef(&const self) -> std.core.Iter[*const T] { /* ... */ }
+        public func iterMut(&self) -> std.core.Iter[*T] { /* ... */ }
+    }
 }
 
 template[T: type]
@@ -91,6 +99,13 @@ extend slice[T] {
     }
 
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
+
+    comptime if (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly) ${
+        public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
+    }
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        public func iterRef(&const self) -> std.core.Iter[*const T] { /* ... */ }
+    }
 }
 
 template[T: type]
@@ -101,6 +116,14 @@ extend mut_slice[T] {
 
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
     public func __iter_mut__(&const self) -> std.core.SliceMutIterator[T] { /* ... */ }
+
+    comptime if (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly) ${
+        public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
+    }
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        public func iterRef(&const self) -> std.core.Iter[*const T] { /* ... */ }
+        public func iterMut(&const self) -> std.core.Iter[*T] { /* ... */ }
+    }
 }
 ```
 
@@ -126,7 +149,91 @@ public struct SliceMutIterator {
 }
 ```
 
-按值迭代的条件见[拷贝能力查询](../semantic/03-memory-and-ownership.md#mem-copy-protocol)与[拷贝构造](../semantic/03-memory-and-ownership.md#mem-struct-copy)。循环绑定和迭代结束条件见 [`iter-for-in`](../semantic/05-expressions-and-flow.md#iter-for-in)。
+按值迭代的条件见[拷贝能力查询](../semantic/03-memory-and-ownership.md#mem-copy-protocol)与[拷贝构造](../semantic/03-memory-and-ownership.md#mem-struct-copy)。循环绑定和迭代结束条件见 [`iter-for-in`](../semantic/05-expressions-and-flow.md#iter-for-in)。`iter`、`iterRef` 与 `iterMut` 返回[惰性迭代流水线 `Iter`](#惰性迭代流水线-iter)，同样不延长底层存储寿命。
+
+## 惰性迭代流水线 `Iter`
+
+`std.core` 提供不可拷贝、独占步进闭包 `func() -> optional[T]` 的惰性函数式迭代器 `Iter[T]` 及其借用游标 `IterCursor[T]`，实现 `__iter__` 与 `__next__`，可直接用于 `for (x in iter)` 循环和链式组合。
+
+```ink
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public struct IterCursor {
+    public func __next__(&self) -> optional[T] { /* ... */ }
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+#[noncopyable]
+public struct Iter {
+    public func __construct__(&self, stepFn: func() -> optional[T]) -> void { /* ... */ }
+    public static func fromFn(stepFn: func() -> optional[T]) -> Self { /* ... */ }
+    public static func empty() -> Self { /* ... */ }
+    public static func once(value: T) -> Self { /* ... */ }
+    public static func fromSlice(s: slice[T]) -> Self { /* ... */ }        // 当 isCopyConstructible(T)
+    public static func repeat(value: T, count: usize) -> Self { /* ... */ } // 当 isCopyConstructible(T)
+
+    public func next(&self) -> optional[T] { /* ... */ }
+    public func __next__(&self) -> optional[T] { /* ... */ }
+    public func __iter__(&const self) -> IterCursor[T] { /* ... */ }
+
+    // 惰性适配器
+    template[U: type] public func map(self, f: func(T) -> U) -> Iter[U] { /* ... */ }
+    public func filter(self, pred: func(&const T) -> bool) -> Iter[T] { /* ... */ }
+    template[U: type] public func filterMap(self, f: func(T) -> optional[U]) -> Iter[U] { /* ... */ }
+    template[U: type] public func flatMap(self, f: func(T) -> Iter[U]) -> Iter[U] { /* ... */ }
+    public func take(self, n: usize) -> Iter[T] { /* ... */ }
+    public func skip(self, n: usize) -> Iter[T] { /* ... */ }
+    public func takeWhile(self, pred: func(&const T) -> bool) -> Iter[T] { /* ... */ }
+    public func skipWhile(self, pred: func(&const T) -> bool) -> Iter[T] { /* ... */ }
+    public func stepBy(self, step: usize) -> Iter[T] { /* ... */ }
+    template[Idx: type = usize] public func enumerate(self) -> Iter[tuple[Idx, T]] { /* ... */ }
+    template[U: type] public func zip(self, other: Iter[U]) -> Iter[tuple[T, U]] { /* ... */ }
+    public func chain(self, other: Iter[T]) -> Iter[T] { /* ... */ }
+    public func inspect(self, f: func(&const T) -> void) -> Iter[T] { /* ... */ }
+
+    // 终端消费与协议收集
+    public func forEach(self, f: func(T) -> void) -> void { /* ... */ }
+    template[Acc: type] public func fold(self, init: Acc, f: func(Acc, T) -> Acc) -> Acc { /* ... */ }
+    public func reduce(self, f: func(T, T) -> T) -> optional[T] { /* ... */ }
+    public func count(self) -> usize { /* ... */ }
+    public func any(self, pred: func(&const T) -> bool) -> bool { /* ... */ }
+    public func all(self, pred: func(&const T) -> bool) -> bool { /* ... */ }
+    public func find(self, pred: func(&const T) -> bool) -> optional[T] { /* ... */ }
+    template[U: type] public func findMap(self, f: func(T) -> optional[U]) -> optional[U] { /* ... */ }
+    public func position(self, pred: func(&const T) -> bool) -> optional[usize] { /* ... */ }
+    public func first(self) -> optional[T] { /* ... */ }
+    public func single(self) -> optional[T] { /* ... */ }
+    public func nth(self, n: usize) -> optional[T] { /* ... */ }
+    public func last(self) -> optional[T] { /* ... */ }
+    public func minBy(self, cmp: func(&const T, &const T) -> Ordering) -> optional[T] { /* ... */ }
+    public func maxBy(self, cmp: func(&const T, &const T) -> Ordering) -> optional[T] { /* ... */ }
+    public func min(self) -> optional[T] { /* ... */ }                      // 当 hasLt(T)
+    public func max(self) -> optional[T] { /* ... */ }                      // 当 hasLt(T)
+    public func sum(self) -> T { /* ... */ }                                // 数值类型
+    public func product(self) -> T { /* ... */ }                            // 数值类型
+    template[C: type] public func collect(self) -> C { /* ... */ }          // 目标须实现集合构造协议
+}
+
+template[It: type, T: type] where (isMovable(It) && isMovable(T) && !typeInfo(It).isComptimeOnly && !typeInfo(T).isComptimeOnly)
+public func iterFrom(it: It) -> Iter[T] { /* ... */ }
+
+template[It: type, T: type] where (isMovable(It) && !typeInfo(It).isComptimeOnly && !typeInfo(T).isComptimeOnly)
+public func iterFromRef(it: It) -> Iter[*const T] { /* ... */ }
+
+template[It: type, T: type] where (isMovable(It) && !typeInfo(It).isComptimeOnly && !typeInfo(T).isComptimeOnly)
+public func iterFromMut(it: It) -> Iter[*T] { /* ... */ }
+
+template[T: type] where (isCopyConstructible(T) && isMovable(T) && !typeInfo(T).isComptimeOnly)
+public func iterSlice(s: slice[T]) -> Iter[T] { /* ... */ }
+
+public func iterRange(start: i64, end: i64) -> Iter[i64] { /* ... */ }
+public func iterRangeStep(start: i64, end: i64, step: i64) -> Iter[i64] { /* ... */ }
+```
+
+- `Iter.__iter__(&const self)` 返回借用 `self` 的 `IterCursor[T]`，源 `Iter[T]` 须在游标消费期间存活。
+- `stepBy` 与 `iterRangeStep` 要求步长非零（为零触发运行期契约陷阱）；`iterRangeStep` 支持正负步长并在边界加法溢出时安全终止。
+- `single` 仅当序列恰含一个元素时返回有值结果，空序列或元素不少于两个时均返回无值结果。
+- `collect[C]` 按目标类型公开的静态[集合构造器协议](../semantic/05-expressions-and-flow.md#op-collection-literal)在编译期分派：优先使用 `__list_builder__` / `__list_push__` / `__list_finish__`，否则对 `Iter[tuple[K, V]]` 使用 `__map_builder__` / `__map_insert__` / `__map_finish__`；目标不满足协议或映射收集元素非二元组时在编译期报错。
+- 依赖集合类型的高阶扩展方法（如 `collectList`、`collectSet`、`distinct`、`orderBy`、`orderByDesc`、`groupBy`）见 [`std.iter`](generator.md#惰性迭代流水线与集合扩展)。
 
 ## 成员包含
 

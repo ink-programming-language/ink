@@ -11,6 +11,7 @@ public struct Range {
     comptime if (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt || T == char) ${
         // 从 start 开始，迭代到 end 之前。
         public func __iter__(&const self) -> std.core.RangeIterator[T] { /* ... */ }
+        public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
     }
 }
 
@@ -22,6 +23,7 @@ public struct RangeInclusive {
     comptime if (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt || T == char) ${
         // 从 start 到 end，包括两端。
         public func __iter__(&const self) -> std.core.RangeIterator[T] { /* ... */ }
+        public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
     }
 }
 
@@ -32,6 +34,7 @@ public struct RangeFrom {
     comptime if (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt || T == char) ${
         // 从 start 到 T 的最大值，包括最大值。
         public func __iter__(&const self) -> std.core.RangeIterator[T] { /* ... */ }
+        public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
     }
 }
 
@@ -104,4 +107,4 @@ public struct RangeIterator {
 }
 ```
 
-倒置范围（`start > end`）不产出任何值。`RangeInclusive[T]` 和 `RangeFrom[T]` 产出最大值后结束，不回绕。整数的最大值为 [`T.MAX`](numeric.md#整数上下界)。`char` 的最大值为 `U+10FFFF`，步进时跳过 UTF-16 代理区 `U+D800..=U+DFFF`。按值迭代见 [`iter-for-in`](../semantic/05-expressions-and-flow.md#iter-for-in)。
+倒置范围（`start > end`）不产出任何值。`RangeInclusive[T]` 和 `RangeFrom[T]` 产出最大值后结束，不回绕。整数的最大值为 [`T.MAX`](numeric.md#整数上下界)。`char` 的最大值为 `U+10FFFF`，步进时跳过 UTF-16 代理区 `U+D800..=U+DFFF`。按值迭代见 [`iter-for-in`](../semantic/05-expressions-and-flow.md#iter-for-in)，链式惰性迭代见 [`std.core.Iter`](core.md#惰性迭代流水线-iter)。

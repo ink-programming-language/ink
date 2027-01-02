@@ -63,6 +63,16 @@ public struct List {
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] { /* ... */ }
     public func __iter_mut__(&self) -> std.core.SliceMutIterator[T] { /* ... */ }
 
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
+        }
+        public func iterRef(&const self) -> std.core.Iter[*const T] { /* ... */ }
+        public func iterMut(&self) -> std.core.Iter[*T] { /* ... */ }
+        public func intoIter(self) -> std.core.Iter[T] { /* ... */ }
+        public func stableSortBy(&self, cmp: func(&const T, &const T) -> Ordering) -> void { /* ... */ }
+    }
+
     public static func __list_builder__(capacity: usize) -> Self { /* ... */ }
     public func __list_push__(&self, value: T) -> void { /* ... */ }
     public func __list_finish__(&self) -> Self { /* ... */ }
@@ -110,6 +120,25 @@ public struct Map {
     comptime if (isCopyConstructible(K) && isCopyConstructible(V)) ${
         public func __iter__(&const self) -> MapIterator[K, V] { /* ... */ }
     }
+    public func __iter_ref__(&const self) -> MapRefIterator[K, V] { /* ... */ }
+    public func __iter_mut__(&self) -> MapMutIterator[K, V] { /* ... */ }
+
+    comptime if (!typeInfo(K).isComptimeOnly && !typeInfo(V).isComptimeOnly) ${
+        comptime if (isCopyConstructible(K) && isCopyConstructible(V)) ${
+            public func iter(&const self) -> std.core.Iter[tuple[K, V]] { /* ... */ }
+        }
+        public func iterRef(&const self) -> std.core.Iter[*const MapEntry[K, V]] { /* ... */ }
+        public func iterMut(&self) -> std.core.Iter[*MapEntry[K, V]] { /* ... */ }
+        comptime if (isCopyConstructible(K)) ${
+            public func keysIter(&const self) -> std.core.Iter[K] { /* ... */ }
+        }
+        comptime if (isCopyConstructible(V)) ${
+            public func valuesIter(&const self) -> std.core.Iter[V] { /* ... */ }
+        }
+        public func keysIterRef(&const self) -> std.core.Iter[*const K] { /* ... */ }
+        public func valuesIterRef(&const self) -> std.core.Iter[*const V] { /* ... */ }
+        public func intoIter(self) -> std.core.Iter[tuple[K, V]] { /* ... */ }
+    }
 
     public static func __map_builder__(capacity: usize) -> Self { /* ... */ }
     public func __map_insert__(&self, key: K, value: V) -> void { /* ... */ }
@@ -147,6 +176,15 @@ public struct Set {
 
     comptime if (isCopyConstructible(T)) ${
         public func __iter__(&const self) -> SetIterator[T] { /* ... */ }
+    }
+    public func __iter_ref__(&const self) -> SetRefIterator[T] { /* ... */ }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> std.core.Iter[T] { /* ... */ }
+        }
+        public func iterRef(&const self) -> std.core.Iter[*const T] { /* ... */ }
+        public func intoIter(self) -> std.core.Iter[T] { /* ... */ }
     }
 
     public static func __list_builder__(capacity: usize) -> Self { /* ... */ }
@@ -192,7 +230,7 @@ _ = x in items;               // false
 
 `List` 的按值迭代和只读引用迭代借用 `asSlice()`，可写引用迭代借用 `asMutSlice()`。取项见[切片迭代器](core.md#数组与切片迭代)。
 
-`Map` 和 `Set` 的迭代器借用源集合，记录当前位置，按首次插入顺序[按值迭代](../semantic/05-expressions-and-flow.md#iter-for-in)。替换值不改变位置，移除后重新插入的项排在末尾。取项所需的拷贝能力见 [`isCopyConstructible`](../semantic/03-memory-and-ownership.md#mem-copy-protocol)。
+`Map` 和 `Set` 的迭代器借用源集合，记录当前位置，按首次插入顺序[按值迭代](../semantic/05-expressions-and-flow.md#iter-for-in)。替换值不改变位置，移除后重新插入的项排在末尾。取项所需的拷贝能力见 [`isCopyConstructible`](../semantic/03-memory-and-ownership.md#mem-copy-protocol)。各容器的 `iter`、`iterRef`、`iterMut`、`keysIter`/`valuesIter` 及 `intoIter` 返回 [`std.core.Iter`](core.md#惰性迭代流水线-iter)：借用型入口与对应迭代器遵守相同的失效契约，消费型 `intoIter(self)` 接管容器所有权并在迭代器提前销毁时自动析构剩余元素。
 
 ```ink
 template[K: type, V: type] where (isCopyConstructible(K) && isCopyConstructible(V))
@@ -218,39 +256,48 @@ public struct SetIterator {
 
 ## 扩展集合
 
-除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`dedup`、`extendFromSlice`、`retain`、`clone`）、`Map`（`getOrInsert`/`getOrInsertWith`、`keys`/`values`、`retain`、`clone`）、`Set`（`contains`、`isSubsetOf`/`isDisjoint`/`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`retain`、`clone`）补充了常用操作，并提供以下数据结构（`BitSet.clear()` 清零全部位而保留 `len()`）：
+除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`stableSort`/`sortBy`/`stableSortBy`/`dedup`、`extendFromSlice`、`retain`、`clone`）、`Map`（`getOrInsert`/`getOrInsertWith`、`keys`/`values`、`retain`、`clone`）、`Set`（`contains`、`isSubsetOf`/`isDisjoint`/`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`retain`、`clone`）补充了常用操作，并提供以下数据结构（`BitSet.clear()` 清零全部位而保留 `len()`）：
 
 ```ink
 // 双端环形队列
 template[T: type] where (isMovable(T)) #[noncopyable]
 public struct Deque {
     /* withCapacity, len, isEmpty, capacity, reserve, clear,
-       pushFront, pushBack, popFront, popBack, get, getMut, front, back, __getitem__, clone */
+       pushFront, pushBack, popFront, popBack, get, getMut, front, back, __getitem__, clone,
+       __iter__, __iter_ref__, __iter_mut__, iter, iterRef, iterMut, intoIter,
+       __list_builder__, __list_push__, __list_finish__ */
 }
 
 // 最大二叉堆优先队列
 template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
 public struct BinaryHeap {
     /* withCapacity, fromList, len, isEmpty, capacity, reserve, clear,
-       peek, push, pop, intoSortedList, clone */
+       peek, push, pop, intoSortedList, clone,
+       __iter__, __iter_ref__, iter, iterRef, intoIter,
+       __list_builder__, __list_push__, __list_finish__ */
 }
 
 // 有序 B-Tree 映射与集合
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K)) #[noncopyable]
 public struct BTreeMap {
     /* len, isEmpty, clear, get, getMut, insert, remove, contains, __contains__,
-       firstKey, lastKey, keys, values */
+       firstKey, lastKey, keys, values,
+       __iter__, __iter_ref__, iter, iterRef, keysIter, valuesIter, keysIterRef, valuesIterRef,
+       __map_builder__, __map_insert__, __map_finish__ */
 }
 
 template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
 public struct BTreeSet {
-    /* len, isEmpty, clear, insert, remove, contains, __contains__, first, last, toSortedList */
+    /* len, isEmpty, clear, insert, remove, contains, __contains__, first, last, toSortedList,
+       __iter__, __iter_ref__, iter, iterRef,
+       __list_builder__, __list_push__, __list_finish__ */
 }
 
 // 动态紧凑位向量
 #[noncopyable]
 public struct BitSet {
     /* withBits, len, isEmpty, clear, set, clearBit, toggle, test, countOnes,
-       firstSet, nextSet, unionAssign, intersectAssign, differenceAssign, xorAssign, clone */
+       firstSet, nextSet, unionAssign, intersectAssign, differenceAssign, xorAssign, clone,
+       __iter__, iter */
 }
 ```

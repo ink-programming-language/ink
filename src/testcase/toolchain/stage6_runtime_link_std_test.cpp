@@ -2047,6 +2047,7 @@ from std.task import LocalExecutor, MultiThreadExecutor, Task, run, sleep;
 from std.task.sync import AsyncMutex, AsyncNotify, AsyncSemaphore, CancellationSource;
 from std.task.channel import asyncChannel, asyncOneshot;
 from std.iter import iterRange, iterSlice;
+import std.iter;
 from std.net import AsyncTcpListener, AsyncTcpStream, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket;
 from std.rand import OsRng, Pcg64, Xoshiro256, nextF64, rangeU64, shuffle;
 from std.unicode import decodeUtf16, decodeUtf32, encodeUtf16, encodeUtf32, isAlphabetic, isDecimalDigit, toLowercase, toUppercase, trimWhitespace, validateUtf8;
@@ -2516,6 +2517,7 @@ from std.path import PathBuf;
 from std.env import currentExe, getVar, removeVar, setVar;
 from std.process import Command, Stdio;
 from std.iter import Generator, iterGenerator, iterRangeStep;
+import std.iter;
 from std.rand import Pcg64, rangeF64;
 from std.unicode import toLowercase;
 from std.encoding.endian import ByteReader, ByteWriter;
@@ -2967,6 +2969,7 @@ from std.concurrency import Mutex;
 from std.task import PollEventRead, PollEventWrite, Task, join, run;
 from std.task.channel import asyncChannel, asyncOneshot;
 from std.iter import Iter, iterRange;
+import std.iter;
 from std.net import AsyncTcpListener, AsyncTcpStream, Shutdown, SocketAddr, TcpStream;
 from std.encoding.json import fromJsonString, parse as parseJson;
 from std.test import assertEq;
@@ -3529,6 +3532,217 @@ public func main() -> i32 {
 
     assertEq(run[bool](testAsyncZeroConnectTimeout()), true);
     return 88;
+}
+)INK");
+    }
+
+    // Verify std.core.Iter[T] zero-import built-in/range/string pipelines, std.collections native .iter/.iterRef/.iterMut/.intoIter and protocol-driven .collect[C]() without importing std.iter, noncopyable early-drop safety, and std.iter LINQ extensions.
+    TEST_F(Stage6SysrootFixture, CoreIterNativeContainersCollectAndLinqExtensions)
+    {
+        // 1. Zero imports: std.core prelude extensions on ranges, arrays, slices, mut_slices, and strings.
+        checkNativePackages({}, 98, R"INK(
+#[noncopyable]
+private struct BoxedVal {
+    public var v: i32;
+
+    public func __construct__(&self, v: i32) -> void {
+        self.v = v;
+    }
+}
+
+public func main() -> i32 {
+    const rSum = (1..11).iter()
+        .filter(lambda(&const x) => (x % 2) == 0)
+        .map(lambda(x) => x * x)
+        .sum();
+    if (rSum != 220) { return 1; }
+    if ((1..=5).iter().product() != 120) { return 2; }
+    if ((10..).iter().take(4).sum() != 46) { return 3; }
+
+    var loopSum: i64 = 0;
+    for (x in (1..6).iter().filter(lambda(&const v) => v > 2)) {
+        loopSum += x;
+    }
+    if (loopSum != 12) { return 4; }
+
+    var arr: array[i32, 4] = [1, 2, 3, 4];
+    arr.iterMut().forEach(lambda(p: *i32) -> void { *p = *p * 10; });
+    if (arr.iterRef().map(lambda(p) => *p).sum() != 100) { return 5; }
+
+    const mView: mut_slice[i32] = arr;
+    mView.iterMut().forEach(lambda(p: *i32) -> void { *p = *p + 1; });
+    const sView: slice[i32] = arr;
+    if (sView.iter().sum() != 104) { return 6; }
+
+    var nc: array[BoxedVal, 2] = [BoxedVal(7), BoxedVal(8)];
+    nc.iterMut().forEach(lambda(p: *BoxedVal) -> void { p->v += 10; });
+    if (nc.iterRef().map(lambda(p) => p->v).sum() != 35) { return 7; }
+
+    const s: string = "a中b";
+    if (s.charsIter().count() != 3) { return 8; }
+    if (s.bytesIter().count() != 5) { return 9; }
+    const bIdx = s.charIndicesIter().filter(lambda(&const p) => p[1] == 'b').first();
+    if (!bIdx.hasValue() || bIdx.value()[0] != 4) { return 10; }
+
+    const only = (7..8).iter().single();
+    if (!only.hasValue() || only.value() != 7) { return 11; }
+    if ((7..9).iter().single().hasValue() || (7..7).iter().single().hasValue()) { return 12; }
+
+    const fm = (1..6).iter().findMap(lambda(x) => if (x == 4) optional[i64](x * 100) else optional[i64]());
+    if (!fm.hasValue() || fm.value() != 400) { return 13; }
+
+    return 98;
+}
+)INK");
+
+        // 2. Only std.collections (no std.iter): native container iterators, noncopyable intoIter early-drop cleanup, and protocol collect[C]().
+        checkNativePackages({"std.collections"}, 99, R"INK(
+from std.collections import BTreeMap, BTreeSet, BinaryHeap, BitSet, Deque, List, Map, Set;
+
+private var DropCount: i32 = 0;
+
+#[noncopyable]
+private struct Tracked {
+    public var id: i32;
+
+    public func __construct__(&self, id: i32) -> void {
+        self.id = id;
+    }
+
+    public func __deinit__(&self) -> void {
+        DropCount += 1;
+    }
+}
+
+public func main() -> i32 {
+    var nums: List[i32] = [3, 1, 4, 1, 5];
+    nums.iterMut().forEach(lambda(p: *i32) -> void { *p += 10; });
+    const doubled = nums.iter()
+        .filter(lambda(&const x) => x >= 13)
+        .map(lambda(x) => x * 2)
+        .collect[List[i32]]();
+    if (doubled.len() != 3 || doubled[0] != 26 || doubled[1] != 28 || doubled[2] != 30) { return 1; }
+
+    const uniq = nums.iter().collect[Set[i32]]();
+    if (uniq.len() != 4) { return 2; }
+    if (uniq.iterRef().map(lambda(p) => *p).sum() != 53) { return 3; }
+
+    var dq = nums.iter().collect[Deque[i32]]();
+    for (&x in dq) { x += 1; }
+    dq.iterMut().forEach(lambda(p: *i32) -> void { *p += 1; });
+    if (dq.iterRef().map(lambda(p) => *p).sum() != 74) { return 4; }
+    if (move(dq).intoIter().take(2).sum() != 28) { return 5; }
+
+    const heap = nums.iter().collect[BinaryHeap[i32]]();
+    if (heap.iter().sum() != 64 || move(heap).intoIter().sum() != 64) { return 6; }
+
+    const bts = nums.iter().collect[BTreeSet[i32]]();
+    const btsList = bts.iter().collect[List[i32]]();
+    if (btsList.len() != 4 || btsList[0] != 11 || btsList[3] != 15) { return 7; }
+
+    DropCount = 0;
+    {
+        var tracked = List[Tracked]();
+        tracked.push(Tracked(1));
+        tracked.push(Tracked(2));
+        tracked.push(Tracked(3));
+        tracked.push(Tracked(4));
+        if (tracked.iterRef().map(lambda(p) => p->id).sum() != 10) { return 8; }
+        if (move(tracked).intoIter().take(2).map(lambda(t) => t.id).sum() != 3) { return 9; }
+    }
+    if (DropCount != 4) { return 10; }
+
+    var scores: Map[string, i32] = ["a": 80, "b": 95, "c": 90];
+    scores.iterMut().forEach(lambda(e) { *(&e->valueMut()) += 5; });
+    if (scores.valuesIter().sum() != 280 || scores.keysIter().count() != 3) { return 11; }
+    if (scores.valuesIterRef().map(lambda(p) => *p).sum() != 280) { return 12; }
+
+    const top = scores.iter()
+        .filter(lambda(&const kv) => kv[1] >= 95)
+        .collect[Map[string, i32]]();
+    if (top.len() != 2 || *top.get("b") != 100 || *top.get("c") != 95) { return 13; }
+
+    DropCount = 0;
+    {
+        var tmap = Map[i32, Tracked]();
+        _ = tmap.insert(1, Tracked(10));
+        _ = tmap.insert(2, Tracked(20));
+        _ = tmap.insert(3, Tracked(30));
+        const oneSum = move(tmap).intoIter().take(1).map(lambda(kv) {
+            var (k, v) = move(kv);
+            return k + v.id;
+        }).sum();
+        if (oneSum != 11) { return 14; }
+    }
+    if (DropCount != 3) { return 15; }
+
+    const btm = top.iter().collect[BTreeMap[string, i32]]();
+    if (btm.len() != 2 || btm.valuesIter().sum() != 195 || btm.iterRef().map(lambda(kv) => *kv[1]).sum() != 195) { return 16; }
+
+    var bs = BitSet.withBits(128);
+    bs.set(2);
+    bs.set(70);
+    if (bs.iter().sum() != 72) { return 17; }
+
+    return 99;
+}
+)INK");
+
+        // 3. std.iter LINQ extensions (distinct, orderBy, orderByDesc, groupBy, collectList, collectSet, Generator.intoIter).
+        checkNativePackages({"std.collections", "std.iter"}, 100, R"INK(
+from std.collections import List;
+import std.iter;
+
+private struct Person {
+    public var name: string;
+    public var dept: string;
+    public var age: i32;
+    public var seq: i32;
+
+    public func __construct__(&self, name: string, dept: string, age: i32, seq: i32) -> void {
+        self.name = move(name);
+        self.dept = move(dept);
+        self.age = age;
+        self.seq = seq;
+    }
+}
+
+private generator func genNums() -> std.iter.Generator[i32] {
+    yield 10;
+    yield 20;
+    yield 30;
+}
+
+public func main() -> i32 {
+    const arr: array[i32, 6] = [3, 1, 2, 1, 3, 4];
+    const d = arr.iter().distinct().collectList();
+    if (d.len() != 4 || d[0] != 3 || d[1] != 1 || d[2] != 2 || d[3] != 4) { return 1; }
+    if (arr.iter().collectSet().len() != 4) { return 2; }
+
+    var people = List[Person]();
+    people.push(Person("Alice", "eng", 30, 1));
+    people.push(Person("Bob", "ops", 25, 2));
+    people.push(Person("Cara", "eng", 25, 3));
+    people.push(Person("Dan", "ops", 30, 4));
+
+    const ordered = move(people).intoIter()
+        .orderBy(lambda(&const p) => p.age)
+        .collectList();
+    if (ordered.len() != 4 || ordered[0].seq != 2 || ordered[1].seq != 3 || ordered[2].seq != 1 || ordered[3].seq != 4) { return 3; }
+
+    const desc = ordered.iterRef()
+        .orderByDesc(lambda(&const p) => p->age)
+        .map(lambda(p) => p->seq)
+        .collectList();
+    if (desc.len() != 4 || desc[0] != 1 || desc[1] != 4 || desc[2] != 2 || desc[3] != 3) { return 4; }
+
+    const grouped = move(ordered).intoIter()
+        .groupBy(lambda(&const p) => p.dept);
+    if (grouped.len() != 2 || grouped.get("eng")->len() != 2 || grouped.get("ops")->len() != 2) { return 5; }
+
+    if (genNums().intoIter().map(lambda(x) => x + 1).sum() != 63) { return 6; }
+
+    return 100;
 }
 )INK");
     }

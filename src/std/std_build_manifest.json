@@ -209,7 +209,7 @@
       "rootMode": "directory",
       "packageRoot": "iter",
       "sources": ["iter/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.memory", "std.task"]
+      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.task"]
     },
     {
       "name": "std.net",

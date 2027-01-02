@@ -1,9 +1,9 @@
 // std.collections — List[T], Map[K, V], Set[T], Deque[T], BinaryHeap[T], BTreeMap[K, V], BTreeSet[T], BitSet.
 // Unified reserve(additional) semantics across all growable containers.
 
-from std.core import ManuallyDrop, MaybeUninit, Ordering, Result, copyNonOverlapping, copyOverlapping, isComptime, trapBoundsCheck, trapCapacityOverflow, writeBytes;
+from std.core import Cell, Iter, ManuallyDrop, MaybeUninit, Ordering, Result, copyNonOverlapping, copyOverlapping, isComptime, iterFrom, iterFromMut, iterFromRef, trapBoundsCheck, trapCapacityOverflow, writeBytes;
 from std.hash import hashValueFastWithKeys, isHashable, randomHashKeys;
-from std.algo import sort as algoSort, sortBy as algoSortBy;
+from std.algo import sort as algoSort, sortBy as algoSortBy, stableSort as algoStableSort, stableSortBy as algoStableSortBy;
 
 template[T: type]
 private func __ink_take_buffer_element(buf: mut_slice[T], index: usize) -> T {}
@@ -628,6 +628,47 @@ private struct BufferPrefix {
     public func setCount(&self, newCount: usize) -> void {
         self.count = newCount;
     }
+
+    public func takeAt(&self, i: usize) -> T {
+        return __ink_take_buffer_element[T](self.buf, i);
+    }
+
+    public func clearFrom(&self, start: usize) -> void {
+        comptime if (!isUnmanaged(T)) ${
+            const base = self.buf.asMutPtr();
+            var i = self.count;
+            while (i > start) {
+                i -= 1;
+                base.add(cast[isize](i))->__deinit__();
+            }
+        }
+        self.count = 0;
+    }
+}
+
+template[T: type] where (isMovable(T))
+#[noncopyable]
+private struct ListIntoIter {
+    private var storage: BufferPrefix[T];
+    private var pos: usize;
+
+    public func __construct__(&self, storage: BufferPrefix[T]) -> void {
+        self.storage = move(storage);
+        self.pos = 0;
+    }
+
+    public func __next__(&self) -> optional[T] {
+        if (self.pos >= self.storage.len()) {
+            return optional[T]();
+        }
+        const cur = self.pos;
+        self.pos += 1;
+        return optional[T](self.storage.takeAt(cur));
+    }
+
+    public func __deinit__(&self) -> void {
+        self.storage.clearFrom(self.pos);
+    }
 }
 
 // ============================================================================
@@ -894,6 +935,12 @@ public struct List {
                 algoSort[T](self.asMutSlice());
             }
         }
+
+        public func stableSort(&self) -> void {
+            if (self.len() > 1) {
+                algoStableSort[T](self.asMutSlice());
+            }
+        }
     }
 
     comptime if (hasEq(T)) ${
@@ -937,6 +984,35 @@ public struct List {
 
     public func __iter_mut__(&self) -> std.core.SliceMutIterator[T] {
         return self.asMutSlice().__iter_mut__();
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> Iter[T] {
+                return self.asSlice().iter();
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[*const T] {
+            return self.asSlice().iterRef();
+        }
+
+        public func iterMut(&self) -> Iter[*T] {
+            return self.asMutSlice().iterMut();
+        }
+
+        public func intoIter(self) -> Iter[T] {
+            var owned = move(self);
+            var moved = BufferPrefix[T]();
+            moved.takeFrom(owned.storage);
+            return iterFrom[ListIntoIter[T], T](ListIntoIter[T](move(moved)));
+        }
+
+        public func stableSortBy(&self, cmp: func(&const T, &const T) -> Ordering) -> void {
+            if (self.len() > 1) {
+                algoStableSortBy[T](self.asMutSlice(), move(cmp));
+            }
+        }
     }
 
     public static func __list_builder__(capacity: usize) -> Self {
@@ -1015,6 +1091,39 @@ public struct MapEntry {
                 owned.getMut().key.__deinit__();
             }
             return out;
+        }
+    }
+
+    comptime if (isMovable(K) && isMovable(V)) ${
+        #[allow(manual_move)]
+        public func intoPair(self) -> tuple[K, V] {
+            var owned = ManuallyDrop[Self](move(self));
+            var k = move(owned.getMut().key);
+            var v = move(owned.getMut().val);
+            return (move(k), move(v));
+        }
+    }
+}
+
+template[K: type, V: type] where (isMovable(K) && isMovable(V))
+#[noncopyable]
+private struct MapIntoIter {
+    private var entries: ListIntoIter[optional[MapEntry[K, V]]];
+
+    public func __construct__(&self, entries: ListIntoIter[optional[MapEntry[K, V]]]) -> void {
+        self.entries = move(entries);
+    }
+
+    public func __next__(&self) -> optional[tuple[K, V]] {
+        while (true) {
+            var slot = self.entries.__next__();
+            if (!slot.hasValue()) {
+                return optional[tuple[K, V]]();
+            }
+            var entryOpt = slot.take();
+            if (entryOpt.hasValue()) {
+                return optional[tuple[K, V]](entryOpt.take().intoPair());
+            }
         }
     }
 }
@@ -1611,6 +1720,50 @@ public struct Map {
         return MapMutIterator[K, V](self.entries.asMutSlice());
     }
 
+    comptime if (!typeInfo(K).isComptimeOnly && !typeInfo(V).isComptimeOnly) ${
+        comptime if (isCopyConstructible(K) && isCopyConstructible(V)) ${
+            public func iter(&const self) -> Iter[tuple[K, V]] {
+                return iterFrom[MapIterator[K, V], tuple[K, V]](self.__iter__());
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[*const MapEntry[K, V]] {
+            return iterFromRef[MapRefIterator[K, V], MapEntry[K, V]](self.__iter_ref__());
+        }
+
+        public func iterMut(&self) -> Iter[*MapEntry[K, V]] {
+            return iterFromMut[MapMutIterator[K, V], MapEntry[K, V]](self.__iter_mut__());
+        }
+
+        comptime if (isCopyConstructible(K)) ${
+            public func keysIter(&const self) -> Iter[K] {
+                return self.iterRef().map[K](lambda(e: *const MapEntry[K, V]) -> K => e->key);
+            }
+        }
+
+        comptime if (isCopyConstructible(V)) ${
+            public func valuesIter(&const self) -> Iter[V] {
+                return self.iterRef().map[V](lambda(e: *const MapEntry[K, V]) -> V => e->value());
+            }
+        }
+
+        public func keysIterRef(&const self) -> Iter[*const K] {
+            return self.iterRef().map[*const K](lambda(e: *const MapEntry[K, V]) -> *const K => &e->key);
+        }
+
+        public func valuesIterRef(&const self) -> Iter[*const V] {
+            return self.iterRef().map[*const V](lambda(e: *const MapEntry[K, V]) -> *const V => &e->value());
+        }
+
+        public func intoIter(self) -> Iter[tuple[K, V]] {
+            var owned = move(self);
+            var moved = BufferPrefix[optional[MapEntry[K, V]]]();
+            moved.takeFrom(owned.entries);
+            owned.liveCount = 0;
+            return iterFrom[MapIntoIter[K, V], tuple[K, V]](MapIntoIter[K, V](ListIntoIter[optional[MapEntry[K, V]]](move(moved))));
+        }
+    }
+
     public static func __map_builder__(capacity: usize) -> Self {
         return Self.withCapacity(capacity);
     }
@@ -1964,6 +2117,28 @@ public struct Set {
         return SetRefIterator[T](self.inner.rawEntriesSlice());
     }
 
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> Iter[T] {
+                return iterFrom[SetIterator[T], T](self.__iter__());
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[*const T] {
+            return iterFromRef[SetRefIterator[T], T](self.__iter_ref__());
+        }
+
+        public func intoIter(self) -> Iter[T] {
+            var owned = move(self);
+            var map = Map[T, tuple[]]();
+            swap(map, owned.inner);
+            return move(map).intoIter().map[T](lambda(kv: tuple[T, tuple[]]) -> T {
+                var (k, _) = move(kv);
+                return k;
+            });
+        }
+    }
+
     public static func __list_builder__(capacity: usize) -> Self {
         return Self.withCapacity(capacity);
     }
@@ -2229,6 +2404,46 @@ public struct Deque {
         return DequeRefIterator[T](self.buf, self.head, self.count);
     }
 
+    public func __iter_mut__(&self) -> DequeMutIterator[T] {
+        return DequeMutIterator[T](self.buf, self.head, self.count);
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> Iter[T] {
+                return iterFrom[DequeIterator[T], T](self.__iter__());
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[*const T] {
+            return iterFromRef[DequeRefIterator[T], T](self.__iter_ref__());
+        }
+
+        public func iterMut(&self) -> Iter[*T] {
+            return iterFromMut[DequeMutIterator[T], T](self.__iter_mut__());
+        }
+
+        public func intoIter(self) -> Iter[T] {
+            return Iter[T](lambda[cell = Cell[Deque[T]](move(self))]() -> optional[T] {
+                return cell.asPtr()->popFront();
+            });
+        }
+    }
+
+    public static func __list_builder__(capacity: usize) -> Self {
+        return Self.withCapacity(capacity);
+    }
+
+    public func __list_push__(&self, value: T) -> void {
+        self.pushBack(move(value));
+    }
+
+    public func __list_finish__(&self) -> Self {
+        var out = Self();
+        swap(out, self);
+        return out;
+    }
+
     comptime if (hasEq(T)) ${
         public func __eq__(&const self, other: &const Self) -> bool {
             if (self.count != other.count) {
@@ -2281,6 +2496,30 @@ public struct DequeRefIterator {
     }
 
     public func __next__(&self) -> *const T {
+        if (self.remaining == 0) {
+            return nullptr;
+        }
+        const cur = self.phys;
+        const nextPhys = cur + 1;
+        self.phys = if (nextPhys >= self.buf.len()) cast[usize](0) else nextPhys;
+        self.remaining -= 1;
+        return &self.buf.getUnchecked(cur);
+    }
+}
+
+template[T: type]
+public struct DequeMutIterator {
+    private var buf: mut_slice[T];
+    private var phys: usize;
+    private var remaining: usize;
+
+    func __construct__(&self, buf: mut_slice[T], head: usize, count: usize) -> void {
+        self.buf = buf;
+        self.phys = head;
+        self.remaining = count;
+    }
+
+    public func __next__(&self) -> *T {
         if (self.remaining == 0) {
             return nullptr;
         }
@@ -2437,6 +2676,39 @@ public struct BinaryHeap {
 
     public func __iter_ref__(&const self) -> std.core.SliceRefIterator[T] {
         return self.data.__iter_ref__();
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> Iter[T] {
+                return self.data.iter();
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[*const T] {
+            return self.data.iterRef();
+        }
+
+        public func intoIter(self) -> Iter[T] {
+            var owned = move(self);
+            var out = List[T]();
+            swap(out, owned.data);
+            return move(out).intoIter();
+        }
+    }
+
+    public static func __list_builder__(capacity: usize) -> Self {
+        return Self.withCapacity(capacity);
+    }
+
+    public func __list_push__(&self, value: T) -> void {
+        self.push(move(value));
+    }
+
+    public func __list_finish__(&self) -> Self {
+        var out = Self();
+        swap(out, self);
+        return out;
     }
 
     comptime if (isCopyConstructible(T)) ${
@@ -3077,6 +3349,52 @@ public struct BTreeMap {
         return BTreeMapRefIterator[K, V](self.root);
     }
 
+    comptime if (!typeInfo(K).isComptimeOnly && !typeInfo(V).isComptimeOnly) ${
+        comptime if (isCopyConstructible(K) && isCopyConstructible(V)) ${
+            public func iter(&const self) -> Iter[tuple[K, V]] {
+                return iterFrom[BTreeMapIterator[K, V], tuple[K, V]](self.__iter__());
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[tuple[*const K, *const V]] {
+            return iterFrom[BTreeMapRefIterator[K, V], tuple[*const K, *const V]](self.__iter_ref__());
+        }
+
+        comptime if (isCopyConstructible(K)) ${
+            public func keysIter(&const self) -> Iter[K] {
+                return self.iterRef().map[K](lambda(kv: tuple[*const K, *const V]) -> K => *kv[0]);
+            }
+        }
+
+        comptime if (isCopyConstructible(V)) ${
+            public func valuesIter(&const self) -> Iter[V] {
+                return self.iterRef().map[V](lambda(kv: tuple[*const K, *const V]) -> V => *kv[1]);
+            }
+        }
+
+        public func keysIterRef(&const self) -> Iter[*const K] {
+            return self.iterRef().map[*const K](lambda(kv: tuple[*const K, *const V]) -> *const K => kv[0]);
+        }
+
+        public func valuesIterRef(&const self) -> Iter[*const V] {
+            return self.iterRef().map[*const V](lambda(kv: tuple[*const K, *const V]) -> *const V => kv[1]);
+        }
+    }
+
+    public static func __map_builder__(_: usize) -> Self {
+        return Self();
+    }
+
+    public func __map_insert__(&self, key: K, value: V) -> void {
+        _ = self.insert(move(key), move(value));
+    }
+
+    public func __map_finish__(&self) -> Self {
+        var out = Self();
+        swap(out, self);
+        return out;
+    }
+
     comptime if (hasEq(V)) ${
         public func __eq__(&const self, other: &const Self) -> bool {
             if (self.count != other.count) {
@@ -3295,6 +3613,32 @@ public struct BTreeSet {
 
     public func __iter_ref__(&const self) -> BTreeSetRefIterator[T] {
         return BTreeSetRefIterator[T](self.inner.__iter_ref__());
+    }
+
+    comptime if (!typeInfo(T).isComptimeOnly) ${
+        comptime if (isCopyConstructible(T)) ${
+            public func iter(&const self) -> Iter[T] {
+                return iterFrom[BTreeSetIterator[T], T](self.__iter__());
+            }
+        }
+
+        public func iterRef(&const self) -> Iter[*const T] {
+            return iterFromRef[BTreeSetRefIterator[T], T](self.__iter_ref__());
+        }
+    }
+
+    public static func __list_builder__(_: usize) -> Self {
+        return Self();
+    }
+
+    public func __list_push__(&self, value: T) -> void {
+        _ = self.insert(move(value));
+    }
+
+    public func __list_finish__(&self) -> Self {
+        var out = Self();
+        swap(out, self);
+        return out;
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
@@ -3577,6 +3921,10 @@ public struct BitSet {
 
     public func __iter__(&const self) -> BitSetIterator {
         return BitSetIterator(self.words.asSlice());
+    }
+
+    public func iter(&const self) -> Iter[usize] {
+        return iterFrom[BitSetIterator, usize](self.__iter__());
     }
 }
 

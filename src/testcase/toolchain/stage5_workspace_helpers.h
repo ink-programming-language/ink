@@ -238,7 +238,7 @@ namespace ink::toolchain::workspace::test
         {
             return Snaps;
         }
-        Snaps.Iter = CheckStdPkg("std.iter", repoStdPath("iter"), {PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap, Snaps.Task}, {"std.builtin", "std.core", "std.collections", "std.memory", "std.task"});
+        Snaps.Iter = CheckStdPkg("std.iter", repoStdPath("iter"), {PackageSourceFile{.PhysicalPath = repoStdPath("iter/mod.ink"), .CanonicalModulePath = "std.iter", .IsDirectoryMod = true}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap, Snaps.Task}, {"std.builtin", "std.core", "std.collections", "std.task"});
         if (!Snaps.Iter)
         {
             return Snaps;

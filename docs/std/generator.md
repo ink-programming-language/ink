@@ -89,55 +89,36 @@ public struct AsyncGenerator {
 - 尚未启动的请求被销毁或取消，只归还取项权，进度不变。请求已启动后在等待中取消，按[生成器收尾](../semantic/11-coroutines-and-async.md#async-yield)处理，请求报告取消，后续请求见到耗尽。
 - 请求终结即归还取项权。未归还时再次取项或销毁该游标触发运行期陷阱。取项权随生成器帧保留，移动句柄不产生第二个游标。
 
-## 惰性迭代流水线 `Iter`
+## 惰性迭代流水线与集合扩展
 
-`std.iter` 提供不可拷贝、基于引用计数步进闭包的惰性函数式迭代器 `Iter[T]`，实现 `__iter__` 与 `__next__`，可直接用于 `for (x in iter)` 循环及链式组合。
+`std.iter` 重导出 [`std.core.Iter`](core.md#惰性迭代流水线-iter)、`IterCursor` 以及工厂函数 `iterFrom`、`iterFromRef`、`iterFromMut`、`iterSlice`、`iterRange`、`iterRangeStep`，提供生成器桥接 `iterGenerator` 与 `Generator.intoIter`，并通过 [`extend`](../semantic/06-oop-and-interfaces.md#extend-methods) 为 `Iter[T]` 补充依赖集合类型的高阶扩展方法。
 
 ```ink
-template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
-#[noncopyable]
-public struct Iter {
-    public static func fromFn(stepFn: func() -> optional[T]) -> Self { /* ... */ }
-    public static func empty() -> Self { /* ... */ }
-    public static func once(value: T) -> Self { /* ... */ }
-    public static func fromSlice(s: slice[T]) -> Self { /* ... */ }        // 当 isCopyConstructible(T)
-    public static func repeat(value: T, count: usize) -> Self { /* ... */ } // 当 isCopyConstructible(T)
+template[T: type]
+public using Iter = std.core.Iter[T];
 
-    public func next(&self) -> optional[T] { /* ... */ }
-    public func __next__(&self) -> optional[T] { /* ... */ }
-    public func __iter__(&const self) -> Self { /* ... */ }
-
-    // 惰性适配器
-    template[U: type] public func map(self, f: func(T) -> U) -> Iter[U] { /* ... */ }
-    public func filter(self, pred: func(&const T) -> bool) -> Iter[T] { /* ... */ }
-    template[U: type] public func flatMap(self, f: func(T) -> Iter[U]) -> Iter[U] { /* ... */ }
-    public func take(self, n: usize) -> Iter[T] { /* ... */ }
-    public func skip(self, n: usize) -> Iter[T] { /* ... */ }
-    public func enumerate(self) -> Iter[tuple[usize, T]] { /* ... */ }
-    template[U: type] public func zip(self, other: Iter[U]) -> Iter[tuple[T, U]] { /* ... */ }
-    public func chain(self, other: Iter[T]) -> Iter[T] { /* ... */ }
-
-    // 终端消费与收集
-    template[Acc: type] public func fold(self, init: Acc, f: func(Acc, T) -> Acc) -> Acc { /* ... */ }
-    public func reduce(self, f: func(T, T) -> T) -> optional[T] { /* ... */ }
-    public func sum(self) -> T { /* ... */ }     // 数值类型
-    public func product(self) -> T { /* ... */ } // 数值类型
-    public func count(self) -> usize { /* ... */ }
-    public func any(self, pred: func(&const T) -> bool) -> bool { /* ... */ }
-    public func all(self, pred: func(&const T) -> bool) -> bool { /* ... */ }
-    public func find(self, pred: func(&const T) -> bool) -> optional[T] { /* ... */ }
-    public func collectList(self) -> List[T] { /* ... */ }
-    public func collectSet(self) -> Set[T] { /* ... */ } // 当 hasEq(T)
-}
-
-template[T: type] where (isCopyConstructible(T) && !typeInfo(T).isComptimeOnly)
-public func iterSlice(s: slice[T]) -> Iter[T] { /* ... */ }
-
-public func iterRange(start: i64, end: i64) -> Iter[i64] { /* ... */ }
-public func iterRangeStep(start: i64, end: i64, step: i64) -> Iter[i64] { /* ... */ }
+template[T: type]
+public using IterCursor = std.core.IterCursor[T];
 
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 public func iterGenerator(gen: Generator[T]) -> Iter[T] { /* ... */ }
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+extend Generator[T] {
+    public func intoIter(self) -> Iter[T] { /* ... */ }
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+extend std.core.Iter[T] {
+    public func collectList(self) -> List[T] { /* ... */ }
+    public func collectSet(self) -> Set[T] { /* ... */ }                           // 当 hasEq(T)
+    public func distinct(self) -> Iter[T] { /* ... */ }                            // 当 isCopyConstructible(T) && hasEq(T)
+    template[K: type] public func orderBy(self, keySelector: func(&const T) -> K) -> Iter[T] { /* ... */ }     // 当 isMovable(K) && hasLt(K)
+    template[K: type] public func orderByDesc(self, keySelector: func(&const T) -> K) -> Iter[T] { /* ... */ } // 当 isMovable(K) && hasLt(K)
+    template[K: type] public func groupBy(self, keySelector: func(&const T) -> K) -> Map[K, List[T]] { /* ... */ } // 当 isMovable(K) && hasEq(K)
+}
 ```
 
-`iterRangeStep` 要求 `step != 0`（为零触发契约陷阱），支持正负步长并在边界加法溢出时安全终止；`iterGenerator` 按值接管 `Generator[T]` 所有权，避免裸指针悬垂。
+- `iterGenerator` 与 `Generator.intoIter` 按值接管 `Generator[T]` 所有权，避免裸指针悬垂。
+- `distinct` 惰性按首次出现顺序去重；`orderBy` 与 `orderByDesc` 每项求值一次 `keySelector` 并稳定排序；`groupBy` 按键分组为 `Map[K, List[T]]`。
+- 上述 `extend` 方法须通过 `import std.iter;` 或 `from std.iter import *;` 激活，见 [`extend-methods`](../semantic/06-oop-and-interfaces.md#extend-methods)；无须激活扩展时也可直接调用 `Iter[T]` 主定义的 [`collect[C]`](core.md#惰性迭代流水线-iter)。

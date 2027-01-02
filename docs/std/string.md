@@ -29,6 +29,14 @@ extend string {
     // 返回从字节偏移 0 开始的字符迭代器。
     public func chars(&const self) -> std.core.CharIterator { /* ... */ }
 
+    // 返回从字节偏移 0 开始的（字节偏移，字符）迭代器。
+    public func charIndices(&const self) -> std.core.CharIndicesIterator { /* ... */ }
+
+    // 返回字符、带字节偏移字符或字节的惰性迭代流水线。
+    public func charsIter(&const self) -> std.core.Iter[char] { /* ... */ }
+    public func charIndicesIter(&const self) -> std.core.Iter[tuple[usize, char]] { /* ... */ }
+    public func bytesIter(&const self) -> std.core.Iter[u8] { /* ... */ }
+
     // 查找单个 Unicode 标量值。
     public func __contains__(&const self, item: char) -> bool { /* ... */ }
 
@@ -57,11 +65,20 @@ public struct CharIterator {
     // 返回当前位置的副本。推进副本不改变原迭代器的位置。
     public func __iter__(&const self) -> std.core.CharIterator { /* ... */ }
 
+    // 包装为惰性迭代流水线。
+    public func iter(&const self) -> std.core.Iter[char] { /* ... */ }
+
     // 按 UTF-8 解码一个 Unicode 标量，按其字节数推进偏移，返回含该字符的可选值。
     public func __next__(&self) -> optional[char] { /* ... */ }
 }
+
+public struct CharIndicesIterator {
+    public func __iter__(&const self) -> std.core.CharIndicesIterator { /* ... */ }
+    public func iter(&const self) -> std.core.Iter[tuple[usize, char]] { /* ... */ }
+    public func __next__(&self) -> optional[tuple[usize, char]] { /* ... */ }
+}
 ```
 
-到达末尾后，`__next__()` 每次都返回[无值结果](optional.md#可选值)。循环使用[按值迭代](../semantic/05-expressions-and-flow.md#iter-for-in)。
+到达末尾后，`__next__()` 每次都返回[无值结果](optional.md#可选值)。循环使用[按值迭代](../semantic/05-expressions-and-flow.md#iter-for-in)，链式惰性迭代见 [`std.core.Iter`](core.md#惰性迭代流水线-iter)。
 
 `std.core.util` 另提供单标量 UTF-8 解码辅助函数 `public func decodeUtf8Scalar(bytes: slice[u8], offset: usize) -> optional[tuple[u32, usize]]`，按 RFC 3629 校验边界、过长编码、代理码点和超过 `U+10FFFF` 的序列，合法时返回 `(标量值, 消耗字节数)`，否则返回无值结果。

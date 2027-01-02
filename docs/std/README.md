@@ -14,7 +14,7 @@
 - [整数上下界](numeric.md#整数上下界)、[整数检查运算与位操作](numeric.md#整数检查运算与位操作)、[浮点常量与位模式](numeric.md#浮点常量与位模式)、[字符构造](numeric.md#字符构造)
 - [字符串扩展](string.md#字符串扩展)、[`CharIterator`](string.md#字符迭代器)
 - [数组长度](core.md#数组长度)、[指针运算](core.md#指针运算)、[无检查借用](core.md#无检查借用)
-- [数组与切片迭代](core.md#数组与切片迭代)、[数组与切片的成员包含](core.md#成员包含)
+- [数组与切片迭代](core.md#数组与切片迭代)、[数组与切片的成员包含](core.md#成员包含)、[惰性迭代流水线 `Iter`](core.md#惰性迭代流水线-iter)
 - [动态堆数组](memory.md#动态堆数组)、[槽位交换](memory.md#槽位交换)
 - [范围类型](range.md#范围类型)、[范围包含](range.md#范围包含)、[范围迭代](range.md#范围迭代)
 - [内置类型的 `toString()`](formatting.md#文本格式化)
@@ -44,7 +44,7 @@
 | `std.ffi` | [C ABI 别名、`CStr`/`CString`、UTF-16 转换与 `DynamicLibrary`](system.md#外部函数接口支持stdffi) |
 | `std.concurrency` | [互斥锁与守卫](memory.md#互斥锁)（`RawMutex`/`Mutex[T]`）、[高级并发原语、OS 线程与同步通道](memory.md#高级并发原语与线程)（并重导出 `std.atomic` 原语） |
 | `std.task` | [任务](task.md#任务)、[本地执行器](task.md#本地执行器)、[让出与定时等待](task.md#让出与定时等待)、[并发等待](task.md#并发等待)、[任务组](task.md#任务组)、[竞争等待](task.md#竞争等待)、[超时](task.md#超时)、[回调适配](task.md#回调适配)、[后台工作](task.md#后台工作)与[多线程执行器与异步同步/通道子模块](task.md#多线程执行器与异步同步原语)（`std.task.sync`、`std.task.channel`） |
-| `std.iter` | [同步生成器](generator.md#同步生成器)、[同步迭代适配器](generator.md#同步迭代适配器)、[异步生成器](generator.md#异步生成器)与[惰性迭代流水线 `Iter`](generator.md#惰性迭代流水线-iter) |
+| `std.iter` | [同步生成器](generator.md#同步生成器)、[同步迭代适配器](generator.md#同步迭代适配器)、[异步生成器](generator.md#异步生成器)与[惰性迭代流水线与集合扩展](generator.md#惰性迭代流水线与集合扩展) |
 | `std.net` | [IP/套接字地址、DNS 解析、同步与异步 TCP/UDP](net_rand_encoding.md#网络通信stdnet) |
 | `std.rand` | [`Rng`、`Xoshiro256`、`Pcg64`、`OsRng` 与无偏分布/洗牌](net_rand_encoding.md#随机数与熵源stdrand) |
 | `std.unicode` | [UTF-8/16/32 编解码、字符分类与大小写映射](net_rand_encoding.md#unicode-编解码与分类stdunicode) |
