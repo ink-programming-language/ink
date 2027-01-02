@@ -484,6 +484,9 @@ namespace ink::codegen
         // Strict IEEE 754: disable FMA contraction at codegen level (emit.md#浮点精度).
         TargetOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
         TargetOpts.NoTrappingFPMath = false;
+        // Emit per-function and per-data COMDAT/subsections so link-time GC (/OPT:REF, --gc-sections) can discard unused stdlib definitions.
+        TargetOpts.FunctionSections = true;
+        TargetOpts.DataSections = true;
         if (Effective.Target.arch() == target::TargetArch::RiscV32 || Effective.Target.arch() == target::TargetArch::RiscV64)
         {
             const std::string_view RiscVAbi = Effective.Target.riscvAbiName();
@@ -595,7 +598,10 @@ namespace ink::codegen
             llvm::CGSCCAnalysisManager CGAM;
             llvm::ModuleAnalysisManager MAM;
 
-            llvm::PassBuilder PB(Machine.get());
+            llvm::PipelineTuningOptions Tuning;
+            Tuning.SLPVectorization = (Options.OptLevel == CodeGenOptLevel::O2 || Options.OptLevel == CodeGenOptLevel::O3 || Options.OptLevel == CodeGenOptLevel::Os);
+
+            llvm::PassBuilder PB(Machine.get(), Tuning);
             PB.registerModuleAnalyses(MAM);
             PB.registerCGSCCAnalyses(CGAM);
             PB.registerFunctionAnalyses(FAM);

@@ -52,9 +52,22 @@ namespace ink::codegen
         return Dest;
     }
 
+    inline void annotateHeapAllocCall(llvm::CallInst* Call)
+    {
+        if (Call == nullptr)
+        {
+            return;
+        }
+        Call->addRetAttr(llvm::Attribute::NoAlias);
+        Call->addRetAttr(llvm::Attribute::NonNull);
+        Call->addFnAttr(llvm::Attribute::getWithAllocSizeArgs(Call->getContext(), 0U, std::nullopt));
+    }
+
     inline llvm::Value* allocateHeapStorage(llvm::Function* Allocate, llvm::Type* Width, const hir::TypeLayout& Layout, llvm::IRBuilder<>& Builder)
     {
-        return Builder.CreateCall(Allocate, {llvm::ConstantInt::get(Width, Layout.ByteSize), llvm::ConstantInt::get(Width, Layout.ByteAlign)}, "heap.storage");
+        auto* Call = Builder.CreateCall(Allocate, {llvm::ConstantInt::get(Width, Layout.ByteSize), llvm::ConstantInt::get(Width, Layout.ByteAlign)}, "heap.storage");
+        annotateHeapAllocCall(Call);
+        return Call;
     }
 
     inline void freeHeapStorage(llvm::Function* Free, llvm::Type* Width, const hir::TypeLayout& Layout, llvm::Value* Address, llvm::IRBuilder<>& Builder)

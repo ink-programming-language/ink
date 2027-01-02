@@ -581,17 +581,40 @@ namespace ink::toolchain::driver
 #if defined(_WIN32)
         Out.RequiresPic = false;
         const std::string_view ArchDir = windowsArchDirName(Target.Target.arch());
-        const auto VsRoots = probeVisualStudioInstallRoots();
+        std::vector<fs::path> VsRoots;
+        bool ProbedVsRoots = false;
         std::vector<fs::path> ExtraBins;
-        for (const fs::path& VsRoot : VsRoots)
+        bool PopulatedExtraBins = false;
+        const auto EnsureVsRoots = [&]() -> const std::vector<fs::path>&
         {
-            const fs::path LlvmBin = VsRoot / "VC" / "Tools" / "Llvm" / ArchDir / "bin";
-            if (dirExists(LlvmBin))
+            if (!ProbedVsRoots)
             {
-                ExtraBins.push_back(LlvmBin);
+                VsRoots = probeVisualStudioInstallRoots();
+                ProbedVsRoots = true;
             }
-        }
-        ExtraBins.push_back(fs::path(R"(C:\Program Files\LLVM\bin)"));
+            return VsRoots;
+        };
+        const auto EnsureExtraBins = [&]() -> const std::vector<fs::path>&
+        {
+            if (!PopulatedExtraBins)
+            {
+                for (const fs::path& VsRoot : EnsureVsRoots())
+                {
+                    const fs::path LlvmBin = VsRoot / "VC" / "Tools" / "Llvm" / ArchDir / "bin";
+                    if (dirExists(LlvmBin) && !std::ranges::contains(ExtraBins, LlvmBin))
+                    {
+                        ExtraBins.push_back(LlvmBin);
+                    }
+                }
+                const fs::path DefaultLlvmBin(R"(C:\Program Files\LLVM\bin)");
+                if (!std::ranges::contains(ExtraBins, DefaultLlvmBin))
+                {
+                    ExtraBins.push_back(DefaultLlvmBin);
+                }
+                PopulatedExtraBins = true;
+            }
+            return ExtraBins;
+        };
 
         if (const auto LibEnv = core::readEnvUtf8("LIB"); LibEnv.has_value())
         {
@@ -623,7 +646,7 @@ namespace ink::toolchain::driver
         if (!HasLibrary("msvcrt.lib"))
         {
             std::error_code Ec;
-            for (const fs::path& VsRoot : VsRoots)
+            for (const fs::path& VsRoot : EnsureVsRoots())
             {
                 const fs::path MsvcBase = VsRoot / "VC" / "Tools" / "MSVC";
                 if (!dirExists(MsvcBase))
@@ -677,21 +700,30 @@ namespace ink::toolchain::driver
             }
         }
 
-        if (auto Cc = findProgramOnPath("cl.exe", ExtraBins))
+        const auto FindToolLazily = [&](std::string_view Primary, std::string_view Fallback) -> std::optional<std::string>
+        {
+            if (auto Direct = findProgramOnPath(Primary, ExtraBins))
+            {
+                return Direct;
+            }
+            if (auto DirectFallback = findProgramOnPath(Fallback, ExtraBins))
+            {
+                return DirectFallback;
+            }
+            const auto& Probed = EnsureExtraBins();
+            if (auto ProbedPrimary = findProgramOnPath(Primary, Probed))
+            {
+                return ProbedPrimary;
+            }
+            return findProgramOnPath(Fallback, Probed);
+        };
+        if (auto Cc = FindToolLazily("cl.exe", "clang.exe"))
         {
             Out.CCompiler = *Cc;
         }
-        else if (auto Clang = findProgramOnPath("clang.exe", ExtraBins))
-        {
-            Out.CCompiler = *Clang;
-        }
-        if (auto LibTool = findProgramOnPath("lib.exe", ExtraBins))
+        if (auto LibTool = FindToolLazily("lib.exe", "llvm-lib.exe"))
         {
             Out.Archiver = *LibTool;
-        }
-        else if (auto LlvmLib = findProgramOnPath("llvm-lib.exe", ExtraBins))
-        {
-            Out.Archiver = *LlvmLib;
         }
 
         if (Use == NativeToolchainUse::LinkExecutable || Use == NativeToolchainUse::LinkDynamicLibrary)
@@ -700,7 +732,10 @@ namespace ink::toolchain::driver
             {
                 return std::unexpected(core::makeDiagnostic<core::DiagnosticKind::DriverNativeToolchainUnavailable>({}, Target.NormalizedTriple, "Windows SDK / MSVC library directories not found (run inside VS Developer environment or pass --native-toolchain)"));
             }
-            INK_TRY(resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, ExtraBins, false));
+            if (auto FirstTry = resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, ExtraBins, false); !FirstTry)
+            {
+                INK_TRY(resolveRequestedLinker(Out, LinkerChoice, ExecutablePath, EnsureExtraBins(), false));
+            }
             Out.CrtAfter = {"msvcrt.lib", "vcruntime.lib", "ucrt.lib", "legacy_stdio_definitions.lib", "kernel32.lib"};
         }
 #else

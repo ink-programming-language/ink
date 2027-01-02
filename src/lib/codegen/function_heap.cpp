@@ -69,7 +69,7 @@ namespace ink::codegen
             const auto Limit = Session.target().maximumSignedPointerSizeValue() / Layout->ByteSize;
             emitTrapIf(Builder.CreateICmpUGT(Count, llvm::ConstantInt::get(Width, Limit)), hir::HirTrapKind::OutOfMemory, "buffer.overflow", "buffer.allocate", Builder);
         }
-        auto* Bytes = Builder.CreateMul(Count, llvm::ConstantInt::get(Width, Layout->ByteSize));
+        auto* Bytes = Builder.CreateMul(Count, llvm::ConstantInt::get(Width, Layout->ByteSize), "", Allocate, Allocate);
         auto* Align = llvm::ConstantInt::get(Width, Layout->ByteAlign);
         if (!Allocate)
         {
@@ -84,15 +84,17 @@ namespace ink::codegen
         auto* Alloc = getOrDeclareRuntime(hir::runtime::HeapAlloc);
         INK_RETURN_IF(!Alloc, ExpressionStatus::Failed);
         auto* Address = Builder.CreateCall(Alloc, {Bytes, Align}, "buffer.storage");
+        annotateHeapAllocCall(Address);
         emitTrapIf(Builder.CreateIsNull(Address), hir::HirTrapKind::OutOfMemory, "buffer.oom", "buffer.ready", Builder);
-        auto* Data = Builder.CreateInsertValue(llvm::PoisonValue::get(Storage), Address, 0U);
-        auto* View = Builder.CreateInsertValue(Data, Count, 1U);
         auto* Ready = Builder.GetInsertBlock();
         Builder.CreateBr(Done);
         Builder.SetInsertPoint(Done);
-        auto* Result = Builder.CreatePHI(Storage, 2U);
-        Result->addIncoming(llvm::Constant::getNullValue(Storage), Empty);
-        Result->addIncoming(View, Ready);
+        auto* PtrTy = llvm::PointerType::getUnqual(Builder.getContext());
+        auto* DataPtr = Builder.CreatePHI(PtrTy, 2U, "buffer.ptr");
+        DataPtr->addIncoming(llvm::ConstantPointerNull::get(PtrTy), Empty);
+        DataPtr->addIncoming(Address, Ready);
+        auto* Data = Builder.CreateInsertValue(llvm::PoisonValue::get(Storage), DataPtr, 0U);
+        auto* Result = Builder.CreateInsertValue(Data, Count, 1U);
         if (Dest.Address)
         {
             Dest = selectResultAddress(Dest, Builder);

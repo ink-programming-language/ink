@@ -39,6 +39,11 @@ namespace ink::hir
             MemoryCompare,
         };
 
+        constexpr TargetHelperEntry HostedMemoryHelpers[] = {
+            {"strlen", MemoryOp, CrtRuntime, {AbiKind::C, USize, {Pointer}}},
+            {"memchr", MemoryOp, CrtRuntime, {AbiKind::C, Pointer, {Pointer, I32, USize}}},
+        };
+
         constexpr TargetHelperEntry UnixMemoryHelpers[] = {
             {"bcmp", MemoryOp, CrtRuntime, {AbiKind::C, I32, {Pointer, Pointer, USize}}},
             {"bzero", MemoryOp, CrtRuntime, {AbiKind::C, Void, {Pointer, USize}}},
@@ -259,12 +264,12 @@ namespace ink::hir
     std::span<const TargetHelperEntry> TargetHelperTable::entriesForTarget(const target::TargetContext& Target) noexcept
     {
         static constexpr auto Freestanding = combine(CommonHelpers, BuiltinHelpers);
-        static constexpr auto Unix = combine(CommonHelpers, UnixMemoryHelpers, BuiltinHelpers);
-        static constexpr auto DarwinX86 = combine(CommonHelpers, UnixMemoryHelpers, DarwinMemoryHelpers, BuiltinHelpers);
-        static constexpr auto Mingw = combine(CommonHelpers, BuiltinHelpers, MingwHelpers);
-        static constexpr auto MingwX86 = combine(CommonHelpers, BuiltinHelpers, MingwHelpers, MingwX86Helpers);
-        static constexpr auto Msvc = combine(CommonHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
-        static constexpr auto MsvcX86 = combine(CommonHelpers, MsvcCommonHelpers, MsvcX86Helpers);
+        static constexpr auto Unix = combine(CommonHelpers, HostedMemoryHelpers, UnixMemoryHelpers, BuiltinHelpers);
+        static constexpr auto DarwinX86 = combine(CommonHelpers, HostedMemoryHelpers, UnixMemoryHelpers, DarwinMemoryHelpers, BuiltinHelpers);
+        static constexpr auto Mingw = combine(CommonHelpers, HostedMemoryHelpers, BuiltinHelpers, MingwHelpers);
+        static constexpr auto MingwX86 = combine(CommonHelpers, HostedMemoryHelpers, BuiltinHelpers, MingwHelpers, MingwX86Helpers);
+        static constexpr auto Msvc = combine(CommonHelpers, HostedMemoryHelpers, MsvcCommonHelpers, MsvcNonX86Helpers);
+        static constexpr auto MsvcX86 = combine(CommonHelpers, HostedMemoryHelpers, MsvcCommonHelpers, MsvcX86Helpers);
         INK_RETURN_IF(Target.os() == target::TargetOS::None || Target.os() == target::TargetOS::Unknown, Freestanding);
         INK_RETURN_IF(Target.os() == target::TargetOS::MacOS && (Target.arch() == target::TargetArch::X86 || Target.arch() == target::TargetArch::X86_64), DarwinX86);
         INK_RETURN_IF(Target.os() != target::TargetOS::Windows, Unix);

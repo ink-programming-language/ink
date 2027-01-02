@@ -86,7 +86,7 @@ namespace ink::codegen
         {
             emitTrapIf(Builder.CreateICmpUGE(Index, Length), hir::HirTrapKind::BoundsCheck, "index.fail", "index.ok", Builder);
         }
-        auto* Address = Builder.CreateGEP(Element, Data.Address, Index, "element");
+        auto* Address = Builder.CreateInBoundsGEP(Element, Data.Address, Index, "element");
         return {Address, std::min(Data.GuaranteedAlign, alignmentOfType(Expr.type()))};
     }
 

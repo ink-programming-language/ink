@@ -98,7 +98,7 @@ namespace
             std::vector<std::pair<std::string, fs::path>> SupportLibsIn;
             TargetSpecInput TargetIn;
             DriverBuildMode BuildMode = DriverBuildMode::Debug;
-            ink::codegen::CodeGenOptLevel OptLevel = ink::codegen::CodeGenOptLevel::O0;
+            std::optional<ink::codegen::CodeGenOptLevel> OptLevel;
             ink::codegen::DebugInfoLevel DebugInfo = ink::codegen::DebugInfoLevel::None;
             ink::codegen::RelocModelKind RelocModel = ink::codegen::RelocModelKind::Default;
             bool OnlyBase = false;
@@ -416,7 +416,7 @@ namespace
             Req.EmitKinds = {EmitKind::InkMeta};
             Req.TargetInput = Cfg.TargetIn;
             Req.BuildMode = Cfg.BuildMode;
-            Req.OptLevel = Cfg.OptLevel;
+            Req.OptLevel = Cfg.OptLevel.value_or(Cfg.BuildMode == DriverBuildMode::Release ? ink::codegen::CodeGenOptLevel::O3 : ink::codegen::CodeGenOptLevel::O0);
             Req.DebugInfo = Cfg.DebugInfo;
             Req.RelocModel = Cfg.RelocModel;
             Req.BootstrapMode = Spec.BootstrapMode;
@@ -620,7 +620,8 @@ int main(int Argc, char** Argv)
         cli::OptionParser Parser("Usage: ink-std-build --manifest <std_build_manifest.json> --sysroot-out <DIR> [OPTIONS]");
         cli::registerCommonOptions(Parser, Cfg.Common);
         registerTargetSpecOptions(Parser, Cfg.TargetIn, true);
-        registerCodegenOptions(Parser, CodegenOptionTargets{&Cfg.OptLevel, &Cfg.DebugInfo, &Cfg.RelocModel, nullptr, false});
+        registerCodegenOptions(Parser, OptionalCodegenOptionTargets{&Cfg.OptLevel, nullptr, nullptr, nullptr, false});
+        registerCodegenOptions(Parser, CodegenOptionTargets{nullptr, &Cfg.DebugInfo, &Cfg.RelocModel, nullptr, false});
         Parser.value("--build-mode", "<debug|release>", [&Cfg](std::string_view Val) -> std::expected<void, Diagnostic>
                      {
                          const auto Mode = parseDriverBuildMode(Val);

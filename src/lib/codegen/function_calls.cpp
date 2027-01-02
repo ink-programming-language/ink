@@ -2,13 +2,16 @@
 
 #include "function_storage.h"
 #include "runtime_layouts.h"
+#include "ink/core/name/name_pool.h"
 #include "ink/core/support/macro_utils.h"
 #include "ink/core/support/unicode.h"
 #include "ink/hir/hir_visitor.h"
+#include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 
 #include <algorithm>
 #include <llvm/IR/Intrinsics.h>
+#include <span>
 #include <string_view>
 
 namespace ink::codegen
@@ -1239,59 +1242,153 @@ namespace ink::codegen
         llvm::CallInst* CallInst = nullptr;
         if (const auto* DirectFn = llvm::dyn_cast<llvm::Function>(CalleeVal); DirectFn != nullptr && DirectFn->isDeclaration())
         {
-            std::string_view Sym = DirectFn->getName();
+            const auto Arch = Session.target().arch();
+            const bool HasHardwareSqrt = Arch == target::TargetArch::X86_64 || Arch == target::TargetArch::X86 || Arch == target::TargetArch::AArch64;
+            const auto HasFeature = [&](std::string_view Feature)
+            {
+                return std::ranges::any_of(Session.target().machineFeatures(), [&](const std::string& Item)
+                                           {
+                                               return Item == Feature;
+                                           });
+            };
+            const bool HasHardwareRound = Arch == target::TargetArch::AArch64 || ((Arch == target::TargetArch::X86_64 || Arch == target::TargetArch::X86) && HasFeature("+sse4.1"));
+            const bool HasHardwareFma = Arch == target::TargetArch::AArch64 || ((Arch == target::TargetArch::X86_64 || Arch == target::TargetArch::X86) && HasFeature("+fma"));
+
+            const auto EmitGuardedMemOp = [&](std::string_view Op, llvm::Value* DstPtr, llvm::Value* SecondArg, llvm::Value* LenVal) -> ExpressionResult
+            {
+                auto& Ctx = Abi.llvmContext();
+                auto* NonZero = Builder.CreateICmpNE(LenVal, llvm::ConstantInt::get(LenVal->getType(), 0U), "mem.nz");
+                auto* DoMemBB = llvm::BasicBlock::Create(Ctx, "mem.do", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "mem.done", ActiveFunction);
+                Builder.CreateCondBr(NonZero, DoMemBB, DoneBB);
+                Builder.SetInsertPoint(DoMemBB);
+                if (Op == "copy" || Op == "move")
+                {
+                    auto* EitherNull = Builder.CreateOr(Builder.CreateIsNull(DstPtr), Builder.CreateIsNull(SecondArg));
+                    emitTrapIf(EitherNull, hir::HirTrapKind::NullDeref, "mem.null", "mem.nonnull", Builder);
+                    if (Op == "copy")
+                    {
+                        Builder.CreateMemCpy(DstPtr, llvm::Align(1), SecondArg, llvm::Align(1), LenVal);
+                    }
+                    else
+                    {
+                        Builder.CreateMemMove(DstPtr, llvm::Align(1), SecondArg, llvm::Align(1), LenVal);
+                    }
+                }
+                else
+                {
+                    emitTrapIf(Builder.CreateIsNull(DstPtr), hir::HirTrapKind::NullDeref, "mem.null", "mem.nonnull", Builder);
+                    Builder.CreateMemSet(DstPtr, SecondArg, LenVal, llvm::Align(1));
+                }
+                Builder.CreateBr(DoneBB);
+                Builder.SetInsertPoint(DoneBB);
+                return ExpressionStatus::Void;
+            };
+
+            const auto EmitGuardedMemCmp = [&](llvm::Value* PtrA, llvm::Value* PtrB, llvm::Value* LenVal) -> ExpressionResult
+            {
+                auto& Ctx = Abi.llvmContext();
+                auto* EntryBB = Builder.GetInsertBlock();
+                auto* NonZero = Builder.CreateICmpNE(LenVal, llvm::ConstantInt::get(LenVal->getType(), 0U), "memcmp.nz");
+                auto* DoCmpBB = llvm::BasicBlock::Create(Ctx, "memcmp.do", ActiveFunction);
+                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "memcmp.done", ActiveFunction);
+                Builder.CreateCondBr(NonZero, DoCmpBB, DoneBB);
+                Builder.SetInsertPoint(DoCmpBB);
+                auto* EitherNull = Builder.CreateOr(Builder.CreateIsNull(PtrA), Builder.CreateIsNull(PtrB));
+                emitTrapIf(EitherNull, hir::HirTrapKind::NullDeref, "memcmp.null", "memcmp.nonnull", Builder);
+                auto* Raw = emitMemcmpCall(Builder, LlvmMod, Session.target(), PtrA, PtrB, LenVal);
+                auto* Zero32 = Builder.getInt32(0);
+                auto* Pos = Builder.CreateZExt(Builder.CreateICmpSGT(Raw, Zero32), Builder.getInt32Ty());
+                auto* Neg = Builder.CreateZExt(Builder.CreateICmpSLT(Raw, Zero32), Builder.getInt32Ty());
+                auto* Norm = Builder.CreateSub(Pos, Neg, "memcmp.norm");
+                auto* CmpEndBB = Builder.GetInsertBlock();
+                Builder.CreateBr(DoneBB);
+                Builder.SetInsertPoint(DoneBB);
+                auto* Phi = Builder.CreatePHI(Builder.getInt32Ty(), 2U, "memcmp.res");
+                Phi->addIncoming(Builder.getInt32(0), EntryBB);
+                Phi->addIncoming(Norm, CmpEndBB);
+                if (Dest.Address)
+                {
+                    Builder.CreateAlignedStore(Phi, Dest.Address, Dest.GuaranteedAlign);
+                }
+                return Phi;
+            };
+
+            const auto ResolveMathIntrinsic = [&](std::string_view OpName, std::size_t ValueArgCount) -> llvm::Intrinsic::ID
+            {
+                if (OpName == "sqrt" && ValueArgCount == 1U && HasHardwareSqrt)
+                {
+                    return llvm::Intrinsic::sqrt;
+                }
+                if (OpName == "abs" && ValueArgCount == 1U)
+                {
+                    return llvm::Intrinsic::fabs;
+                }
+                if (OpName == "copysign" && ValueArgCount == 2U)
+                {
+                    return llvm::Intrinsic::copysign;
+                }
+                if (HasHardwareRound && ValueArgCount == 1U)
+                {
+                    if (OpName == "floor")
+                    {
+                        return llvm::Intrinsic::floor;
+                    }
+                    if (OpName == "ceil")
+                    {
+                        return llvm::Intrinsic::ceil;
+                    }
+                    if (OpName == "round")
+                    {
+                        return llvm::Intrinsic::round;
+                    }
+                    if (OpName == "trunc")
+                    {
+                        return llvm::Intrinsic::trunc;
+                    }
+                }
+                if ((OpName == "fma" || OpName == "mulAdd") && ValueArgCount == 3U && HasHardwareFma)
+                {
+                    return llvm::Intrinsic::fma;
+                }
+                return llvm::Intrinsic::not_intrinsic;
+            };
+
+            const auto MarkPureCall = [&](llvm::CallInst& Call, llvm::Function* Fn, bool ReadsArgMemOnly)
+            {
+                const auto Effects = ReadsArgMemOnly ? llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref) : llvm::MemoryEffects::none();
+                Call.setMemoryEffects(Effects);
+                Call.addFnAttr(llvm::Attribute::NoUnwind);
+                Call.addFnAttr(llvm::Attribute::WillReturn);
+                if (!ReadsArgMemOnly)
+                {
+                    Call.addFnAttr(llvm::Attribute::Speculatable);
+                }
+                if (Fn != nullptr)
+                {
+                    Fn->setMemoryEffects(Effects);
+                    Fn->addFnAttr(llvm::Attribute::NoUnwind);
+                    Fn->addFnAttr(llvm::Attribute::WillReturn);
+                    if (!ReadsArgMemOnly)
+                    {
+                        Fn->addFnAttr(llvm::Attribute::Speculatable);
+                    }
+                }
+            };
+
+            std::string_view Sym = stripAotLlvmLiteralPrefix(DirectFn->getName());
             if (Sym.starts_with("___ink_"))
             {
                 Sym.remove_prefix(1U);
             }
             if ((Sym == "__ink_mem_copy" || Sym == "__ink_mem_move" || Sym == "__ink_mem_set") && LlvmArgs.size() == 3U && ReturnRole == hir::LoweredReturnRole::Void)
             {
-                auto& Ctx = Abi.llvmContext();
-                auto* NonZero = Builder.CreateICmpNE(LlvmArgs[2], llvm::ConstantInt::get(LlvmArgs[2]->getType(), 0U), "mem.nz");
-                auto* DoMemBB = llvm::BasicBlock::Create(Ctx, "mem.do", ActiveFunction);
-                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "mem.done", ActiveFunction);
-                Builder.CreateCondBr(NonZero, DoMemBB, DoneBB);
-                Builder.SetInsertPoint(DoMemBB);
-                if (Sym == "__ink_mem_copy")
-                {
-                    Builder.CreateMemCpy(LlvmArgs[0], llvm::Align(1), LlvmArgs[1], llvm::Align(1), LlvmArgs[2]);
-                }
-                else if (Sym == "__ink_mem_move")
-                {
-                    Builder.CreateMemMove(LlvmArgs[0], llvm::Align(1), LlvmArgs[1], llvm::Align(1), LlvmArgs[2]);
-                }
-                else
-                {
-                    Builder.CreateMemSet(LlvmArgs[0], LlvmArgs[1], LlvmArgs[2], llvm::Align(1));
-                }
-                Builder.CreateBr(DoneBB);
-                Builder.SetInsertPoint(DoneBB);
-                return ExpressionStatus::Void;
+                const std::string_view Op = Sym == "__ink_mem_copy" ? "copy" : (Sym == "__ink_mem_move" ? "move" : "set");
+                return EmitGuardedMemOp(Op, LlvmArgs[0], LlvmArgs[1], LlvmArgs[2]);
             }
             if (Sym == "__ink_mem_cmp" && LlvmArgs.size() == 3U && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
             {
-                auto& Ctx = Abi.llvmContext();
-                auto* EntryBB = Builder.GetInsertBlock();
-                auto* NonZero = Builder.CreateICmpNE(LlvmArgs[2], llvm::ConstantInt::get(LlvmArgs[2]->getType(), 0U), "memcmp.nz");
-                auto* DoCmpBB = llvm::BasicBlock::Create(Ctx, "memcmp.do", ActiveFunction);
-                auto* DoneBB = llvm::BasicBlock::Create(Ctx, "memcmp.done", ActiveFunction);
-                Builder.CreateCondBr(NonZero, DoCmpBB, DoneBB);
-                Builder.SetInsertPoint(DoCmpBB);
-                auto* Raw = emitMemcmpCall(Builder, LlvmMod, Session.target(), LlvmArgs[0], LlvmArgs[1], LlvmArgs[2]);
-                auto* Zero32 = Builder.getInt32(0);
-                auto* Pos = Builder.CreateZExt(Builder.CreateICmpSGT(Raw, Zero32), Builder.getInt32Ty());
-                auto* Neg = Builder.CreateZExt(Builder.CreateICmpSLT(Raw, Zero32), Builder.getInt32Ty());
-                auto* Norm = Builder.CreateSub(Pos, Neg, "memcmp.norm");
-                Builder.CreateBr(DoneBB);
-                Builder.SetInsertPoint(DoneBB);
-                auto* Phi = Builder.CreatePHI(Builder.getInt32Ty(), 2U, "memcmp.res");
-                Phi->addIncoming(Builder.getInt32(0), EntryBB);
-                Phi->addIncoming(Norm, DoCmpBB);
-                if (Dest.Address)
-                {
-                    Builder.CreateAlignedStore(Phi, Dest.Address, Dest.GuaranteedAlign);
-                }
-                return Phi;
+                return EmitGuardedMemCmp(LlvmArgs[0], LlvmArgs[1], LlvmArgs[2]);
             }
             llvm::Intrinsic::ID MathIntr = llvm::Intrinsic::not_intrinsic;
             bool IsPureMathPal = false;
@@ -1308,37 +1405,11 @@ namespace ink::codegen
                 }
                 IsPureMathPal = true;
             }
-            else if ((Sym == "__ink_f32_sqrt" || Sym == "__ink_f64_sqrt") && LlvmArgs.size() == 1U)
-            {
-                MathIntr = llvm::Intrinsic::sqrt;
-            }
-            else if ((Sym == "__ink_f32_floor" || Sym == "__ink_f64_floor") && LlvmArgs.size() == 1U)
-            {
-                MathIntr = llvm::Intrinsic::floor;
-            }
-            else if ((Sym == "__ink_f32_ceil" || Sym == "__ink_f64_ceil") && LlvmArgs.size() == 1U)
-            {
-                MathIntr = llvm::Intrinsic::ceil;
-            }
-            else if ((Sym == "__ink_f32_round" || Sym == "__ink_f64_round") && LlvmArgs.size() == 1U)
-            {
-                MathIntr = llvm::Intrinsic::round;
-            }
-            else if ((Sym == "__ink_f32_trunc" || Sym == "__ink_f64_trunc") && LlvmArgs.size() == 1U)
-            {
-                MathIntr = llvm::Intrinsic::trunc;
-            }
-            else if ((Sym == "__ink_f32_fma" || Sym == "__ink_f64_fma") && LlvmArgs.size() == 3U)
-            {
-                MathIntr = llvm::Intrinsic::fma;
-            }
-            else if ((Sym == "__ink_f32_copysign" || Sym == "__ink_f64_copysign") && LlvmArgs.size() == 2U)
-            {
-                MathIntr = llvm::Intrinsic::copysign;
-            }
             else if ((Sym.starts_with("__ink_f32_") || Sym.starts_with("__ink_f64_")) && Sym != "__ink_f32_to_string" && Sym != "__ink_f64_to_string" && Sym != "__ink_f64_to_fixed_buf")
             {
-                IsPureMathPal = true;
+                const std::string_view OpName = Sym.substr(10U);
+                MathIntr = ResolveMathIntrinsic(OpName, LlvmArgs.size());
+                IsPureMathPal = (MathIntr == llvm::Intrinsic::not_intrinsic);
             }
             if (MathIntr != llvm::Intrinsic::not_intrinsic && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
             {
@@ -1349,16 +1420,87 @@ namespace ink::codegen
             {
                 CallInst = Builder.CreateCall(Fixed.LlvmFuncType, CalleeVal, LlvmArgs);
                 Abi.applyCallAttributes(*CallInst, CallAbi);
-                CallInst->setMemoryEffects(llvm::MemoryEffects::none());
-                CallInst->addFnAttr(llvm::Attribute::NoUnwind);
-                CallInst->addFnAttr(llvm::Attribute::Speculatable);
-                CallInst->addFnAttr(llvm::Attribute::WillReturn);
-                if (auto* MutFn = llvm::dyn_cast<llvm::Function>(CalleeVal))
+                MarkPureCall(*CallInst, llvm::dyn_cast<llvm::Function>(CalleeVal), false);
+            }
+            else if (const auto* Direct = Expr.directTarget(); Direct != nullptr && Direct->Instance == nullptr && !IsDirectClosureCall)
+            {
+                const auto* CalleeMod = Session.getModule(sema::ModuleId{Direct->Callee.ModuleIndex});
+                const auto* CalleeHdr = Session.findLoadedDeclHeader(Direct->Callee);
+                if (CalleeMod != nullptr && CalleeHdr != nullptr && CalleeHdr->Name != core::NAME_None)
                 {
-                    MutFn->setMemoryEffects(llvm::MemoryEffects::none());
-                    MutFn->addFnAttr(llvm::Attribute::NoUnwind);
-                    MutFn->addFnAttr(llvm::Attribute::Speculatable);
-                    MutFn->addFnAttr(llvm::Attribute::WillReturn);
+                    const std::string_view ModPath = CalleeMod->canonicalPath();
+                    const std::string_view FnName = core::NamePool::instance().text(CalleeHdr->Name);
+                    if (ModPath == "std.core" && !CallSig.ReceiverType.valid() && LlvmArgs.size() == 3U && LlvmArgs[2]->getType() == Abi.pointerSizedIntType())
+                    {
+                        if (FnName == "writeBytes" && ReturnRole == hir::LoweredReturnRole::Void && LlvmArgs[0]->getType()->isPointerTy() && LlvmArgs[1]->getType()->isIntegerTy(8U))
+                        {
+                            return EmitGuardedMemOp("set", LlvmArgs[0], LlvmArgs[1], LlvmArgs[2]);
+                        }
+                        if (FnName == "compareBytes" && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr && Fixed.LlvmFuncType->getReturnType()->isIntegerTy(32U) && LlvmArgs[0]->getType()->isPointerTy() && LlvmArgs[1]->getType()->isPointerTy())
+                        {
+                            return EmitGuardedMemCmp(LlvmArgs[0], LlvmArgs[1], LlvmArgs[2]);
+                        }
+                    }
+                    else if (ModPath == "std.math" && ReturnRole == hir::LoweredReturnRole::DirectScalarOrPtr)
+                    {
+                        llvm::Type* RetTy = Fixed.LlvmFuncType->getReturnType();
+                        const bool IsScalarFloatRet = RetTy->isFloatTy() || RetTy->isDoubleTy();
+                        const bool IsFloatSelfMethod = IsScalarFloatRet && CallSig.ReceiverType.valid() && !LlvmArgs.empty() && LlvmArgs[0]->getType()->isPointerTy() && Session.typeTable().get(CallSig.ReceiverType).Kind == hir::SemTypeKind::Reference && Session.typeTable().get(CallSig.ReceiverType).ElementType == CallSig.ReturnType;
+                        const bool IsScalarFloatTopLevel = IsScalarFloatRet && !CallSig.ReceiverType.valid() && !LlvmArgs.empty() && std::ranges::all_of(LlvmArgs, [&](llvm::Value* Arg)
+                                                                                                                                                         {
+                                                                                                                                                             return Arg->getType() == RetTy;
+                                                                                                                                                         });
+                        const bool IsFloatMethodArgsOk = IsFloatSelfMethod && std::ranges::all_of(std::span<llvm::Value*>(LlvmArgs).subspan(1U), [&](llvm::Value* Arg)
+                                                                                                  {
+                                                                                                      return Arg->getType() == RetTy;
+                                                                                                  });
+                        if (IsScalarFloatTopLevel || IsFloatMethodArgsOk)
+                        {
+                            const auto LoadSelfAndArgs = [&]() -> llvm::SmallVector<llvm::Value*, 4>
+                            {
+                                llvm::SmallVector<llvm::Value*, 4> Values;
+                                Values.reserve(LlvmArgs.size());
+                                if (IsFloatMethodArgsOk)
+                                {
+                                    Values.push_back(Builder.CreateAlignedLoad(RetTy, LlvmArgs[0], alignmentOfType(CallSig.ReturnType), "math.self"));
+                                    for (std::size_t I = 1U; I < LlvmArgs.size(); ++I)
+                                    {
+                                        Values.push_back(LlvmArgs[I]);
+                                    }
+                                }
+                                else
+                                {
+                                    Values.append(LlvmArgs.begin(), LlvmArgs.end());
+                                }
+                                return Values;
+                            };
+                            if (FnName == "pow" && LlvmArgs.size() == 2U)
+                            {
+                                if (const auto* ExpConst = llvm::dyn_cast<llvm::ConstantFP>(LlvmArgs[1]); ExpConst != nullptr && ExpConst->isExactlyValue(2.0))
+                                {
+                                    auto Vals = LoadSelfAndArgs();
+                                    llvm::Value* Sq = Builder.CreateFMul(Vals[0], Vals[0], "pow.sq");
+                                    if (Dest.Address)
+                                    {
+                                        Builder.CreateAlignedStore(Sq, Dest.Address, Dest.GuaranteedAlign);
+                                    }
+                                    return Sq;
+                                }
+                            }
+                            if (const llvm::Intrinsic::ID StdMathIntr = ResolveMathIntrinsic(FnName, LlvmArgs.size()); StdMathIntr != llvm::Intrinsic::not_intrinsic)
+                            {
+                                auto Vals = LoadSelfAndArgs();
+                                llvm::Function* IntrFn = llvm::Intrinsic::getOrInsertDeclaration(&LlvmMod, StdMathIntr, {RetTy});
+                                CallInst = Builder.CreateCall(IntrFn, Vals);
+                            }
+                            else
+                            {
+                                CallInst = Builder.CreateCall(Fixed.LlvmFuncType, CalleeVal, LlvmArgs);
+                                Abi.applyCallAttributes(*CallInst, CallAbi);
+                                MarkPureCall(*CallInst, llvm::dyn_cast<llvm::Function>(CalleeVal), IsFloatMethodArgsOk);
+                            }
+                        }
+                    }
                 }
             }
         }
