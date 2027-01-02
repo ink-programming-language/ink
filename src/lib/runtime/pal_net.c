@@ -377,9 +377,9 @@ static inline InkSock palI64ToSock(int64_t Raw)
 #endif
 }
 
+#if !defined(_WIN32)
 static void posixConfigureNewSocket(InkSock S, bool HasCloexec)
 {
-#if !defined(_WIN32)
     if (!HasCloexec)
     {
         palSetCloexec(S);
@@ -388,11 +388,8 @@ static void posixConfigureNewSocket(InkSock S, bool HasCloexec)
     int One = 1;
     (void)setsockopt(S, SOL_SOCKET, SO_NOSIGPIPE, &One, (socklen_t)sizeof(One));
 #endif
-#else
-    (void)S;
-    (void)HasCloexec;
-#endif
 }
+#endif
 
 static InkSock openSocket(int Family, int Type, int Proto)
 {

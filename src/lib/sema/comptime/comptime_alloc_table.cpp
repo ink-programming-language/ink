@@ -1983,13 +1983,13 @@ namespace ink::sema
         }
         if (WasInit && !WasEnded)
         {
-            const auto SyncSubtree = [this](this auto&& Self, const ComptimeValue& OldCur, ComptimeValue& NewCur, bool IsRoot) -> void
+            const auto SyncSubtree = [&Table = *this](this auto&& Self, const ComptimeValue& OldCur, ComptimeValue& NewCur, bool IsRoot) -> void
             {
                 const bool SameLiveShape = OldCur.Kind != ComptimeValueKind::Uninitialized && OldCur.Kind == NewCur.Kind && OldCur.Type == NewCur.Type;
                 if (!IsRoot)
                 {
-                    NewCur.ObjectGeneration = (SameLiveShape && OldCur.ObjectGeneration != 0U) ? OldCur.ObjectGeneration : allocateGeneration();
-                    NewCur.InterfaceViewGeneration = (SameLiveShape && OldCur.InterfaceViewGeneration != 0U) ? OldCur.InterfaceViewGeneration : allocateGeneration();
+                    NewCur.ObjectGeneration = (SameLiveShape && OldCur.ObjectGeneration != 0U) ? OldCur.ObjectGeneration : Table.allocateGeneration();
+                    NewCur.InterfaceViewGeneration = (SameLiveShape && OldCur.InterfaceViewGeneration != 0U) ? OldCur.InterfaceViewGeneration : Table.allocateGeneration();
                 }
                 const bool SameUnionActive = NewCur.Kind != ComptimeValueKind::Union || OldCur.ActiveUnionFieldIndex == NewCur.ActiveUnionFieldIndex;
                 if (SameLiveShape && SameUnionActive && OldCur.Elements.size() == NewCur.Elements.size())
@@ -2001,7 +2001,7 @@ namespace ink::sema
                 }
                 else
                 {
-                    refreshSubtreeGenerations(NewCur, false, false);
+                    Table.refreshSubtreeGenerations(NewCur, false, false);
                 }
             };
             SyncSubtree(OldNode, *Node, true);

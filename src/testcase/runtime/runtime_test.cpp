@@ -672,8 +672,16 @@ namespace ink::runtime::test
     {
         static_assert(INK_MUTEX_STORAGE_BYTES >= 160U, "Mutex storage must accommodate macOS/Linux/Windows sync primitives");
         static_assert(INK_MUTEX_STORAGE_ALIGN >= 8U, "Mutex storage must be at least 8-byte aligned");
+        static_assert(INK_RWLOCK_STORAGE_BYTES >= 208U, "RwLock storage must accommodate macOS 200-byte pthread_rwlock_t plus magic field");
+        static_assert(INK_RWLOCK_STORAGE_ALIGN >= 8U, "RwLock storage must be at least 8-byte aligned");
+        static_assert(INK_CONDVAR_STORAGE_BYTES >= 128U, "Condvar storage must accommodate macOS/Linux/Windows sync primitives");
+        static_assert(INK_CONDVAR_STORAGE_ALIGN >= 8U, "Condvar storage must be at least 8-byte aligned");
         EXPECT_GE(INK_MUTEX_STORAGE_BYTES, 160U);
         EXPECT_GE(INK_MUTEX_STORAGE_ALIGN, 8U);
+        EXPECT_GE(INK_RWLOCK_STORAGE_BYTES, 208U);
+        EXPECT_GE(INK_RWLOCK_STORAGE_ALIGN, 8U);
+        EXPECT_GE(INK_CONDVAR_STORAGE_BYTES, 128U);
+        EXPECT_GE(INK_CONDVAR_STORAGE_ALIGN, 8U);
     }
 
     // Verify exact Dragon4 fixed-point formatting across large magnitudes, high precision, and special values, plus strict locale-independent float parsing.

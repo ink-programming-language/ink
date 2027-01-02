@@ -126,8 +126,8 @@ comptime {
     if (typeInfo(array[u64, 20]).size.value() != 160 || typeInfo(array[u64, 20]).align.value() != 8) {
         compileError("RawMutex inline storage ABI mismatch: expected 160 bytes with 8-byte alignment");
     }
-    if (typeInfo(array[u64, 25]).size.value() != 200 || typeInfo(array[u64, 25]).align.value() != 8) {
-        compileError("RawRwLock inline storage ABI mismatch: expected 200 bytes with 8-byte alignment");
+    if (typeInfo(array[u64, 28]).size.value() != 224 || typeInfo(array[u64, 28]).align.value() != 8) {
+        compileError("RawRwLock inline storage ABI mismatch: expected 224 bytes with 8-byte alignment");
     }
     if (typeInfo(array[u64, 16]).size.value() != 128 || typeInfo(array[u64, 16]).align.value() != 8) {
         compileError("Condvar inline storage ABI mismatch: expected 128 bytes with 8-byte alignment");
@@ -291,12 +291,12 @@ public struct Mutex {
 
 #[noncopyable, nonmovable]
 public struct RawRwLock {
-    // 200 bytes, 8-byte aligned inline storage matching INK_RWLOCK_STORAGE_BYTES / INK_RWLOCK_STORAGE_ALIGN.
+    // 224 bytes, 8-byte aligned inline storage matching INK_RWLOCK_STORAGE_BYTES / INK_RWLOCK_STORAGE_ALIGN.
     #[mutable]
-    private var storage: array[u64, 25];
+    private var storage: array[u64, 28];
 
     public func __construct__(&self) -> void {
-        self.storage = [0; 25];
+        self.storage = [0; 28];
         rtRwLockInit(ptrCast[*u8](addrOf(self.storage)));
     }
 

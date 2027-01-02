@@ -727,7 +727,7 @@ int32_t __ink_fs_set_len(int64_t Handle, uint64_t Size, int32_t* OutErr)
 #endif
 }
 
-#if !defined(_WIN32) && defined(__linux__) && defined(STATX_BASIC_STATS)
+#if !defined(_WIN32) && defined(__linux__) && defined(STATX_BASIC_STATS) && defined(STATX_BTIME)
 static void fillPosixMetaFromStatx(const struct statx* Stx, InkFsMetadata* Meta)
 {
     Meta->Size = Stx->stx_size;
