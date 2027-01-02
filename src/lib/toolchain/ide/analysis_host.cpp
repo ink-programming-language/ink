@@ -29,6 +29,29 @@ namespace ink::toolchain::ide
     {
         namespace fs = std::filesystem;
 
+        class MemberLookupRecorder final : public sema::MemberBindingObserver
+        {
+            public:
+                void onMemberLookup(const sema::SemaSession&, const sema::MemberLookup& Lookup) override
+                {
+                    Lookups.push_back(Lookup);
+                }
+
+                std::vector<sema::MemberLookup> Lookups;
+        };
+
+        void checkForAnalysis(AnalyzedPackageEntry& Entry, workspace::PackageCheckRequest& Request)
+        {
+            MemberLookupRecorder Recorder;
+            Request.MemberObserver = &Recorder;
+            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Request);
+            Request.MemberObserver = nullptr;
+            if (Entry.Outcome.Snapshot)
+            {
+                Entry.MemberLookups = std::move(Recorder.Lookups);
+            }
+        }
+
         std::string toSlashUtf8(const fs::path& Path)
         {
             std::string Text = core::pathToUtf8(Path).value_or(std::string{});
@@ -514,7 +537,7 @@ namespace ink::toolchain::ide
                 Entry.PackageRootDir = toSlashUtf8(RootDir);
                 Entry.OwnedTarget = Target;
                 Entry.OwnedCanonicalPaths.push_back(CanPath);
-                Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+                checkForAnalysis(Entry, Req);
                 if (Entry.Outcome.Cancelled || ActiveCancel.isCancelled())
                 {
                     AnyCancelled = true;
@@ -725,7 +748,7 @@ namespace ink::toolchain::ide
             }
 
             Entry.OwnedTarget = ActiveGraph->EffectiveTarget.Target;
-            Entry.Outcome = workspace::WorkspaceChecker::checkPackage(Req);
+            checkForAnalysis(Entry, Req);
             if (Entry.Outcome.Cancelled || ActiveCancel.isCancelled())
             {
                 AnyCancelled = true;
@@ -828,7 +851,7 @@ namespace ink::toolchain::ide
                             {
                                 NextData->FileInfo[CanPath] = analyzeFileLexicalAndPreproc(CanPath, SynthPkg, DocIt->second, *TestReq.Preprocessor);
                             }
-                            TestEntry.Outcome = workspace::WorkspaceChecker::checkPackage(TestReq);
+                            checkForAnalysis(TestEntry, TestReq);
                             if (TestEntry.Outcome.Cancelled || ActiveCancel.isCancelled())
                             {
                                 AnyCancelled = true;
@@ -892,7 +915,7 @@ namespace ink::toolchain::ide
                                     NextData->FileInfo[CanPath] = analyzeFileLexicalAndPreproc(CanPath, Group.PackageName, DocIt->second, *TestReq.Preprocessor);
                                 }
                             }
-                            TestEntry.Outcome = workspace::WorkspaceChecker::checkPackage(TestReq);
+                            checkForAnalysis(TestEntry, TestReq);
                             if (TestEntry.Outcome.Cancelled || ActiveCancel.isCancelled())
                             {
                                 AnyCancelled = true;

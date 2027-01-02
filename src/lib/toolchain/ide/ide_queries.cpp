@@ -25,6 +25,7 @@
 #include "ink/sema/check/overload_resolver.h"
 #include "ink/sema/resolve/extend_registry.h"
 #include "ink/sema/resolve/name_resolver.h"
+#include "ink/sema/resolve/operator_protocol.h"
 #include "ink/sema/session/module_interface.h"
 #include "ink/sema/session/sem_decl.h"
 #include "ink/sema/session/sema_session.h"
@@ -48,7 +49,7 @@ namespace ink::toolchain::ide
 {
     namespace
     {
-        bool spanContains(core::SourceRange Span, std::uint32_t ByteOffset) noexcept
+        bool spanContains(core::SourceRange Span, std::size_t ByteOffset) noexcept
         {
             if (!Span.isValid())
             {
@@ -649,6 +650,257 @@ namespace ink::toolchain::ide
                 }
             }
             return Ctx;
+        }
+
+        struct CompletionCollector
+        {
+                std::vector<CompletionCandidate> Items;
+                std::unordered_set<std::string> SeenLabels;
+
+                void add(const sema::SemaSession& Session, const sema::SemDeclHeader& Hdr, bool IsMember = false, bool FromExtend = false)
+                {
+                    if (Hdr.Name == core::NAME_None || Hdr.IsSynthesized)
+                    {
+                        return;
+                    }
+                    const std::string Label(core::NamePool::instance().text(Hdr.Name));
+                    if (Label.empty() || !SeenLabels.insert(Label).second)
+                    {
+                        return;
+                    }
+                    CompletionCandidate Cand;
+                    Cand.ItemKind = toCompletionKind(Hdr.Kind);
+                    Cand.Label = Label;
+                    Cand.Detail = renderDeclSignature(Session, Hdr);
+                    Cand.InsertText = Label;
+                    Cand.IsFromExtend = FromExtend;
+                    Cand.IsComptimeOnly = Hdr.IsComptime;
+                    Cand.IsDeprecated = (Hdr.DecodedAttrs != nullptr && Hdr.DecodedAttrs->IsDeprecated);
+                    Cand.IsMemberCompletion = IsMember;
+                    Items.push_back(std::move(Cand));
+                }
+        };
+
+        struct MemberCompletionSite
+        {
+                std::size_t DotIndex;
+                std::size_t AfterName;
+        };
+
+        std::optional<MemberCompletionSite> findMemberCompletionSite(const FilePreprocInfo& Info, std::uint32_t Offset)
+        {
+            using frontend::tokenizer::TokenKind;
+            const auto& Tokens = Info.RawTokens;
+            for (std::size_t I = 1; I < Tokens.size(); ++I)
+            {
+                const auto& Dot = Tokens[I];
+                if (Dot.Kind != TokenKind::Dot || Dot.Span.getEnd().getByteOffset() > Offset)
+                {
+                    continue;
+                }
+                const auto Next = I + 1;
+                const bool OnName = Next < Tokens.size() && spanContains(Tokens[Next].Span, Offset) && (Tokens[Next].Kind == TokenKind::Identifier || frontend::tokenizer::isKeyword(Tokens[Next].Kind));
+                if (OnName || Dot.Span.getEnd().getByteOffset() == Offset)
+                {
+                    return MemberCompletionSite{I, Next + (OnName ? 1U : 0U)};
+                }
+            }
+            return std::nullopt;
+        }
+
+        bool matchesMemberKind(const sema::SemDeclHeader& Hdr, bool IsType)
+        {
+            using sema::SemDeclKind;
+            switch (Hdr.Kind)
+            {
+            case SemDeclKind::Method:
+                return Hdr.IsStatic == IsType && sema::findProtocolMethod(core::NamePool::instance().text(Hdr.Name)) == sema::ProtocolMethod::Count;
+            case SemDeclKind::Field:
+                return !IsType;
+            case SemDeclKind::StaticField:
+            case SemDeclKind::EnumVariant:
+            case SemDeclKind::Struct:
+            case SemDeclKind::Class:
+            case SemDeclKind::Union:
+            case SemDeclKind::Enum:
+            case SemDeclKind::Interface:
+            case SemDeclKind::TypeAlias:
+                return IsType;
+            default:
+                return false;
+            }
+        }
+
+        class MemberCompletionObserver final : public sema::MemberBindingObserver
+        {
+            public:
+                MemberCompletionObserver(const std::string& Path, std::size_t Offset, CompletionCollector& Out)
+                    : Path(Path),
+                      Offset(Offset),
+                      Out(Out)
+                {
+                }
+
+                void onMemberLookup(const sema::SemaSession& Session, const sema::MemberLookup& Lookup) override
+                {
+                    collect(Session, Lookup, true);
+                }
+
+                void collect(const sema::SemaSession& Session, const sema::MemberLookup& Lookup, bool CanLoad)
+                {
+                    if (!Lookup.Operator.isValid() || Lookup.Operator.getByteOffset() != Offset)
+                    {
+                        return;
+                    }
+                    const auto Buf = Session.context().sourceManager().findSource(Lookup.Source);
+                    if (Buf == nullptr || VirtualFileSystem::normalizePath(Buf->name()) != Path)
+                    {
+                        return;
+                    }
+                    if (Lookup.Namespace.valid())
+                    {
+                        auto* Module = Session.getModule(Lookup.Namespace);
+                        // Metadata exports are lazy. Only the private check may populate them.
+                        if (Module == nullptr || (!CanLoad && Module->isLoadedFromMetadata()))
+                        {
+                            return;
+                        }
+                        if (const auto Exports = Module->allExportedDecls())
+                        {
+                            for (const auto Def : *Exports)
+                            {
+                                if (const auto Header = Module->loadDeclHeader(Def); Header && *Header != nullptr)
+                                {
+                                    Out.add(Session, **Header, true);
+                                }
+                            }
+                            Matched = true;
+                        }
+                        return;
+                    }
+                    if (!Lookup.ReceiverType.valid())
+                    {
+                        return;
+                    }
+                    Matched = true;
+                    const auto AddMembers = [&](hir::DefId Owner, bool FromExtend)
+                    {
+                        const sema::ModuleId Module{Owner.ModuleIndex};
+                        for (const auto& Hdr : Session.declHeadersInModule(Module))
+                        {
+                            if (Hdr.OwnerDef != Owner || (Module != Lookup.FromModule && Hdr.Visibility != frontend::ast::VisibilityKind::Public))
+                            {
+                                continue;
+                            }
+                            if (matchesMemberKind(Hdr, Lookup.IsType))
+                            {
+                                Out.add(Session, Hdr, true, FromExtend);
+                            }
+                        }
+                    };
+                    auto Type = Lookup.ReceiverType;
+                    while (Type.valid())
+                    {
+                        const auto Def = Session.typeTable().get(Type).NominalDef;
+                        if (!Def.valid())
+                        {
+                            break;
+                        }
+                        AddMembers(Def, false);
+                        const auto* Layout = Session.layoutTable().findNominalInfo(Type);
+                        if (Layout == nullptr || Layout->DirectBaseType == Type)
+                        {
+                            break;
+                        }
+                        Type = Layout->DirectBaseType;
+                    }
+                    for (const auto ExtDef : Session.extendRegistry().loadedVisibleExtensionsFor(Lookup.FromModule, std::nullopt))
+                    {
+                        const auto* Ext = Session.findValidatedExtend(ExtDef);
+                        if (Ext != nullptr && Ext->ConcreteTargetType == Lookup.ReceiverType)
+                        {
+                            AddMembers(ExtDef, true);
+                        }
+                    }
+                }
+
+                bool Matched = false;
+
+            private:
+                const std::string& Path;
+                std::size_t Offset;
+                CompletionCollector& Out;
+        };
+
+        // Check only a private copy of the active package. A missing name may prevent parsing
+        // altogether, and a partial name may fail checking before a snapshot can be published.
+        std::expected<void, QueryCancelStatus> completeMember(const ResolvedFileContext& Ctx, MemberCompletionSite Site, CompletionCollector& Out, CancellationToken Cancel)
+        {
+            using frontend::tokenizer::TokenKind;
+            const auto& Info = *Ctx.Info;
+            const auto& Tokens = Info.RawTokens;
+            const auto& Dot = Tokens[Site.DotIndex];
+            const auto Offset = Dot.Span.getBegin().getByteOffset();
+            if (std::ranges::any_of(Info.InactiveRanges, [&](const auto& Range)
+                                    {
+                                        return spanContains(Range, Offset);
+                                    }))
+            {
+                return {};
+            }
+            MemberCompletionObserver Observer(Ctx.Key, Offset, Out);
+            if (Ctx.Snapshot != nullptr)
+            {
+                for (const auto& Lookup : Ctx.Entry->MemberLookups)
+                {
+                    Observer.collect(Ctx.Snapshot->session(), Lookup, false);
+                }
+                if (Observer.Matched)
+                {
+                    return {};
+                }
+            }
+            auto Request = Ctx.Entry->CheckRequest;
+            Request.Target = &Ctx.Entry->OwnedTarget;
+            Request.Cancel = Cancel;
+            Request.MemberObserver = &Observer;
+            for (auto& Source : Request.Node.SourceFiles)
+            {
+                if (VirtualFileSystem::normalizePath(core::pathToUtf8(Source.PhysicalPath).value_or("")) != Ctx.Key)
+                {
+                    continue;
+                }
+                const auto& Last = Tokens[Site.AfterName - 1];
+                const auto End = Last.Span.getEnd().getByteOffset();
+                const auto Next = Site.AfterName < Tokens.size() ? Tokens[Site.AfterName].Kind : TokenKind::EndOfFile;
+                std::string Text = *Info.Doc.Utf8Text;
+                // Keep valid names in qualified paths. A partial name such as "is" in
+                // "isOpen" needs a suffix so the parser treats it as an identifier.
+                std::string Insert = Last.Kind == TokenKind::Identifier ? "" : "inkCompletion";
+                const bool NextLine = Next != TokenKind::EndOfFile && Text.find('\n', End) < Tokens[Site.AfterName].Span.getBegin().getByteOffset();
+                if (Next == TokenKind::EndOfFile || Next == TokenKind::RBrace || (NextLine && Next != TokenKind::Semicolon && Next != TokenKind::Dot && Next != TokenKind::LParen))
+                {
+                    Insert += ';';
+                }
+                if (Next == TokenKind::EndOfFile)
+                {
+                    const auto Braces = std::ranges::count(Tokens, TokenKind::LBrace, &frontend::tokenizer::Token::Kind) - std::ranges::count(Tokens, TokenKind::RBrace, &frontend::tokenizer::Token::Kind);
+                    if (Braces > 0)
+                    {
+                        Insert.append(static_cast<std::size_t>(Braces), '}');
+                    }
+                }
+                Text.insert(End, Insert);
+                Source.InMemoryContent = std::move(Text);
+                // A partial name may remain unresolved. Keep only the observed candidates.
+                const auto Trial = workspace::WorkspaceChecker::checkPackage(Request);
+                if (Trial.Cancelled || Cancel.isCancelled())
+                {
+                    return std::unexpected(QueryCancelStatus::Cancelled);
+                }
+                break;
+            }
+            return {};
         }
 
         std::optional<FileLocation> resolveOriginDeclLocation(const workspace::CheckedPackage& Pkg, hir::DefId Def)
@@ -1335,62 +1587,25 @@ namespace ink::toolchain::ide
         {
             return std::unexpected(QueryCancelStatus::Cancelled);
         }
-        std::vector<CompletionCandidate> Out;
+        CompletionCollector Out;
         const auto Ctx = lookupFileContext(Data.get(), Pos.CanonicalPath);
-        if (Ctx.Info == nullptr || Ctx.Snapshot == nullptr)
+        if (Ctx.Info == nullptr || Ctx.Entry == nullptr || Ctx.Info->Doc.Utf8Text == nullptr)
         {
-            return Out;
+            return std::move(Out.Items);
         }
-        const auto& Pkg = *Ctx.Snapshot;
-        const auto& Session = Pkg.session();
-        const auto& Info = *Ctx.Info;
-
-        // Detect member/dot completion (`receiver.` or `module.`).
-        std::optional<std::string> DotReceiver;
-        if (Info.Doc.Utf8Text != nullptr)
+        if (const auto Site = findMemberCompletionSite(*Ctx.Info, Pos.ByteOffset))
         {
-            const std::string& Text = *Info.Doc.Utf8Text;
-            for (std::size_t I = 0U; I < Info.RawTokens.size(); ++I)
+            if (const auto Result = completeMember(Ctx, *Site, Out, Cancel); !Result)
             {
-                const auto& Tok = Info.RawTokens[I];
-                if (Tok.Kind == frontend::tokenizer::TokenKind::Dot && Tok.Span.getEnd().getByteOffset() <= Pos.ByteOffset)
-                {
-                    // Check if Pos is right after this dot (or on the identifier immediately after it).
-                    const bool Immediate = (Pos.ByteOffset == Tok.Span.getEnd().getByteOffset()) || (I + 1U < Info.RawTokens.size() && Info.RawTokens[I + 1U].Kind == frontend::tokenizer::TokenKind::Identifier && spanContains(Info.RawTokens[I + 1U].Span, Pos.ByteOffset));
-                    if (Immediate && I >= 1U && Info.RawTokens[I - 1U].Kind == frontend::tokenizer::TokenKind::Identifier)
-                    {
-                        const auto RSpan = Info.RawTokens[I - 1U].Span;
-                        if (RSpan.getEnd().getByteOffset() <= Text.size())
-                        {
-                            DotReceiver = Text.substr(RSpan.getBegin().getByteOffset(), RSpan.getEnd().getByteOffset() - RSpan.getBegin().getByteOffset());
-                        }
-                    }
-                }
+                return std::unexpected(Result.error());
             }
+            return std::move(Out.Items);
         }
-
-        std::unordered_set<std::string> SeenLabels;
-        auto AddDecl = [&](const sema::SemDeclHeader& Hdr, bool FromExtend)
+        if (Ctx.Snapshot == nullptr)
         {
-            if (Hdr.Name == core::NAME_None || Hdr.IsSynthesized)
-            {
-                return;
-            }
-            const std::string Label(core::NamePool::instance().text(Hdr.Name));
-            if (Label.empty() || !SeenLabels.insert(Label).second)
-            {
-                return;
-            }
-            CompletionCandidate Cand;
-            Cand.ItemKind = toCompletionKind(Hdr.Kind);
-            Cand.Label = Label;
-            Cand.Detail = renderDeclSignature(Session, Hdr);
-            Cand.InsertText = Label;
-            Cand.IsFromExtend = FromExtend;
-            Cand.IsComptimeOnly = Hdr.IsComptime;
-            Cand.IsDeprecated = (Hdr.DecodedAttrs != nullptr && Hdr.DecodedAttrs->IsDeprecated);
-            Out.push_back(std::move(Cand));
-        };
+            return std::move(Out.Items);
+        }
+        const auto& Session = Ctx.Snapshot->session();
 
         // Find current source module.
         sema::ModuleId CurModId;
@@ -1405,103 +1620,6 @@ namespace ink::toolchain::ide
                     break;
                 }
             }
-        }
-
-        if (DotReceiver.has_value())
-        {
-            // Member or module completion: check module path match first, then receiver type members & visible extends!
-            for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
-            {
-                const sema::ModuleId ModId{static_cast<std::uint32_t>(M)};
-                const auto* Mod = Session.getModule(ModId);
-                if (Mod == nullptr)
-                {
-                    continue;
-                }
-                const std::string_view ModPath = Mod->canonicalPath();
-                if (ModPath == *DotReceiver || (ModPath.size() > DotReceiver->size() && ModPath.ends_with(*DotReceiver) && ModPath[ModPath.size() - DotReceiver->size() - 1U] == '.'))
-                {
-                    for (const auto& Hdr : Session.declHeadersInModule(ModId))
-                    {
-                        if (Hdr.Visibility == frontend::ast::VisibilityKind::Public || ModId == CurModId)
-                        {
-                            AddDecl(Hdr, false);
-                        }
-                    }
-                }
-            }
-
-            // Receiver variable / type member & extend methods!
-            hir::TypeId ReceiverType;
-            const core::Name RecvName = core::NamePool::instance().intern(*DotReceiver);
-            // Check local slots in enclosing function.
-            if (const hir::HirFuncBody* Body = findEnclosingFunction(Pkg, {}, Pos.ByteOffset); Body != nullptr)
-            {
-                for (const auto& Slot : Body->LocalSlots)
-                {
-                    if (Slot.Name == RecvName)
-                    {
-                        ReceiverType = Slot.Type;
-                        break;
-                    }
-                }
-            }
-            if (!ReceiverType.valid())
-            {
-                for (std::size_t M = 0U; M < Session.moduleCount(); ++M)
-                {
-                    for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{static_cast<std::uint32_t>(M)}))
-                    {
-                        if (Hdr.Name == RecvName)
-                        {
-                            if (const auto Nom = Session.typeTable().findNominal(Hdr.Def); Nom.has_value())
-                            {
-                                ReceiverType = *Nom;
-                                break;
-                            }
-                            if (const auto* Var = Session.findVarDetail(Hdr.Def); Var != nullptr)
-                            {
-                                ReceiverType = Var->Type;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if (ReceiverType.valid())
-            {
-                const auto& TypeInfo = Session.typeTable().get(ReceiverType);
-                if (TypeInfo.NominalDef.valid())
-                {
-                    for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{TypeInfo.NominalDef.ModuleIndex}))
-                    {
-                        if (Hdr.OwnerDef == TypeInfo.NominalDef)
-                        {
-                            AddDecl(Hdr, false);
-                        }
-                    }
-                }
-                // Visible `extend` blocks for ReceiverType!
-                if (CurModId.valid())
-                {
-                    for (const hir::DefId ExtDef : Session.extendRegistry().loadedVisibleExtensionsFor(CurModId, std::nullopt))
-                    {
-                        const auto* ValExt = Session.findValidatedExtend(ExtDef);
-                        if (ValExt == nullptr || ValExt->ConcreteTargetType != ReceiverType)
-                        {
-                            continue;
-                        }
-                        for (const auto& Hdr : Session.declHeadersInModule(sema::ModuleId{ExtDef.ModuleIndex}))
-                        {
-                            if (Hdr.OwnerDef == ExtDef)
-                            {
-                                AddDecl(Hdr, true);
-                            }
-                        }
-                    }
-                }
-            }
-            return Out;
         }
 
         // Unqualified completion: lexical scopes, module declarations, imported namespaces, and keywords.
@@ -1524,7 +1642,7 @@ namespace ink::toolchain::ide
                     {
                         if (const auto* Hdr = Session.findLoadedDeclHeader(Entry.Def); Hdr != nullptr)
                         {
-                            AddDecl(*Hdr, false);
+                            Out.add(Session, *Hdr);
                         }
                     }
                 }
@@ -1538,12 +1656,12 @@ namespace ink::toolchain::ide
         };
         for (const std::string_view Kw : AllKeywords)
         {
-            if (SeenLabels.insert(std::string(Kw)).second)
+            if (Out.SeenLabels.insert(std::string(Kw)).second)
             {
-                Out.push_back(CompletionCandidate{CompletionCandidate::Kind::Keyword, std::string(Kw), "keyword", std::string(Kw), false, false, false});
+                Out.Items.push_back(CompletionCandidate{CompletionCandidate::Kind::Keyword, std::string(Kw), "keyword", std::string(Kw), false, false, false});
             }
         }
-        return Out;
+        return std::move(Out.Items);
     }
 
     std::expected<std::optional<SignatureHelpResult>, QueryCancelStatus> AnalysisSnapshot::signatureHelp(const FilePosition& Pos, CancellationToken Cancel) const

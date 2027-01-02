@@ -339,6 +339,30 @@ namespace ink::toolchain::lsp::test
         }
     } // namespace
 
+    // A completion request immediately after File. returns a marked static method and excludes instance methods.
+    TEST(LspClientTest, IncompleteTypeAccessMarksStaticMemberCompletions)
+    {
+        ide::VirtualFileSystem Vfs;
+        ide::AnalysisHost Host(Vfs);
+        auto Transport = std::make_unique<MemoryJsonRpcTransport>();
+        auto* Frames = Transport.get();
+        Frames->pushIncoming(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        Frames->pushIncoming(R"({"jsonrpc":"2.0","method":"initialized","params":{}})");
+        Frames->pushIncoming(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///member_completion.ink","languageId":"ink","version":1,"text":"public struct File { public static func open() -> i32 { return 1; } public func read(&const self) -> i32 { return 2; } }\npublic func run() -> void {\n    File.;\n}\n"}}})");
+        Frames->pushIncoming(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///member_completion.ink"},"position":{"line":2,"character":9},"context":{"triggerKind":2,"triggerCharacter":"."}}})");
+        Frames->pushIncoming(R"({"jsonrpc":"2.0","id":3,"method":"shutdown","params":null})");
+        Frames->pushIncoming(R"({"jsonrpc":"2.0","method":"exit"})");
+
+        LspServer Server(std::move(Transport), Host, Vfs);
+        ASSERT_EQ(Server.run(), 0);
+        const auto Out = Frames->takeOutgoing();
+        const auto* Response = findResponseById(Out, R"("id":2)");
+        ASSERT_NE(Response, nullptr);
+        EXPECT_TRUE(Response->contains(R"("label":"open")")) << *Response;
+        EXPECT_TRUE(Response->contains(R"("data":{"inkMemberCompletion":true)")) << *Response;
+        EXPECT_FALSE(Response->contains(R"("label":"read")")) << *Response;
+    }
+
     // Verify LSP Phase 4 navigation and structure endpoints: capability advertisement, hierarchical and flat documentSymbol, workspace/symbol query filtering, foldingRange (comment/region), documentHighlight (read/write), selectionRange nested chains, and typeDefinition.
     TEST(LspClientTest, DocumentSymbolWorkspaceSymbolFoldingHighlightAndSelectionRange)
     {

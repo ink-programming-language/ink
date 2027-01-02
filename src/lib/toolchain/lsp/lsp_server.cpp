@@ -2470,9 +2470,13 @@ namespace ink::toolchain::lsp
             {
                 IObj["tags"] = JsonValue{JsonArray{JsonValue{static_cast<std::int64_t>(1)}}};
             }
-            if (C.IsFromExtend || C.IsComptimeOnly)
+            if (C.IsMemberCompletion || C.IsFromExtend || C.IsComptimeOnly)
             {
                 JsonObject Data;
+                if (C.IsMemberCompletion)
+                {
+                    Data["inkMemberCompletion"] = JsonValue{true};
+                }
                 Data["isFromExtend"] = JsonValue{C.IsFromExtend};
                 Data["isComptimeOnly"] = JsonValue{C.IsComptimeOnly};
                 IObj["data"] = JsonValue{std::move(Data)};

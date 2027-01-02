@@ -1064,6 +1064,10 @@ namespace ink::sema
             {
                 return std::nullopt;
             }
+            if (MemberObserver && !Session.diagEmitter().inSfinaeTrap())
+            {
+                MemberObserver->onMemberLookup(Session, {Active->Source, Expr.OpSpan.getBegin(), Active->OwnerModule, Owner, true});
+            }
             core::Name Name = Expr.Member.isIdentifier() ? Expr.Member.identifier() : core::NAME_None;
             if (Expr.Member.isDynamicIdent() && Expr.Member.dynamicIdent() != nullptr)
             {
@@ -1382,6 +1386,10 @@ namespace ink::sema
                 const core::Name BlockedName = Qual->FailedSegmentIndex < PathSegs->size() ? (*PathSegs)[Qual->FailedSegmentIndex] : PathSegs->back();
                 Session.queryEngine().recordExpansionWait(Qual->PendingProducers, CurrentScope, BlockedName, {}, Active->Source, Expr.getSourceRange(), Qual->TargetModule);
                 return Err;
+            }
+            if (MemberObserver && Qual->TargetModule && Qual->FailedSegmentIndex + 1U == PathSegs->size() && !Session.diagEmitter().inSfinaeTrap())
+            {
+                MemberObserver->onMemberLookup(Session, {.Source = Active->Source, .Operator = Expr.OpSpan.getBegin(), .FromModule = Active->OwnerModule, .Namespace = *Qual->TargetModule});
             }
             INK_RETURN_IF(diagnoseQualifiedLookupFailure(Session, *Qual, *PathSegs, Active->Source, Expr.getSourceRange()), Err);
             if (Qual->Kind == LookupOutcomeKind::Decls && !Qual->Decls.empty())

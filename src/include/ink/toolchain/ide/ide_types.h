@@ -86,6 +86,7 @@ namespace ink::toolchain::ide
             bool IsFromExtend = false;
             bool IsComptimeOnly = false;
             bool IsDeprecated = false;
+            bool IsMemberCompletion = false;
     };
 
     struct SignatureCandidate

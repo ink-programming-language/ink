@@ -55,11 +55,27 @@ namespace ink::sema
 
     struct DirectCallPlan;
 
+    struct MemberLookup
+    {
+            core::SourceId Source;
+            core::SourceLocation Operator;
+            ModuleId FromModule;
+            hir::TypeId ReceiverType = {};
+            bool IsType = false;
+            ModuleId Namespace = {};
+    };
+
     class MemberBindingObserver
     {
         public:
             virtual ~MemberBindingObserver() = default;
-            virtual void onCommittedAccess(const SemaSession& Session, core::SourceId Source, const frontend::ast::MemberAccessExpr& Access, core::Name ResolvedName, const hir::MonomorphKey* HostInstance, const CheckedExprResult& Base, const CheckedExprResult& Receiver, std::optional<hir::DefId> TargetDef, const DirectCallPlan* Call, std::optional<hir::HirIntrinsicKind> Intrinsic) = 0;
+            // The receiver can resolve even when the member name is incomplete.
+            virtual void onMemberLookup(const SemaSession&, const MemberLookup&)
+            {
+            }
+            virtual void onCommittedAccess(const SemaSession&, core::SourceId, const frontend::ast::MemberAccessExpr&, core::Name, const hir::MonomorphKey*, const CheckedExprResult&, const CheckedExprResult&, std::optional<hir::DefId>, const DirectCallPlan*, std::optional<hir::HirIntrinsicKind>)
+            {
+            }
     };
 
     struct ArgumentPlan

@@ -1,3 +1,4 @@
+#include "../process.h"
 #include "ink/core/diagnostic/diagnostic.h"
 #include "ink/core/diagnostic/diagnostic_formatter.h"
 #include "ink/toolchain/ide/analysis_host.h"
@@ -8,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -206,6 +209,86 @@ namespace ink::toolchain::ide::test
         EXPECT_TRUE(Host.isCurrent(Host.snapshot()));
 
         fs::remove_all(TmpDir, Ec);
+    }
+
+    // Complete an imported type or a borrowed instance in a broken overlay without discarding its diagnostics.
+    TEST(IdeClientTest, CompletesIncompleteImportedStaticMembers)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const auto Main = Temp.path() / "src/mod.ink";
+        writeText(Temp.path() / "ink.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nkind = \"bin\"\nno-core = true\n");
+        writeText(Temp.path() / "src/fs.ink", R"INK(
+public struct File {
+    private var handle: i32;
+    public static func open() -> i32 { return 1; }
+    public static func create() -> i32 { return 2; }
+    public static func fromRawHandle() -> i32 { return 3; }
+    private static func hidden() -> i32 { return 3; }
+    public func read(&const self) -> i32 { return self.handle; }
+}
+)INK");
+        const std::string Aliased = "import demo.fs as fs;\nstruct File { public static func unrelated() -> i32 { return 0; } }\npublic func main() -> i32 { var f = fs.File.";
+        writeText(Main, Aliased + "; return 0; }");
+        workspace::BuildPlanOptions Plan;
+        Plan.CheckOnly = true;
+        auto Graph = workspace::WorkspaceResolver::resolve(utf8Str(Temp.path()), Plan);
+        ASSERT_TRUE(Graph.has_value()) << core::formatDiagnosticMessage(Graph.error()).Message;
+
+        VirtualFileSystem Vfs;
+        AnalysisHost Host(Vfs);
+        Host.configureWorkspace(std::move(*Graph), Plan, false);
+        const auto Path = VirtualFileSystem::normalizePath(utf8Str(Main));
+        const std::array Changed{Path};
+        const core::CancellationToken NoCancel;
+        std::int64_t Version = 0;
+        const auto Check = [&](const std::string& Prefix, const std::string& Suffix, bool Instance, bool Incomplete = true)
+        {
+            SCOPED_TRACE(Prefix + "|" + Suffix);
+            Vfs.setOverlay(Path, ++Version, Prefix + Suffix);
+            Host.applyFileChanges(Changed);
+            const auto Snap = Host.snapshot();
+            const auto Items = Snap.completions({Path, static_cast<std::uint32_t>(Prefix.size())}, NoCancel);
+            ASSERT_TRUE(Items.has_value());
+            EXPECT_TRUE(std::ranges::all_of(*Items, &CompletionCandidate::IsMemberCompletion));
+            EXPECT_EQ(std::ranges::contains(*Items, "open", &CompletionCandidate::Label), !Instance);
+            EXPECT_EQ(std::ranges::contains(*Items, "fromRawHandle", &CompletionCandidate::Label), !Instance);
+            if (Prefix.ends_with('.'))
+            {
+                EXPECT_EQ(std::ranges::contains(*Items, "create", &CompletionCandidate::Label), !Instance);
+            }
+            EXPECT_EQ(std::ranges::contains(*Items, "read", &CompletionCandidate::Label), Instance);
+            EXPECT_FALSE(std::ranges::contains(*Items, "hidden", &CompletionCandidate::Label));
+            EXPECT_FALSE(std::ranges::contains(*Items, "handle", &CompletionCandidate::Label));
+            EXPECT_FALSE(std::ranges::contains(*Items, "unrelated", &CompletionCandidate::Label));
+            const auto Diags = Snap.diagnostics(Path, NoCancel);
+            ASSERT_TRUE(Diags.has_value());
+            EXPECT_EQ(std::ranges::any_of(*Diags, [](const core::Diagnostic& Diag)
+                                          {
+                                              return Diag.effectiveSeverity() == core::DiagnosticSeverity::Error;
+                                          }),
+                      Incomplete);
+        };
+        Check(Aliased, "; return 0; }", false);
+        Check(Aliased, "\nreturn 0; }", false);
+        Check(Aliased, "", false);
+        Check(Aliased + "op", "; return 0; }", false);
+        Check(Aliased + "from", "; return 0; }", false);
+        Check("from demo.fs import File;\npublic func main() -> i32 { var f = File.", "; return 0; }", false);
+        Check("from demo.fs import File;\npublic func use(file: &File) -> void { file.", "; }\npublic func main() -> i32 { return 0; }", true);
+        Check(Aliased, "open(); return f; }", false, false);
+
+        const std::string Module = "import demo.fs as disk;\npublic func main() -> i32 { disk.";
+        for (const auto* Suffix : {" }", "File.open(); return 0; }"})
+        {
+            Vfs.setOverlay(Path, ++Version, Module + Suffix);
+            Host.applyFileChanges(Changed);
+            const auto Items = Host.snapshot().completions({Path, static_cast<std::uint32_t>(Module.size())}, NoCancel);
+            ASSERT_TRUE(Items.has_value());
+            ASSERT_EQ(Items->size(), 1U);
+            EXPECT_EQ(Items->front().Label, "File");
+            EXPECT_TRUE(Items->front().IsMemberCompletion);
+        }
     }
 
     // Verify multi-package workspace incremental invalidation, cross-package gotoDefinition, findReferences, rename, and missing-import codeActions.

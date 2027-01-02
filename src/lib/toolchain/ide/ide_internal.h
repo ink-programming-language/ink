@@ -9,6 +9,7 @@
 #include "ink/frontend/parser/parser.h"
 #include "ink/frontend/preprocessor/preprocessor.h"
 #include "ink/frontend/tokenizer/tokenizer.h"
+#include "ink/sema/check/overload_resolver.h"
 #include "ink/toolchain/docgen/doc_builder.h"
 #include "ink/toolchain/ide/analysis_host.h"
 #include "ink/toolchain/ide/analysis_snapshot.h"
@@ -45,6 +46,7 @@ namespace ink::toolchain::ide
             target::TargetContext OwnedTarget = target::TargetContext::native();
             workspace::PackageCheckRequest CheckRequest;
             workspace::PackageCheckOutcome Outcome;
+            std::vector<sema::MemberLookup> MemberLookups;
             std::vector<ResourceObservation> ResourceObservations;
             std::vector<std::string> OwnedCanonicalPaths;
     };

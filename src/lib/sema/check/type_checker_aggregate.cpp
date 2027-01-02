@@ -589,6 +589,10 @@ namespace ink::sema
             }
         }
 
+        if (MemberObserver && !Session.diagEmitter().inSfinaeTrap())
+        {
+            MemberObserver->onMemberLookup(Session, {Active->Source, Expr.OpSpan.getBegin(), Active->OwnerModule, Base.Type});
+        }
         if (IsSuper && (Text == protocolName(ProtocolMethod::Construct) || Text == protocolName(ProtocolMethod::Init) || Text == protocolName(ProtocolMethod::Deinit)))
         {
             return errorExpr<core::DiagnosticKind::SemaInvalidSuperOrNewDeleteUse>(Expr.Member.Span, Text, "super", "lifecycle method cannot be called via 'super'");
