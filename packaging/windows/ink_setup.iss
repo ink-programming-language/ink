@@ -1,9 +1,9 @@
 ; Ink Toolchain Windows Installer (Inno Setup 6)
 ; Invoked via:
-;   ISCC.exe /DInkVersion=0.0.2 /DInkTriple=x86_64-pc-windows-msvc /DSourceDir=... /DOutputDir=... /DOutputBaseFilename=... packaging\windows\ink_setup.iss
+;   ISCC.exe /DInkVersion=0.0.3 /DInkTriple=x86_64-pc-windows-msvc /DSourceDir=... /DOutputDir=... /DOutputBaseFilename=... packaging\windows\ink_setup.iss
 
 #ifndef InkVersion
-  #define InkVersion "0.0.2"
+  #define InkVersion "0.0.3"
 #endif
 #ifndef InkTriple
   #define InkTriple "x86_64-pc-windows-msvc"

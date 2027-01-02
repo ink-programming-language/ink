@@ -27,7 +27,7 @@ Usage:
   ./scripts/install-from-source.sh [OPTIONS]
 
 Options:
-  --version <VER>         Toolchain version label (default: read from config.def, e.g. 0.0.2)
+  --version <VER>         Toolchain version label (default: read from config.def, e.g. 0.0.3)
   --prefix <DIR>          Custom install directory (default: $INK_HOME/toolchains/<ver>-<triple>)
   --ink-home <DIR>        Override INK_HOME directory (default: $INK_HOME or $HOME/.ink)
   --build-dir <DIR>       CMake build directory (default: <repo>/build-install)
@@ -82,7 +82,7 @@ detect_default_version() {
             return
         fi
     fi
-    printf '0.0.2\n'
+    printf '0.0.3\n'
 }
 
 detect_cpus() {

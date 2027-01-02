@@ -32,7 +32,7 @@ Usage:
   .\scripts\install-from-source.ps1 [OPTIONS]
 
 Options:
-  -Version <VER>         Toolchain version label (default: read from config.def, e.g. 0.0.2)
+  -Version <VER>         Toolchain version label (default: read from config.def, e.g. 0.0.3)
   -Prefix <DIR>          Custom install directory (default: %INK_HOME%\toolchains\<ver>-<triple>)
   -InkHome <DIR>         Override INK_HOME directory (default: %INK_HOME% or %USERPROFILE%\.ink)
   -BuildDir <DIR>        CMake build directory (default: <repo>\build-install)
@@ -67,7 +67,7 @@ function Get-DefaultInkVersion {
             return $Matches[1]
         }
     }
-    return "0.0.2"
+    return "0.0.3"
 }
 
 function Normalize-PathEntry {

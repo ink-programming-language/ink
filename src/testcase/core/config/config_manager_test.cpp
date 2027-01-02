@@ -13,8 +13,8 @@
 namespace ink::core::test
 {
     static_assert(std::string_view(ConfigManager::environmentName<ConfigKind::InkVersion>()) == "INK_VERSION");
-    static_assert(ConfigManager::defaultValue<ConfigKind::InkVersion>() == "0.0.2");
-    static_assert(DefaultInkVersion == Version(0, 0, 2));
+    static_assert(ConfigManager::defaultValue<ConfigKind::InkVersion>() == "0.0.3");
+    static_assert(DefaultInkVersion == Version(0, 0, 3));
     static_assert(FrontendConfigLimits{0U, 0U}.clamped().PreprocessorMaxNestingDepth == 1U);
     static_assert(FrontendConfigLimits{0U, 0U}.clamped().ParserMaxRecursionDepth == 1U);
 
@@ -35,7 +35,7 @@ namespace ink::core::test
     {
         ScopedEnvironmentVariable Environment(ConfigManager::environmentName<ConfigKind::InkVersion>());
         ASSERT_TRUE(Environment.set(nullptr));
-        EXPECT_EQ(ConfigManager::defaultValue(ConfigKind::InkVersion), "0.0.2");
+        EXPECT_EQ(ConfigManager::defaultValue(ConfigKind::InkVersion), "0.0.3");
         EXPECT_FALSE(ConfigManager::captureEnvironmentValue(ConfigKind::InkVersion).has_value());
 
         ASSERT_TRUE(Environment.set("2.3.4"));
@@ -53,7 +53,7 @@ namespace ink::core::test
         ASSERT_TRUE(Defaults.has_value());
         EXPECT_EQ(Defaults->InkVersion, DefaultInkVersion);
         EXPECT_EQ(Defaults->Inputs.InkVersion.Source, ConfigValueSource::Default);
-        EXPECT_EQ(Defaults->Inputs.InkVersion.RawValue, "0.0.2");
+        EXPECT_EQ(Defaults->Inputs.InkVersion.RawValue, "0.0.3");
 
         // Boundary versions from the environment snapshot are parsed cleanly.
         constexpr auto Maximum = std::numeric_limits<std::uint32_t>::max();
