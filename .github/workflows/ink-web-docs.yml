@@ -1,0 +1,32 @@
+name: Rebuild Ink website documentation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+
+permissions: {}
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Trigger the ink-web Cloudflare Pages build
+        env:
+          INK_WEB_DEPLOY_HOOK: ${{ secrets.INK_WEB_DEPLOY_HOOK }}
+        shell: bash
+        run: |
+          if [[ -z "$INK_WEB_DEPLOY_HOOK" ]]; then
+            echo "::notice::INK_WEB_DEPLOY_HOOK is unset. Skipping the website build."
+            exit 0
+          fi
+
+          status=$(curl --silent --show-error --proto '=https' --max-time 30 \
+            --request POST --output /dev/null --write-out '%{response_code}' \
+            --url "$INK_WEB_DEPLOY_HOOK")
+          if [[ "$status" != 2?? ]]; then
+            echo "::error::Cloudflare Pages deploy hook returned HTTP $status."
+            exit 1
+          fi
