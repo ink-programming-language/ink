@@ -128,11 +128,6 @@ install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION "${CMAKE_INSTALL_DATAD
 ink_check_frontend_library_dependencies()
 ink_check_phase1_library_dependencies()
 
-option(INK_BUILD_BENCHMARKS "Build the native comparison benchmarks" OFF)
-if(INK_BUILD_BENCHMARKS)
-    add_subdirectory(benchmark)
-endif()
-
 if(BUILD_TESTING)
     set(INSTALL_GTEST OFF CACHE BOOL "Disable GoogleTest installation" FORCE)
     set(BUILD_GMOCK ON CACHE BOOL "Build GoogleMock with GoogleTest" FORCE)
