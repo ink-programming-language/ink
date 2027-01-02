@@ -267,6 +267,59 @@ namespace ink::sema
         return true;
     }
 
+    bool TypeKeyEncoder::prepareInstantiatedStableDeclKeys(ModuleId Module, const hir::MonomorphKey* HostInstanceKey)
+    {
+        INK_RETURN_IF(!Module.valid() || HostInstanceKey == nullptr, false);
+        std::map<std::vector<std::uint8_t>, std::vector<const SemDeclHeader*>> Groups;
+        for (const SemDeclHeader& Header : Session.declHeadersInModule(Module))
+        {
+            if (Header.Origin.HostInstanceKey != HostInstanceKey)
+            {
+                continue;
+            }
+            if (Header.Kind == SemDeclKind::Module || Header.Kind == SemDeclKind::LocalVar || Header.Kind == SemDeclKind::Param || Header.Kind == SemDeclKind::TemplateParam || Header.Kind == SemDeclKind::BuiltinIntrinsic)
+            {
+                continue;
+            }
+            const bool HasKeywordOrigin = Header.Origin.KeywordTokenOrdinal != frontend::tokenizer::Token::InvalidPrePruneOrdinal;
+            if (Header.Kind != SemDeclKind::Function && Header.Kind != SemDeclKind::GlobalVar && Header.Kind != SemDeclKind::StaticField && Header.AstDecl == nullptr && !Header.IsSynthesized && !HasKeywordOrigin)
+            {
+                continue;
+            }
+            auto Prefix = encodeDeclPrefix(Header.Def);
+            INK_RETURN_IF(Prefix.empty(), false);
+            Groups[std::move(Prefix)].push_back(&Header);
+        }
+
+        for (auto& [GroupKey, Group] : Groups)
+        {
+            static_cast<void>(GroupKey);
+            const bool NeedsOrdinal = std::ranges::any_of(Group, [&](const SemDeclHeader* Header)
+                                                          {
+                                                              return Header->StableDeclOrdinal == SemDeclHeader::InvalidStableDeclOrdinal && (MutableSession != nullptr || !LocalStableOrdinals.contains(Header->Def.packed()));
+                                                          });
+            if (!NeedsOrdinal)
+            {
+                continue;
+            }
+            std::ranges::sort(Group, {}, &SemDeclHeader::ExpandedOrder);
+            for (std::size_t Index = 0; Index < Group.size(); ++Index)
+            {
+                INK_RETURN_IF(Index != 0U && Group[Index - 1U]->ExpandedOrder == Group[Index]->ExpandedOrder, false);
+                const auto Ordinal = static_cast<std::uint32_t>(Index);
+                if (MutableSession != nullptr)
+                {
+                    MutableSession->getMutableDeclHeader(Group[Index]->Def)->StableDeclOrdinal = Ordinal;
+                }
+                else
+                {
+                    LocalStableOrdinals[Group[Index]->Def.packed()] = Ordinal;
+                }
+            }
+        }
+        return true;
+    }
+
     std::vector<std::uint8_t> TypeKeyEncoder::encodeDeclPrefix(hir::DefId DeclDef) const
     {
         const SemDeclHeader* Header = Session.findLoadedDeclHeader(DeclDef);

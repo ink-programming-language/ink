@@ -345,6 +345,11 @@ namespace ink::sema
             void setOnDemandTemplateSkeletonBuilder(std::function<const TemplateSkeleton*(hir::DefId)> Builder);
             void setOnDemandNominalInstantiator(std::function<void(hir::TypeId, core::SourceId, core::SourceRange)> Instantiator);
             void ensureNominalInstanceHydrated(hir::TypeId Type, core::SourceId UseSource, core::SourceRange UseSpan);
+            using OnDemandHostInstanceResolver = std::function<std::optional<hir::DefId>(hir::DefId, const hir::MonomorphKey*, ModuleId, std::span<const std::uint8_t>)>;
+            void setOnDemandHostInstanceResolver(OnDemandHostInstanceResolver Resolver);
+            std::optional<hir::DefId> resolveInstantiatedMemberByStableKey(hir::DefId HostDeclDef, const hir::MonomorphKey* HostInstanceKey, ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey);
+            std::optional<hir::DefId> findInstantiatedDeclByStableKey(ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey) const noexcept;
+            void registerInstantiatedDeclStableKey(ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey, hir::DefId Def);
             void storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton);
             const TemplateSkeleton* findTemplateSkeleton(hir::DefId TemplateDef) const noexcept;
             std::expected<const TemplateSkeleton*, ModuleLoadError> getTemplateSkeleton(hir::DefId TemplateDef);
@@ -465,6 +470,7 @@ namespace ink::sema
             {
                     std::function<const TemplateSkeleton*(hir::DefId)> OnDemandSkeletonBuilder;
                     std::function<void(hir::TypeId, core::SourceId, core::SourceRange)> OnDemandNominalInstantiator;
+                    OnDemandHostInstanceResolver HostInstanceResolver;
                     std::function<const AttributeDef*(hir::DefId)> OnDemandAttributeRegistrar;
                     std::function<const DecoratorDef*(hir::DefId)> OnDemandDecoratorRegistrar;
                     std::function<void(const hir::MonomorphKey*, std::size_t)> PlanInvalidationCallback;
@@ -579,6 +585,7 @@ namespace ink::sema
             std::vector<bool> CompletedFragments;
             std::deque<CodeFragmentRecord> CodeFragments;
             std::unordered_map<hir::TypeId, CachedTypeKey> CachedTypeKeys;
+            std::unordered_map<std::uint32_t, std::unordered_map<std::string, hir::DefId, core::TransparentStringHash, std::equal_to<>>> InstantiatedDeclByStableKey;
             std::unordered_map<hir::DefId, std::vector<DefaultArgRecord>, hir::DefIdHash> CheckedDefaultArgs;
             std::unordered_map<std::uint32_t, std::uint32_t> NextClosureOrderByModule;
             std::unordered_map<std::uint32_t, std::vector<const hir::HirFuncBody*>> ClosureBodiesByModule;

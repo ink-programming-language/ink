@@ -1106,6 +1106,45 @@ namespace ink::sema
         }
     }
 
+    void SemaSession::setOnDemandHostInstanceResolver(OnDemandHostInstanceResolver Resolver)
+    {
+        driverCallbacks().HostInstanceResolver = std::move(Resolver);
+    }
+
+    std::optional<hir::DefId> SemaSession::findInstantiatedDeclByStableKey(ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey) const noexcept
+    {
+        INK_RETURN_IF(!OwnerModule.valid() || StableDeclKey.empty(), std::nullopt);
+        const auto ModIt = InstantiatedDeclByStableKey.find(OwnerModule.Index);
+        INK_RETURN_IF(ModIt == InstantiatedDeclByStableKey.end(), std::nullopt);
+        const std::string_view KeyView(reinterpret_cast<const char*>(StableDeclKey.data()), StableDeclKey.size());
+        const auto KeyIt = ModIt->second.find(KeyView);
+        return KeyIt != ModIt->second.end() ? std::optional<hir::DefId>{KeyIt->second} : std::nullopt;
+    }
+
+    void SemaSession::registerInstantiatedDeclStableKey(ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey, hir::DefId Def)
+    {
+        INK_RETURN_IF(!OwnerModule.valid() || StableDeclKey.empty() || !Def.valid());
+        InstantiatedDeclByStableKey[OwnerModule.Index].emplace(std::string(reinterpret_cast<const char*>(StableDeclKey.data()), StableDeclKey.size()), Def);
+    }
+
+    std::optional<hir::DefId> SemaSession::resolveInstantiatedMemberByStableKey(hir::DefId HostDeclDef, const hir::MonomorphKey* HostInstanceKey, ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey)
+    {
+        if (const auto Existing = findInstantiatedDeclByStableKey(OwnerModule, StableDeclKey))
+        {
+            return Existing;
+        }
+        if (!driverCallbacks().HostInstanceResolver || !HostDeclDef.valid() || HostInstanceKey == nullptr || !OwnerModule.valid() || StableDeclKey.empty())
+        {
+            return std::nullopt;
+        }
+        const auto Resolved = driverCallbacks().HostInstanceResolver(HostDeclDef, HostInstanceKey, OwnerModule, StableDeclKey);
+        if (Resolved && Resolved->valid())
+        {
+            registerInstantiatedDeclStableKey(OwnerModule, StableDeclKey, *Resolved);
+        }
+        return Resolved;
+    }
+
     void SemaSession::storeTemplateSkeleton(hir::DefId TemplateDef, TemplateSkeleton Skeleton)
     {
         TemplateSkeletons[TemplateDef] = std::make_unique<TemplateSkeleton>(std::move(Skeleton));
@@ -1123,7 +1162,9 @@ namespace ink::sema
         {
             return Existing;
         }
-        if (driverCallbacks().OnDemandSkeletonBuilder && getSourceModule(ModuleId{TemplateDef.ModuleIndex}) != nullptr)
+        const SemDeclHeader* Header = findLoadedDeclHeader(TemplateDef);
+        const bool CanBuildOnDemand = getSourceModule(ModuleId{TemplateDef.ModuleIndex}) != nullptr || (Header != nullptr && Header->Origin.HostInstanceKey != nullptr && Header->AstDecl != nullptr);
+        if (driverCallbacks().OnDemandSkeletonBuilder && CanBuildOnDemand)
         {
             if (const TemplateSkeleton* Built = driverCallbacks().OnDemandSkeletonBuilder(TemplateDef))
             {

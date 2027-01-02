@@ -23,6 +23,7 @@
 #include "ink/sema/resolve/module_graph.h"
 #include "ink/sema/resolve/name_resolver.h"
 #include "ink/sema/session/sema_context.h"
+#include "ink/sema/types/type_key_encoder.h"
 #include "wire_codec.h"
 #include "package_store_error.h"
 
@@ -957,7 +958,41 @@ namespace ink::inkmeta
                 }
                 if (OwnerEnt->isLocal() && OwnerEnt->LocalDeclRef.SectionKind == MetaSectionKind::Decls)
                 {
-                    DeclChildrenByOwner[OwnerEnt->LocalDeclRef.RecordIndex].push_back(Ref);
+                    bool IsInstantiatedChild = false;
+                    LocalRef ScopeRef;
+                    std::string KindStr;
+                    LocalRef NameRef;
+                    std::string VisStr;
+                    bool IsStatic = false;
+                    bool IsComptime = false;
+                    bool IsAsync = false;
+                    bool IsGenerator = false;
+                    bool IsTemplate = false;
+                    bool IsOpaqueFfi = false;
+                    bool IsSynthesized = false;
+                    std::uint32_t ExpandedOrder = 0U;
+                    std::uint64_t LintMask = 0ULL;
+                    LocalRef HygieneRef;
+                    LocalRef BodyHygieneRef;
+                    LocalRef OriginRef;
+                    bool HasHostInfo = false;
+                    if (Rec->readLocalRef(ScopeRef) && Rec->readFramedString(KindStr) && Rec->readLocalRef(NameRef) && Rec->readFramedString(VisStr) && Rec->readBool(IsStatic) && Rec->readBool(IsComptime) && Rec->readBool(IsAsync) && Rec->readBool(IsGenerator) && Rec->readBool(IsTemplate) && Rec->readBool(IsOpaqueFfi) && Rec->readBool(IsSynthesized) && Rec->readULEB32(ExpandedOrder) && Rec->readU64LE(LintMask) && Rec->readLocalRef(HygieneRef) && Rec->readLocalRef(BodyHygieneRef) && Rec->readLocalRef(OriginRef) && Rec->readBool(HasHostInfo) && HasHostInfo)
+                    {
+                        LocalRef HostModRef;
+                        if (Rec->readLocalRef(HostModRef))
+                        {
+                            auto HostEnt = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, Ref.SectionKind, Ref.RecordIndex);
+                            LocalRef HostInstRef;
+                            if (HostEnt && Rec->readLocalRef(HostInstRef) && !HostInstRef.isNull())
+                            {
+                                IsInstantiatedChild = true;
+                            }
+                        }
+                    }
+                    if (!IsInstantiatedChild)
+                    {
+                        DeclChildrenByOwner[OwnerEnt->LocalDeclRef.RecordIndex].push_back(Ref);
+                    }
                 }
             }
         }
@@ -1371,7 +1406,169 @@ namespace ink::inkmeta
         }
         if (!ModOpt)
         {
+            std::vector<PackageMetadataStore*> Queue;
+            std::unordered_set<PackageMetadataStore*> Visited;
+            Visited.insert(this);
+            for (PackageMetadataStore* Dep : ResolvedDependencies)
+            {
+                if (Dep != nullptr && Visited.insert(Dep).second)
+                {
+                    Queue.push_back(Dep);
+                }
+            }
+            for (std::size_t Head = 0U; Head < Queue.size() && !ModOpt; ++Head)
+            {
+                PackageMetadataStore* Cur = Queue[Head];
+                if (auto Attached = Cur->attachModulesToSession(Session); !Attached)
+                {
+                    return std::unexpected(std::move(Attached.error()));
+                }
+                ModOpt = Session.findModuleByPath(OwnerModPath);
+                if (ModOpt)
+                {
+                    break;
+                }
+                for (PackageMetadataStore* Next : Cur->ResolvedDependencies)
+                {
+                    if (Next != nullptr && Visited.insert(Next).second)
+                    {
+                        Queue.push_back(Next);
+                    }
+                }
+            }
+        }
+        if (!ModOpt)
+        {
             return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "owner module '" + OwnerModPath + "' of DeclHeader is not attached to session", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+        }
+
+        // Check whether this DeclHeader represents a template-instantiation-expanded declaration carrying InstantiationHostInfo.
+        bool HasInstantiationHost = false;
+        std::optional<WireEntityRef> HostEnt;
+        LocalRef HostInstRef = LocalRef::null();
+        bool HasOwner = false;
+        if (Rec->readBool(HasOwner))
+        {
+            bool OwnerOk = true;
+            if (HasOwner)
+            {
+                auto SkippedOwner = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex);
+                if (!SkippedOwner)
+                {
+                    OwnerOk = false;
+                }
+            }
+            LocalRef ScopeRef;
+            std::string KindStr;
+            LocalRef NameRef;
+            std::string VisStr;
+            bool IsStatic = false;
+            bool IsComptime = false;
+            bool IsAsync = false;
+            bool IsGenerator = false;
+            bool IsTemplate = false;
+            bool IsOpaqueFfi = false;
+            bool IsSynthesized = false;
+            std::uint32_t ExpandedOrder = 0U;
+            std::uint64_t LintMask = 0ULL;
+            LocalRef HygieneRef;
+            LocalRef BodyHygieneRef;
+            LocalRef OriginRef;
+            bool HasHostInfo = false;
+            if (OwnerOk && Rec->readLocalRef(ScopeRef) && Rec->readFramedString(KindStr) && Rec->readLocalRef(NameRef) && Rec->readFramedString(VisStr) && Rec->readBool(IsStatic) && Rec->readBool(IsComptime) && Rec->readBool(IsAsync) && Rec->readBool(IsGenerator) && Rec->readBool(IsTemplate) && Rec->readBool(IsOpaqueFfi) && Rec->readBool(IsSynthesized) && Rec->readULEB32(ExpandedOrder) && Rec->readU64LE(LintMask) && Rec->readLocalRef(HygieneRef) && Rec->readLocalRef(BodyHygieneRef) && Rec->readLocalRef(OriginRef) && Rec->readBool(HasHostInfo) && HasHostInfo)
+            {
+                LocalRef HostModRef;
+                if (!Rec->readLocalRef(HostModRef) || !HostModRef.isWellFormed())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed InstantiationHostInfo", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                }
+                auto ReadHostEnt = wire::readWireEntityRef(*Rec, *Reader, ArtifactPath, Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex);
+                if (!ReadHostEnt || !Rec->readLocalRef(HostInstRef) || !HostInstRef.isWellFormed())
+                {
+                    return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed InstantiationHostInfo tail", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                }
+                if (!HostInstRef.isNull())
+                {
+                    // Validate the remaining DeclHeader fields so malformed records still produce INK-M0002 before rebinding.
+                    const auto DeclKind = wire::parseSemDeclKind(KindStr);
+                    const auto Vis = wire::parseVisibilityWire(VisStr);
+                    if (!ScopeRef.isWellFormed() || !NameRef.isWellFormed() || !HygieneRef.isWellFormed() || !BodyHygieneRef.isWellFormed() || !OriginRef.isWellFormed() || !DeclKind || !Vis)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed DeclHeader with InstantiationHostInfo", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                    }
+                    const bool IsCallableDecl = (*DeclKind == sema::SemDeclKind::Function || *DeclKind == sema::SemDeclKind::Method || *DeclKind == sema::SemDeclKind::ExplicitInterfaceImplMethod || *DeclKind == sema::SemDeclKind::Closure);
+                    if ((IsAsync || IsGenerator) && !IsCallableDecl)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "IsAsync/IsGenerator flag set on non-function declaration", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                    }
+                    if ((LintMask & ~Session.allActiveLintBitsMask()) != 0ULL)
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "unallocated lint mask bits set in DeclHeader", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                    }
+                    std::uint32_t AttrCount = 0U;
+                    if (!Rec->readBoundedCount(AttrCount))
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed AppliedAttrRefs count", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                    }
+                    for (std::uint32_t I = 0U; I < AttrCount; ++I)
+                    {
+                        LocalRef AttrRef;
+                        if (!Rec->readLocalRef(AttrRef) || !AttrRef.isValid())
+                        {
+                            return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "invalid AppliedAttrRef", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                        }
+                    }
+                    LocalRef DetailRef;
+                    LocalRef TemplateRef;
+                    LocalRef SymbolRef;
+                    std::uint64_t ContentVersion = 0ULL;
+                    if (!Rec->readLocalRef(DetailRef) || !DetailRef.isWellFormed() || !Rec->readLocalRef(TemplateRef) || !TemplateRef.isWellFormed() || !Rec->readLocalRef(SymbolRef) || !SymbolRef.isWellFormed() || !Rec->readU64LE(ContentVersion) || !Rec->atEnd())
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed DeclHeader tail", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                    }
+                    if (!sema::TypeKeyEncoder::decodeStableDeclOrdinal(StableKey))
+                    {
+                        return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed StableDeclOrdinal in StableDeclKey", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+                    }
+                    HasInstantiationHost = true;
+                    HostEnt = std::move(*ReadHostEnt);
+                }
+            }
+        }
+
+        if (HasInstantiationHost)
+        {
+            if (const auto Existing = Session.findInstantiatedDeclByStableKey(*ModOpt, StableKey))
+            {
+                LocalDeclToSessionDef.emplace(Ref.LocalDeclRef.RecordIndex, *Existing);
+                SessionDefToStableDeclKey.emplace(Existing->packed(), std::vector<std::uint8_t>(StableKey.begin(), StableKey.end()));
+                return *Existing;
+            }
+            if (!ActiveDeclResolving.insert(Ref.LocalDeclRef.RecordIndex).second)
+            {
+                return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "cyclic InstantiationHostInfo chain in DeclHeader", Ref.LocalDeclRef.SectionKind, Ref.LocalDeclRef.RecordIndex));
+            }
+            std::optional<hir::DefId> Rebound;
+            {
+                const ScopedSetGuard ResolveGuard(ActiveDeclResolving, Ref.LocalDeclRef.RecordIndex);
+                auto HostDef = resolveWireEntityRef(Session, *HostEnt);
+                if (!HostDef)
+                {
+                    return std::unexpected(std::move(HostDef.error()));
+                }
+                auto HostInst = decodeOrGetMonomorphKey(Session, HostInstRef);
+                if (!HostInst)
+                {
+                    return std::unexpected(std::move(HostInst.error()));
+                }
+                Rebound = Session.resolveInstantiatedMemberByStableKey(*HostDef, *HostInst, *ModOpt, StableKey);
+            }
+            if (Rebound && Rebound->valid())
+            {
+                LocalDeclToSessionDef.emplace(Ref.LocalDeclRef.RecordIndex, *Rebound);
+                SessionDefToStableDeclKey.emplace(Rebound->packed(), std::vector<std::uint8_t>(StableKey.begin(), StableKey.end()));
+                return *Rebound;
+            }
         }
 
         sema::SemaSession::MetadataHydrationGuard Guard(Session);
@@ -1386,6 +1583,10 @@ namespace ink::inkmeta
             LocalDeclToSessionDef.erase(Ref.LocalDeclRef.RecordIndex);
             SessionDefToLocalDecl.erase(Def.packed());
             return std::unexpected(std::move(FullHeader.error()));
+        }
+        if (HasInstantiationHost)
+        {
+            Session.registerInstantiatedDeclStableKey(*ModOpt, StableKey, Def);
         }
         return Def;
     }

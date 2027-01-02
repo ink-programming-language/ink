@@ -406,6 +406,17 @@ namespace ink::inkmeta
         }
         if (Instance != nullptr)
         {
+            if (ActiveTypeDecoding.empty())
+            {
+                if (const auto NomTy = Session.typeTable().findNominal(TargetDef, Instance))
+                {
+                    Session.ensureNominalInstanceHydrated(*NomTy, {}, {});
+                    if (const auto* Hydrated = Session.findExpandedContainer(TargetDef, Instance))
+                    {
+                        return Hydrated;
+                    }
+                }
+            }
             if (const auto LocalInst = findLocalInstanceRef(Instance))
             {
                 if (const auto CacheIt = DecodedInstanceCaches.find(LocalInst->RecordIndex); CacheIt != DecodedInstanceCaches.end() && CacheIt->second.OutputDecls.has_value())
@@ -424,6 +435,10 @@ namespace ink::inkmeta
                             return std::unexpected(std::move(OutDef.error()));
                         }
                         InstCont.OrderedDecls.push_back(*OutDef);
+                    }
+                    if (const auto* Populated = Session.findExpandedContainer(TargetDef, Instance))
+                    {
+                        return Populated;
                     }
                     sema::SemaSession::MetadataHydrationGuard Guard(Session);
                     Session.storeExpandedContainer(TargetDef, Instance, std::move(InstCont));

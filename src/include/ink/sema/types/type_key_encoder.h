@@ -39,6 +39,8 @@ namespace ink::sema
             std::vector<std::uint8_t> encodeDeclPath(hir::DefId DeclDef, const hir::MonomorphKey* InstanceKey) const;
             // Assign disambiguators over the full definition order, before reachability filtering.
             [[nodiscard]] bool prepareStableDeclKeys(std::span<const ModuleId> PackageModules);
+            // Assign disambiguators for declarations expanded under one concrete host instance.
+            [[nodiscard]] bool prepareInstantiatedStableDeclKeys(ModuleId Module, const hir::MonomorphKey* HostInstanceKey);
             // Empty on malformed or missing declaration provenance.
             std::vector<std::uint8_t> encodeStableDeclKey(hir::DefId DeclDef) const;
             static std::optional<std::uint32_t> decodeStableDeclOrdinal(std::span<const std::uint8_t> StableDeclKeyBytes) noexcept;

@@ -345,7 +345,7 @@ namespace ink::inkmeta
                 return std::unexpected(makeStoreError(MetaErrorKind::InvalidRecordPayload, ArtifactPath, "malformed InstantiationHostInfo tail", DeclHeaderRef.SectionKind, DeclHeaderRef.RecordIndex));
             }
             auto HostDef = resolveWireEntityRef(Session, *HostEnt);
-            if (HostDef)
+            if (HostDef && !(*DeclKind == sema::SemDeclKind::Closure && OwnerDef.valid() && *HostDef == OwnerDef))
             {
                 Origin.HostDeclDef = *HostDef;
             }

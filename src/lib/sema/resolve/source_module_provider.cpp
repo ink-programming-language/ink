@@ -212,6 +212,10 @@ namespace ink::sema
                         break;
                     }
                 }
+                if (!HasPublicMember && Header->IsTemplate && !Members->DeferredPendingDecls.empty())
+                {
+                    HasPublicMember = true;
+                }
             }
             else if (Header->AstDecl && Header->AstDecl->getKind() == frontend::ast::DeclKind::Extend)
             {
@@ -222,9 +226,7 @@ namespace ink::sema
                     {
                         continue;
                     }
-                    if ((RawMember->getKind() == frontend::ast::DeclKind::Func && frontend::ast::cast<frontend::ast::FuncDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) ||
-                        (RawMember->getKind() == frontend::ast::DeclKind::Var && frontend::ast::cast<frontend::ast::VarDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) ||
-                        (RawMember->getKind() == frontend::ast::DeclKind::TypeAlias && frontend::ast::cast<frontend::ast::TypeAliasDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public))
+                    if ((RawMember->getKind() == frontend::ast::DeclKind::Func && frontend::ast::cast<frontend::ast::FuncDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) || (RawMember->getKind() == frontend::ast::DeclKind::Var && frontend::ast::cast<frontend::ast::VarDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) || (RawMember->getKind() == frontend::ast::DeclKind::TypeAlias && frontend::ast::cast<frontend::ast::TypeAliasDecl>(RawMember)->modifiers().Visibility == frontend::ast::VisibilityKind::Public) || (Header->IsTemplate && (RawMember->getKind() == frontend::ast::DeclKind::ComptimeIf || RawMember->getKind() == frontend::ast::DeclKind::ComptimeFor || RawMember->getKind() == frontend::ast::DeclKind::Splice)))
                     {
                         HasPublicMember = true;
                         break;

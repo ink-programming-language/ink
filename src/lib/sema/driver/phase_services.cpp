@@ -688,6 +688,129 @@ namespace ink::sema
                                                          }
                                                      });
 
+        this->Session.setOnDemandHostInstanceResolver([this](hir::DefId HostDeclDef, const hir::MonomorphKey* HostInstanceKey, ModuleId OwnerModule, std::span<const std::uint8_t> StableDeclKey) -> std::optional<hir::DefId>
+                                                      {
+                                                          if (!HostDeclDef.valid() || HostInstanceKey == nullptr || !OwnerModule.valid() || StableDeclKey.empty())
+                                                          {
+                                                              return std::nullopt;
+                                                          }
+                                                          const auto IndexAndLookup = [&]() -> std::optional<hir::DefId>
+                                                          {
+                                                              if (const auto Existing = this->Session.findInstantiatedDeclByStableKey(OwnerModule, StableDeclKey))
+                                                              {
+                                                                  return Existing;
+                                                              }
+                                                              static_cast<void>(TypeKeys.prepareInstantiatedStableDeclKeys(OwnerModule, HostInstanceKey));
+                                                              std::optional<hir::DefId> Match;
+                                                              for (const SemDeclHeader& Candidate : this->Session.declHeadersInModule(OwnerModule))
+                                                              {
+                                                                  if (Candidate.Origin.HostInstanceKey != HostInstanceKey)
+                                                                  {
+                                                                      continue;
+                                                                  }
+                                                                  const std::vector<std::uint8_t> KeyBytes = TypeKeys.encodeStableDeclKey(Candidate.Def);
+                                                                  if (!KeyBytes.empty())
+                                                                  {
+                                                                      this->Session.registerInstantiatedDeclStableKey(OwnerModule, KeyBytes, Candidate.Def);
+                                                                      if (!Match && std::ranges::equal(KeyBytes, StableDeclKey))
+                                                                      {
+                                                                          Match = Candidate.Def;
+                                                                      }
+                                                                  }
+                                                              }
+                                                              return Match;
+                                                          };
+
+                                                          if (const auto AlreadyExpanded = IndexAndLookup())
+                                                          {
+                                                              return AlreadyExpanded;
+                                                          }
+
+                                                          const auto LoadHeader = [this](hir::DefId Def) -> const SemDeclHeader*
+                                                          {
+                                                              if (const SemDeclHeader* Existing = this->Session.findLoadedDeclHeader(Def))
+                                                              {
+                                                                  return Existing;
+                                                              }
+                                                              const auto Loaded = this->Session.unwrapModuleLoad(this->Session.getDeclHeader(Def));
+                                                              return Loaded ? *Loaded : nullptr;
+                                                          };
+
+                                                          const SemDeclHeader* HostHdr = LoadHeader(HostDeclDef);
+                                                          if (HostHdr == nullptr)
+                                                          {
+                                                              return std::nullopt;
+                                                          }
+
+                                                          SfinaeSuspendGuard SuspendSfinae(this->Session.diagEmitter());
+                                                          CandidateSuspendGuard SuspendCandidate(this->Session.diagEmitter());
+
+                                                          const auto EnsureContainerInstance = [&](hir::DefId ContainerDef, const hir::MonomorphKey* ContainerKey)
+                                                          {
+                                                              const SemDeclHeader* ContainerHdr = LoadHeader(ContainerDef);
+                                                              if (ContainerHdr == nullptr || !ContainerHdr->IsTemplate)
+                                                              {
+                                                                  return;
+                                                              }
+                                                              if (ContainerHdr->Kind == SemDeclKind::Struct || ContainerHdr->Kind == SemDeclKind::Class || ContainerHdr->Kind == SemDeclKind::Union || ContainerHdr->Kind == SemDeclKind::Enum || ContainerHdr->Kind == SemDeclKind::Interface || ContainerHdr->Kind == SemDeclKind::Attribute)
+                                                              {
+                                                                  static_cast<void>(this->Instantiator.instantiateNominalType(ContainerDef, *ContainerKey, ModuleId{ContainerDef.ModuleIndex}, ContainerHdr->Origin.Source, ContainerHdr->Origin.Span, false));
+                                                              }
+                                                              else if (ContainerHdr->Kind == SemDeclKind::Extend)
+                                                              {
+                                                                  static_cast<void>(this->Instantiator.instantiateExtend(ContainerDef, *ContainerKey, hir::TypeId{}, ModuleId{ContainerDef.ModuleIndex}, ContainerHdr->Origin.Source, ContainerHdr->Origin.Span, false));
+                                                              }
+                                                          };
+
+                                                          std::vector<const hir::MonomorphKey*> ParentChain;
+                                                          for (const hir::MonomorphKey* Cur = HostInstanceKey->ParentInstance; Cur != nullptr; Cur = Cur->ParentInstance)
+                                                          {
+                                                              ParentChain.push_back(Cur);
+                                                          }
+                                                          std::reverse(ParentChain.begin(), ParentChain.end());
+                                                          for (const hir::MonomorphKey* ParentKey : ParentChain)
+                                                          {
+                                                              EnsureContainerInstance(ParentKey->TemplateDef, ParentKey);
+                                                          }
+
+                                                          switch (HostHdr->Kind)
+                                                          {
+                                                          case SemDeclKind::Struct:
+                                                          case SemDeclKind::Class:
+                                                          case SemDeclKind::Union:
+                                                          case SemDeclKind::Enum:
+                                                          case SemDeclKind::Interface:
+                                                          case SemDeclKind::Attribute:
+                                                              static_cast<void>(this->Instantiator.instantiateNominalType(HostDeclDef, *HostInstanceKey, ModuleId{HostDeclDef.ModuleIndex}, HostHdr->Origin.Source, HostHdr->Origin.Span, false));
+                                                              break;
+                                                          case SemDeclKind::Extend:
+                                                              static_cast<void>(this->Instantiator.instantiateExtend(HostDeclDef, *HostInstanceKey, hir::TypeId{}, ModuleId{HostDeclDef.ModuleIndex}, HostHdr->Origin.Source, HostHdr->Origin.Span, false));
+                                                              break;
+                                                          case SemDeclKind::Function:
+                                                          case SemDeclKind::Method:
+                                                          case SemDeclKind::ExplicitInterfaceImplMethod:
+                                                          case SemDeclKind::Constructor:
+                                                          case SemDeclKind::InitHookMethod:
+                                                          case SemDeclKind::DeinitMethod:
+                                                          case SemDeclKind::Closure:
+                                                              if (HostInstanceKey->TemplateDef != HostDeclDef)
+                                                              {
+                                                                  EnsureContainerInstance(HostInstanceKey->TemplateDef, HostInstanceKey);
+                                                              }
+                                                              static_cast<void>(this->Instantiator.instantiateFunction(HostDeclDef, *HostInstanceKey, ModuleId{HostDeclDef.ModuleIndex}, this->Instantiator.currentDepth(), this->Instantiator.currentTraceNode(), HostHdr->Origin.Source, HostHdr->Origin.Span));
+                                                              break;
+                                                          default:
+                                                              break;
+                                                          }
+
+                                                          if (auto* Plan = this->Session.instanceOutputRegistry().findMutablePlan(HostInstanceKey); Plan != nullptr && !Plan->Invalidated && Plan->ExpandedBatches < Plan->OrderedBatches.size())
+                                                          {
+                                                              static_cast<void>(Expander.expandInstanceAuxiliaryPlan(*Plan));
+                                                          }
+
+                                                          return IndexAndLookup();
+                                                      });
+
         this->Session.queryEngine().setInstantiatorInvalidator([this](const QueryKey& Root)
                                                                {
                                                                    Instantiator.invalidateInstanceCaches(Root);

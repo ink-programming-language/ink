@@ -428,6 +428,22 @@ namespace ink::sema
         SfinaeSuspendGuard Suspend(Session.diagEmitter());
         CandidateSuspendGuard SuspendCandidate(Session.diagEmitter());
         const LintSnapshotGuard Lint(Session.lintScopes(), DeclHdr->InheritedAllowLintMask);
+        if (!ConcreteHostType.valid())
+        {
+            const ast::Decl* ExtNode = DeclHdr->AstDecl != nullptr ? DeclHdr->AstDecl : Skeleton.AstDecl;
+            if (ExtNode != nullptr && ExtNode->getKind() == ast::DeclKind::Extend)
+            {
+                const auto* ExtAst = ast::cast<ast::ExtendDecl>(ExtNode);
+                if (ExtAst->TargetType != nullptr)
+                {
+                    const hir::TypeId ResolvedTarget = Types.resolveTypeNode(ExtAst->TargetType, SubstScope, DeclHdr->Hygiene, TypePositionKind::GeneralTypeExpr, InternedKey, false);
+                    if (ResolvedTarget.valid() && ResolvedTarget != Session.typeTable().builtinError())
+                    {
+                        ConcreteHostType = ResolvedTarget;
+                    }
+                }
+            }
+        }
         if (Hooks.ExpandContainer && !Hooks.ExpandContainer(ExtendDef, InternedKey, SubstScope, Skeleton))
         {
             INK_RETURN_IF(Session.queryEngine().hasPendingExpansionWait(), std::unexpected(PendingExpansionWait{}));

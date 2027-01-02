@@ -692,4 +692,441 @@ public func run(x: i32) -> i32
         EXPECT_EQ((*Store)->decodedHirBodyCount(), 0U);
         EXPECT_EQ((*Store)->decodedTemplateCount(), 0U);
     }
+
+    // Verify 3-package (A -> B -> C) comptime evaluation rebinds template comptime-if constructors, methods, and generic extend members via InstantiationHostInfo without DefId identity loss.
+    TEST(InkMetaSemanticRoundTripTest, ThreePackageComptimeEvalRebindsInstantiatedComptimeIfMembers)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const target::TargetContext Target = target::TargetContext::native();
+
+        const std::string PkgACode = R"(
+template[T: type]
+public struct Maybe
+{
+    public var Has: bool;
+    public var Val: T;
+
+    public func __construct__(&self, fallback: T, unused: bool) -> void
+    {
+        self.Has = unused;
+        self.Val = fallback;
+    }
+
+    comptime if (true)
+    ${
+        public func __construct__(&self, item: T) -> void
+        {
+            self.Has = true;
+            self.Val = item;
+        }
+
+        public func getValue(&const self) -> T
+        {
+            return self.Val;
+        }
+    }
+}
+
+template[T: type]
+extend Maybe[T]
+{
+    comptime if (true)
+    ${
+        public func bonus(&const self) -> i32
+        {
+            return 2;
+        }
+    }
+}
+)";
+        auto PubA = compileAndPublishPackage(Temp.path(), "pkga", "pkga", PkgACode, Target);
+        ASSERT_TRUE(PubA.has_value()) << PubA.error();
+
+        PackageStoreRegistry RegForB;
+        ASSERT_TRUE(RegForB.loadAndRegisterPackage("pkga", PubA->MetaPath, true).has_value());
+        ASSERT_TRUE(RegForB.wireAndVerifyAllDependencies().has_value());
+
+        const std::string PkgBCode = R"(
+import pkga;
+
+public func wrapVal(x: i32) -> pkga.Maybe[i32]
+{
+    return pkga.Maybe[i32](x);
+}
+
+public func readViaExtend(x: i32) -> i32
+{
+    const m = pkga.Maybe[i32](x);
+    return m.getValue() + m.bonus();
+}
+)";
+        auto PubB = compileAndPublishPackage(Temp.path(), "pkgb", "pkgb", PkgBCode, Target, &RegForB);
+        ASSERT_TRUE(PubB.has_value()) << PubB.error();
+
+        PackageStoreRegistry RegForC;
+        auto StoreA = RegForC.loadAndRegisterPackage("pkga", PubA->MetaPath, true);
+        ASSERT_TRUE(StoreA.has_value()) << StoreA.error().Message;
+        auto StoreB = RegForC.loadAndRegisterPackage("pkgb", PubB->MetaPath, true);
+        ASSERT_TRUE(StoreB.has_value()) << StoreB.error().Message;
+        ASSERT_TRUE(RegForC.wireAndVerifyAllDependencies().has_value());
+        ASSERT_TRUE((*StoreA)->verifyAllRecordsStructure().has_value());
+        ASSERT_TRUE((*StoreB)->verifyAllRecordsStructure().has_value());
+
+        core::SourceManager Sm;
+        core::DiagnosticEngine De(Sm);
+        core::CollectingDiagnosticConsumer Collector;
+        core::ScopedDiagnosticConsumer Scope(De, Collector);
+        frontend::FrontendContext Fe(Sm, De);
+        sema::SemaContext Sc(Fe, core::SemaConfigLimits{});
+        sema::SemaSessionOptions Opts;
+        Opts.CurrentPackageName = "pkgc";
+        Opts.Mode = sema::BootstrapMode::NoCore;
+        sema::SemaSession Session(Sc, Target, Opts);
+        sema::bindTestBuiltins(Session);
+        ASSERT_TRUE((*StoreA)->attachModulesToSession(Session).has_value());
+        ASSERT_TRUE((*StoreB)->attachModulesToSession(Session).has_value());
+
+        const std::string PkgCCode = R"(
+import pkga;
+import pkgb;
+
+public comptime const FromB: i32 = pkgb.wrapVal(21).getValue();
+public comptime const FromExtend: i32 = pkgb.readViaExtend(10);
+public comptime const Direct: i32 = pkga.Maybe[i32](99).getValue();
+)";
+        auto Parsed = parseSourceModule(Fe, Target, "pkgc.ink", PkgCCode);
+        ASSERT_TRUE(Parsed.has_value());
+        auto ModC = Session.registerSourceModule("pkgc", "pkgc", "pkgc.ink", false, Parsed->Source, Parsed->Root);
+        ASSERT_TRUE(ModC.has_value());
+
+        sema::SemaDriver Driver(Session);
+        const std::array<sema::ModuleId, 1> Mods = {*ModC};
+        auto Out = Driver.compilePackage(Mods);
+        if (!Out.Succeeded)
+        {
+            for (const auto& D : Collector.diagnostics())
+            {
+                ADD_FAILURE() << "pkgc diag: " << core::formatDiagnosticMessage(D).Message;
+            }
+        }
+        ASSERT_TRUE(Out.Succeeded);
+        EXPECT_FALSE(Collector.hasErrors());
+
+        bool CheckedFromB = false;
+        bool CheckedFromExtend = false;
+        bool CheckedDirect = false;
+        for (const auto& H : Session.declHeadersInModule(*ModC))
+        {
+            const std::string_view Name = core::NamePool::instance().text(H.Name);
+            if (Name == "FromB")
+            {
+                const auto ValId = Session.findComptimeConstVal(H.Def, nullptr);
+                ASSERT_TRUE(ValId.has_value());
+                EXPECT_EQ(Session.constValPool().get(*ValId).intValue().tryGetInt64(), std::optional<std::int64_t>{21LL});
+                CheckedFromB = true;
+            }
+            else if (Name == "FromExtend")
+            {
+                const auto ValId = Session.findComptimeConstVal(H.Def, nullptr);
+                ASSERT_TRUE(ValId.has_value());
+                EXPECT_EQ(Session.constValPool().get(*ValId).intValue().tryGetInt64(), std::optional<std::int64_t>{12LL});
+                CheckedFromExtend = true;
+            }
+            else if (Name == "Direct")
+            {
+                const auto ValId = Session.findComptimeConstVal(H.Def, nullptr);
+                ASSERT_TRUE(ValId.has_value());
+                EXPECT_EQ(Session.constValPool().get(*ValId).intValue().tryGetInt64(), std::optional<std::int64_t>{99LL});
+                CheckedDirect = true;
+            }
+        }
+        EXPECT_TRUE(CheckedFromB);
+        EXPECT_TRUE(CheckedFromExtend);
+        EXPECT_TRUE(CheckedDirect);
+    }
+
+    // Verify 2-package (A -> B) comptime evaluation rebinds a template's comptime-if member instantiated inside package A itself without cyclic owner hydration or empty cached container override.
+    TEST(InkMetaSemanticRoundTripTest, TwoPackageComptimeEvalRebindsLocalTemplateInstantiatedMembers)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const target::TargetContext Target = target::TargetContext::native();
+
+        const std::string PkgACode = R"(
+template[T: type]
+public struct Box
+{
+    public var Val: T;
+
+    comptime if (true)
+    ${
+        public func __construct__(&self, v: T) -> void
+        {
+            self.Val = v;
+        }
+
+        public func unpack(&const self) -> T
+        {
+            return self.Val;
+        }
+    }
+}
+
+public func makeAndUnpack(x: i32) -> i32
+{
+    const b = Box[i32](x);
+    return b.unpack();
+}
+)";
+        auto PubA = compileAndPublishPackage(Temp.path(), "localtpl", "localtpl", PkgACode, Target);
+        ASSERT_TRUE(PubA.has_value()) << PubA.error();
+
+        PackageStoreRegistry Reg;
+        auto StoreA = Reg.loadAndRegisterPackage("localtpl", PubA->MetaPath, true);
+        ASSERT_TRUE(StoreA.has_value()) << StoreA.error().Message;
+        ASSERT_TRUE(Reg.wireAndVerifyAllDependencies().has_value());
+        ASSERT_TRUE((*StoreA)->verifyAllRecordsStructure().has_value());
+
+        core::SourceManager Sm;
+        core::DiagnosticEngine De(Sm);
+        core::CollectingDiagnosticConsumer Collector;
+        core::ScopedDiagnosticConsumer Scope(De, Collector);
+        frontend::FrontendContext Fe(Sm, De);
+        sema::SemaContext Sc(Fe, core::SemaConfigLimits{});
+        sema::SemaSessionOptions Opts;
+        Opts.CurrentPackageName = "consumer";
+        Opts.Mode = sema::BootstrapMode::NoCore;
+        sema::SemaSession Session(Sc, Target, Opts);
+        sema::bindTestBuiltins(Session);
+        ASSERT_TRUE((*StoreA)->attachModulesToSession(Session).has_value());
+
+        const std::string ConsumerCode = R"(
+import localtpl;
+
+public comptime const FromA: i32 = localtpl.makeAndUnpack(37);
+public comptime const Direct: i32 = localtpl.Box[i32](5).unpack();
+)";
+        auto Parsed = parseSourceModule(Fe, Target, "consumer.ink", ConsumerCode);
+        ASSERT_TRUE(Parsed.has_value());
+        auto Mod = Session.registerSourceModule("consumer", "consumer", "consumer.ink", false, Parsed->Source, Parsed->Root);
+        ASSERT_TRUE(Mod.has_value());
+
+        sema::SemaDriver Driver(Session);
+        const std::array<sema::ModuleId, 1> Mods = {*Mod};
+        auto Out = Driver.compilePackage(Mods);
+        if (!Out.Succeeded)
+        {
+            for (const auto& D : Collector.diagnostics())
+            {
+                ADD_FAILURE() << "consumer diag: " << core::formatDiagnosticMessage(D).Message;
+            }
+        }
+        ASSERT_TRUE(Out.Succeeded);
+        EXPECT_FALSE(Collector.hasErrors());
+
+        bool CheckedFromA = false;
+        bool CheckedDirect = false;
+        for (const auto& H : Session.declHeadersInModule(*Mod))
+        {
+            const std::string_view Name = core::NamePool::instance().text(H.Name);
+            if (Name == "FromA")
+            {
+                const auto ValId = Session.findComptimeConstVal(H.Def, nullptr);
+                ASSERT_TRUE(ValId.has_value());
+                EXPECT_EQ(Session.constValPool().get(*ValId).intValue().tryGetInt64(), std::optional<std::int64_t>{37LL});
+                CheckedFromA = true;
+            }
+            else if (Name == "Direct")
+            {
+                const auto ValId = Session.findComptimeConstVal(H.Def, nullptr);
+                ASSERT_TRUE(ValId.has_value());
+                EXPECT_EQ(Session.constValPool().get(*ValId).intValue().tryGetInt64(), std::optional<std::int64_t>{5LL});
+                CheckedDirect = true;
+            }
+        }
+        EXPECT_TRUE(CheckedFromA);
+        EXPECT_TRUE(CheckedDirect);
+    }
+
+    // Verify diamond dependencies (A -> B, A -> C, B + C -> D) and offline inspection sessions deduplicate cross-package instantiated declarations to a single canonical DefId.
+    TEST(InkMetaSemanticRoundTripTest, DiamondDependencyAndOfflineInspectionDeduplicateInstantiatedDefId)
+    {
+        ink::test::TemporaryDirectory Temp;
+        ASSERT_FALSE(Temp.path().empty());
+        const target::TargetContext Target = target::TargetContext::native();
+
+        const std::string PkgACode = R"(
+template[T: type]
+public struct Holder
+{
+    public var V: T;
+
+    comptime if (true)
+    ${
+        public func __construct__(&self, v: T) -> void
+        {
+            self.V = v;
+        }
+
+        public func get(&const self) -> T
+        {
+            return self.V;
+        }
+    }
+}
+)";
+        auto PubA = compileAndPublishPackage(Temp.path(), "da", "da", PkgACode, Target);
+        ASSERT_TRUE(PubA.has_value()) << PubA.error();
+
+        PackageStoreRegistry RegA;
+        ASSERT_TRUE(RegA.loadAndRegisterPackage("da", PubA->MetaPath, true).has_value());
+        ASSERT_TRUE(RegA.wireAndVerifyAllDependencies().has_value());
+
+        const std::string PkgBCode = R"(
+import da;
+
+public func makeB(x: i32) -> da.Holder[i32]
+{
+    return da.Holder[i32](x);
+}
+)";
+        auto PubB = compileAndPublishPackage(Temp.path(), "db", "db", PkgBCode, Target, &RegA);
+        ASSERT_TRUE(PubB.has_value()) << PubB.error();
+
+        const std::string PkgCCode = R"(
+import da;
+
+public func makeC(x: i32) -> da.Holder[i32]
+{
+    return da.Holder[i32](x);
+}
+)";
+        auto PubC = compileAndPublishPackage(Temp.path(), "dc", "dc", PkgCCode, Target, &RegA);
+        ASSERT_TRUE(PubC.has_value()) << PubC.error();
+
+        // 1. Live SemaDriver compilation of D importing A, B, C must rebind all references to one canonical Holder[i32].__construct__ DefId.
+        {
+            PackageStoreRegistry RegD;
+            auto StoreA = RegD.loadAndRegisterPackage("da", PubA->MetaPath, true);
+            auto StoreB = RegD.loadAndRegisterPackage("db", PubB->MetaPath, true);
+            auto StoreC = RegD.loadAndRegisterPackage("dc", PubC->MetaPath, true);
+            ASSERT_TRUE(StoreA.has_value() && StoreB.has_value() && StoreC.has_value());
+            ASSERT_TRUE(RegD.wireAndVerifyAllDependencies().has_value());
+
+            core::SourceManager Sm;
+            core::DiagnosticEngine De(Sm);
+            core::CollectingDiagnosticConsumer Collector;
+            core::ScopedDiagnosticConsumer Scope(De, Collector);
+            frontend::FrontendContext Fe(Sm, De);
+            sema::SemaContext Sc(Fe, core::SemaConfigLimits{});
+            sema::SemaSessionOptions Opts;
+            Opts.CurrentPackageName = "dd";
+            Opts.Mode = sema::BootstrapMode::NoCore;
+            sema::SemaSession Session(Sc, Target, Opts);
+            sema::bindTestBuiltins(Session);
+            ASSERT_TRUE((*StoreA)->attachModulesToSession(Session).has_value());
+            ASSERT_TRUE((*StoreB)->attachModulesToSession(Session).has_value());
+            ASSERT_TRUE((*StoreC)->attachModulesToSession(Session).has_value());
+
+            const std::string PkgDCode = R"(
+import da;
+import db;
+import dc;
+
+public comptime const Sum: i32 = db.makeB(10).get() + dc.makeC(20).get() + da.Holder[i32](12).get();
+)";
+            auto Parsed = parseSourceModule(Fe, Target, "dd.ink", PkgDCode);
+            ASSERT_TRUE(Parsed.has_value());
+            auto ModD = Session.registerSourceModule("dd", "dd", "dd.ink", false, Parsed->Source, Parsed->Root);
+            ASSERT_TRUE(ModD.has_value());
+
+            sema::SemaDriver Driver(Session);
+            const std::array<sema::ModuleId, 1> Mods = {*ModD};
+            auto Out = Driver.compilePackage(Mods);
+            if (!Out.Succeeded)
+            {
+                for (const auto& D : Collector.diagnostics())
+                {
+                    ADD_FAILURE() << "dd diag: " << core::formatDiagnosticMessage(D).Message;
+                }
+            }
+            ASSERT_TRUE(Out.Succeeded);
+            EXPECT_FALSE(Collector.hasErrors());
+
+            bool VerifiedSum = false;
+            for (const auto& H : Session.declHeadersInModule(*ModD))
+            {
+                if (core::NamePool::instance().text(H.Name) == "Sum")
+                {
+                    const auto ValId = Session.findComptimeConstVal(H.Def, nullptr);
+                    ASSERT_TRUE(ValId.has_value());
+                    EXPECT_EQ(Session.constValPool().get(*ValId).intValue().tryGetInt64(), std::optional<std::int64_t>{42LL});
+                    VerifiedSum = true;
+                }
+            }
+            EXPECT_TRUE(VerifiedSum);
+
+            const auto ModA = Session.findModuleByPath("da");
+            ASSERT_TRUE(ModA.has_value());
+            std::size_t InstantiatedCtorCount = 0U;
+            for (const auto& H : Session.declHeadersInModule(*ModA))
+            {
+                if (H.Kind == sema::SemDeclKind::Constructor && H.Origin.HostInstanceKey != nullptr)
+                {
+                    ++InstantiatedCtorCount;
+                }
+            }
+            EXPECT_EQ(InstantiatedCtorCount, 1U);
+        }
+
+        // 2. Offline session (without SemaDriver) must still resolve and deduplicate instantiated DeclHeaders across db and dc into the same DefId.
+        {
+            PackageStoreRegistry RegOff;
+            auto StoreA = RegOff.loadAndRegisterPackage("da", PubA->MetaPath, true);
+            auto StoreB = RegOff.loadAndRegisterPackage("db", PubB->MetaPath, true);
+            auto StoreC = RegOff.loadAndRegisterPackage("dc", PubC->MetaPath, true);
+            ASSERT_TRUE(StoreA.has_value() && StoreB.has_value() && StoreC.has_value());
+            ASSERT_TRUE(RegOff.wireAndVerifyAllDependencies().has_value());
+
+            auto Inspect = MetadataInspectionSession::open(RegOff, **StoreB, Target);
+            ASSERT_TRUE(Inspect.has_value()) << Inspect.error().Message;
+            ASSERT_TRUE((*StoreC)->attachModulesToSession(Inspect->session()).has_value());
+
+            auto ResolveInstCtorInStore = [&](PackageMetadataStore& Store) -> std::optional<hir::DefId>
+            {
+                const std::uint32_t Count = Store.container().recordCount(MetaSectionKind::Decls);
+                for (std::uint32_t I = 0U; I < Count; ++I)
+                {
+                    const LocalRef Ref{MetaSectionKind::Decls, I};
+                    const auto Kind = Store.container().recordKind(Ref);
+                    if (!Kind || *Kind != MetaRecordKind::DeclHeader)
+                    {
+                        continue;
+                    }
+                    WireEntityRef W;
+                    W.DepPackageOrdinal = 0U;
+                    W.LocalDeclRef = Ref;
+                    auto DefRes = Store.resolveWireEntityRef(Inspect->session(), W);
+                    if (!DefRes)
+                    {
+                        ADD_FAILURE() << "offline resolveWireEntityRef failed: " << DefRes.error().Message;
+                        return std::nullopt;
+                    }
+                    const auto* Hdr = Inspect->session().findLoadedDeclHeader(*DefRes);
+                    if (Hdr != nullptr && Hdr->Kind == sema::SemDeclKind::Constructor && Hdr->Origin.HostInstanceKey != nullptr)
+                    {
+                        return *DefRes;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            const auto DefFromB = ResolveInstCtorInStore(**StoreB);
+            const auto DefFromC = ResolveInstCtorInStore(**StoreC);
+            ASSERT_TRUE(DefFromB.has_value());
+            ASSERT_TRUE(DefFromC.has_value());
+            EXPECT_EQ(*DefFromB, *DefFromC);
+        }
+    }
 } // namespace ink::inkmeta::test

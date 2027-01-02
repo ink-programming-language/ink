@@ -2804,9 +2804,17 @@ namespace ink::inkmeta
                 AppliedRefs.push_back(State.encodeAppliedAttr(App, ModId, Header->InheritedAllowLintMask));
             }
 
+            const hir::DefId HostDecl = Header->Origin.HostDeclDef.valid() ? Header->Origin.HostDeclDef : (Header->Origin.HostInstanceKey != nullptr ? Header->OwnerDef : hir::DefId{});
+            const bool HasHost = HostDecl.valid() && Header->Origin.HostInstanceKey != nullptr;
+
             std::vector<std::uint8_t> StableKey = State.TypeKeys.encodeStableDeclKey(Def);
             if (StableKey.empty())
             {
+                if (HasHost)
+                {
+                    State.noteError(makeSerError(MetaErrorKind::InvalidRecordPayload, Publication.manifestPath(), "failed to encode canonical StableDeclKey for instantiated declaration '" + std::string(Header->Name != core::NAME_None ? core::NamePool::instance().text(Header->Name) : std::string_view{"<unnamed>"}) + "'"));
+                    continue;
+                }
                 RecordPayloadWriter FallbackKey;
                 FallbackKey.writeU8(static_cast<std::uint8_t>(CurrentTypeKeyVer));
                 const auto* OwnerMod = Session.getModule(ModId);
@@ -2842,13 +2850,13 @@ namespace ink::inkmeta
             DP.writeLocalRef(State.internHygiene(Header->Hygiene));
             DP.writeLocalRef(State.internHygiene(Header->BodyHygiene));
             DP.writeLocalRef(State.internTokenOrigin(Header->Origin.Source, Header->Origin.Span, Header->Origin.KeywordTokenOrdinal, ModId, Header->Origin.KeywordOriginModule));
-            const bool HasHost = Header->Origin.HostDeclDef.valid();
             DP.writeBool(HasHost);
             if (HasHost)
             {
-                const auto* HostMod = Session.getModule(Header->Origin.HostDefModule);
+                const sema::ModuleId HostModId = Header->Origin.HostDefModule.valid() ? Header->Origin.HostDefModule : sema::ModuleId{HostDecl.ModuleIndex};
+                const auto* HostMod = Session.getModule(HostModId);
                 DP.writeLocalRef(State.internString(HostMod ? HostMod->canonicalPath() : std::string_view{}));
-                State.writeEntityRef(DP, Header->Origin.HostDeclDef);
+                State.writeEntityRef(DP, HostDecl);
                 DP.writeLocalRef(State.encodeInstance(Header->Origin.HostInstanceKey));
             }
             DP.writeULEB32(static_cast<std::uint32_t>(AppliedRefs.size()));
@@ -3956,24 +3964,54 @@ namespace ink::inkmeta
         }
 
         // Fill any on-the-fly reserved external/builtin DeclHeader slots so no slot remains unfilled at seal.
+        std::unordered_map<std::string, std::uint32_t> ExtraFallbackOrdinals;
         for (std::size_t Idx = 0U; Idx < State.ExtraReservedDecls.size(); ++Idx)
         {
             const auto [ExtraDef, ExtraSlot] = State.ExtraReservedDecls[Idx];
             const auto* ExtraHeader = Session.findLoadedDeclHeader(ExtraDef);
-            const auto* ExtraMod = Session.getModule(sema::ModuleId{ExtraDef.ModuleIndex});
+            const sema::ModuleId ExtraModId{ExtraDef.ModuleIndex};
+            const auto* ExtraMod = Session.getModule(ExtraModId);
             const std::string ModPath = ExtraMod ? std::string(ExtraMod->canonicalPath()) : std::string{};
             const sema::SemDeclKind Kind = ExtraHeader ? ExtraHeader->Kind : sema::SemDeclKind::Attribute;
             const core::Name ExtraName = ExtraHeader ? ExtraHeader->Name : core::NAME_None;
-            RecordPayloadWriter KeyW;
-            KeyW.writeU8(static_cast<std::uint8_t>(CurrentTypeKeyVer));
-            KeyW.writeFramedString(ModPath);
-            KeyW.writeFramedString(wire::semDeclKindName(Kind));
-            KeyW.writeFramedString(ExtraName != core::NAME_None ? core::NamePool::instance().text(ExtraName) : std::string_view{});
-            KeyW.writeULEB32(ExtraDef.LocalDefIndex);
+            const hir::DefId HostDecl = ExtraHeader != nullptr ? (ExtraHeader->Origin.HostDeclDef.valid() ? ExtraHeader->Origin.HostDeclDef : (ExtraHeader->Origin.HostInstanceKey != nullptr ? ExtraHeader->OwnerDef : hir::DefId{})) : hir::DefId{};
+            const bool HasHost = ExtraHeader != nullptr && HostDecl.valid() && ExtraHeader->Origin.HostInstanceKey != nullptr;
+
+            std::vector<std::uint8_t> StableKey;
+            if (ExtraHeader != nullptr)
+            {
+                if (ExtraHeader->Origin.HostInstanceKey != nullptr)
+                {
+                    static_cast<void>(State.TypeKeys.prepareInstantiatedStableDeclKeys(ExtraModId, ExtraHeader->Origin.HostInstanceKey));
+                }
+                StableKey = State.TypeKeys.encodeStableDeclKey(ExtraDef);
+            }
+            if (StableKey.empty())
+            {
+                if (HasHost)
+                {
+                    State.noteError(makeSerError(MetaErrorKind::InvalidRecordPayload, Publication.manifestPath(), "failed to encode canonical StableDeclKey for cross-package instantiated declaration '" + std::string(ExtraName != core::NAME_None ? core::NamePool::instance().text(ExtraName) : std::string_view{"<unnamed>"}) + "' in module '" + ModPath + "'"));
+                    continue;
+                }
+                RecordPayloadWriter PrefixW;
+                PrefixW.writeU8(static_cast<std::uint8_t>(CurrentTypeKeyVer));
+                PrefixW.writeFramedString(ModPath);
+                PrefixW.writeFramedString(wire::semDeclKindName(Kind));
+                PrefixW.writeFramedString(ExtraName != core::NAME_None ? core::NamePool::instance().text(ExtraName) : std::string_view{});
+                const std::string PrefixKey(reinterpret_cast<const char*>(PrefixW.bytes().data()), PrefixW.bytes().size());
+                const std::uint32_t FallbackOrd = ExtraFallbackOrdinals[PrefixKey]++;
+                PrefixW.writeULEB32(FallbackOrd);
+                StableKey = PrefixW.takeBytes();
+            }
 
             RecordPayloadWriter DP;
-            DP.writeFramedBytes(KeyW.bytes());
-            DP.writeBool(false);
+            DP.writeFramedBytes(StableKey);
+            const bool HasOwner = ExtraHeader != nullptr && ExtraHeader->OwnerDef.valid() && (!ExtraMod || ExtraHeader->OwnerDef != ExtraMod->moduleDef());
+            DP.writeBool(HasOwner);
+            if (HasOwner)
+            {
+                State.writeEntityRef(DP, ExtraHeader->OwnerDef);
+            }
             DP.writeLocalRef(LocalRef::null());
             DP.writeFramedString(wire::semDeclKindName(Kind));
             DP.writeLocalRef(ExtraName != core::NAME_None ? State.internString(core::NamePool::instance().text(ExtraName)) : LocalRef::null());
@@ -3984,18 +4022,36 @@ namespace ink::inkmeta
             DP.writeBool(ExtraHeader ? ExtraHeader->IsGenerator : false);
             DP.writeBool(ExtraHeader ? ExtraHeader->IsTemplate : false);
             DP.writeBool(ExtraHeader ? ExtraHeader->IsOpaqueFfi : false);
-            DP.writeBool(true);
+            DP.writeBool(ExtraHeader ? ExtraHeader->IsSynthesized : true);
             DP.writeULEB32(ExtraHeader ? ExtraHeader->ExpandedOrder : 0U);
             DP.writeU64LE(ExtraHeader ? ExtraHeader->InheritedAllowLintMask : 0ULL);
-            DP.writeLocalRef(LocalRef::null());
-            DP.writeLocalRef(LocalRef::null());
-            DP.writeLocalRef(LocalRef::null());
-            DP.writeBool(false);
+            DP.writeLocalRef(ExtraHeader ? State.internHygiene(ExtraHeader->Hygiene) : LocalRef::null());
+            DP.writeLocalRef(ExtraHeader ? State.internHygiene(ExtraHeader->BodyHygiene) : LocalRef::null());
+            DP.writeLocalRef(ExtraHeader ? State.internTokenOrigin(ExtraHeader->Origin.Source, ExtraHeader->Origin.Span, ExtraHeader->Origin.KeywordTokenOrdinal, ExtraModId, ExtraHeader->Origin.KeywordOriginModule) : LocalRef::null());
+            DP.writeBool(HasHost);
+            if (HasHost)
+            {
+                const sema::ModuleId HostModId = ExtraHeader->Origin.HostDefModule.valid() ? ExtraHeader->Origin.HostDefModule : sema::ModuleId{HostDecl.ModuleIndex};
+                const auto* HostMod = Session.getModule(HostModId);
+                DP.writeLocalRef(State.internString(HostMod ? HostMod->canonicalPath() : std::string_view{}));
+                State.writeEntityRef(DP, HostDecl);
+                DP.writeLocalRef(State.encodeInstance(ExtraHeader->Origin.HostInstanceKey));
+            }
             DP.writeULEB32(0U);
             DP.writeLocalRef(LocalRef::null());
             DP.writeLocalRef(LocalRef::null());
             DP.writeLocalRef(LocalRef::null());
-            DP.writeU64LE(0ULL);
+            const core::Sha256Digest DeclSha = core::sha256(DP.bytes());
+            std::uint64_t ContentVer = 0ULL;
+            for (std::size_t B = 0U; B < 8U; ++B)
+            {
+                ContentVer |= static_cast<std::uint64_t>(DeclSha[B]) << (B * 8U);
+            }
+            if (ContentVer == 0ULL)
+            {
+                ContentVer = 1ULL;
+            }
+            DP.writeU64LE(ContentVer);
             State.fillRecord(ExtraSlot, MetaRecordKind::DeclHeader, DP.bytes());
         }
 
