@@ -32,10 +32,11 @@ public struct optional {
         }
     }
 
-    // 返回当前是否有值（isSome / isNone 为语义别名）。
+    // 返回当前是否有值（isSome / isNone / isEmpty 为语义别名）。
     public func hasValue(&const self) -> bool { /* ... */ }
     public func isSome(&const self) -> bool { /* ... */ }
     public func isNone(&const self) -> bool { /* ... */ }
+    public func isEmpty(&const self) -> bool { /* ... */ }
 
     // 返回载荷的只读或可写地址，无值时均返回 nullptr。
     public func asPtr(&const self) -> *const T { /* ... */ }
@@ -45,9 +46,26 @@ public struct optional {
     public func value(&const self) -> &const T { /* ... */ }
     public func valueMut(&self) -> &T { /* ... */ }
 
-    // 写入/按需初始化及函数式组合辅助（当 isMovable(T)）：
-    // insert, getOrInsert, getOrInsertWith, valueOr, valueOrElse, map, andThen, orElse, filter
-    // 当 hasEq(T) 时提供 __eq__。
+    comptime if (isMovable(T)) ${
+        public func valueOr(self, fallback: T) -> T { /* ... */ }
+        public func or(self, fallback: optional[T]) -> optional[T] { /* ... */ }
+        public func replace(&self, value: T) -> optional[T] { /* ... */ }
+        public func getOrInsert(&self, value: T) -> &T { /* ... */ }
+        public func insert(&self, value: T) -> &T { /* ... */ }
+    }
+
+    comptime if (isCopyConstructible(T)) ${
+        public func copiedOr(&const self, fallback: &const T) -> T { /* ... */ }
+    }
+
+    comptime if (hasEq(T)) ${
+        public func contains(&const self, target: &const T) -> bool { /* ... */ }
+        public func __eq__(&const self, other: &const Self) -> bool { /* ... */ }
+    }
+
+    // std.core 另经 `extend optional[T]` 提供 expect / expectMut 及函数式组合辅助：
+    // valueOrElse, orElse, getOrInsertWith, inspect, okOr, okOrElse, zip,
+    // map, mapOr, mapOrElse, mapOwned, andThen, andThenOwned, filter。
 
     public func reset(&self) -> void {
         if (self.engaged) {

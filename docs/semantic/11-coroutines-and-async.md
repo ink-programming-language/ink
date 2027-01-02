@@ -54,7 +54,7 @@ func main() -> i32 { return run(work()); } // 42
 | 按值结果 | [最终返回槽](04-calls-and-lifecycle.md#drop-order)为本次协程的逻辑结果槽。同型纯右值的就地构造保证到此为止。向接收者交付时按[移动语义](03-memory-and-ownership.md#mem-raii-move)转移，不保证接收槽的地址与逻辑结果槽相同 |
 | 引用结果 | 按[普通引用返回](03-memory-and-ownership.md#escape-lifetime)检查绑定及直接来源。保留可写性和完整的[引用表示](09-layout-and-ffi.md#layout-pointer-abi)，含接口视图。传递绑定不移动目标，不延长目标寿命，不把目标的清理责任交给任务或接收者 |
 
-例如 [`Mutex`](../std/memory.md#互斥锁) 可以在帧内构造，但 `Task[Mutex]` 在类型形成时即不合法，即使调用者只等待一次也一样。可改为传入已有对象的借用，或返回持有稳定地址的可移动拥有值。遵守结果约束的普通函数转交句柄时不重复执行本节的函数体检查。
+例如 [`RawMutex`](../std/memory.md#互斥锁) 可以在帧内构造，但 `Task[RawMutex]` 在类型形成时即不合法，即使调用者只等待一次也一样。可改为传入已有对象的借用，或返回持有稳定地址的可移动拥有值。遵守结果约束的普通函数转交句柄时不重复执行本节的函数体检查。
 
 ### async-call
 

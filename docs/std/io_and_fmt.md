@@ -321,7 +321,9 @@ public func hashBytes(bytes: slice[u8]) -> u64 { /* ... */ }
 ```ink
 public using NativePanicHook = #[abi("C")] func(*const u8, usize, *const u8, usize, u32, *u8) -> void;
 
+#[noreturn]
 public func panic(msg: &const string) -> void { /* ... */ }
+#[noreturn]
 public func panicAt(msg: &const string, file: &const string, line: u32) -> void { /* ... */ }
 public func assert(cond: bool) -> void { /* ... */ }
 public func assertMsg(cond: bool, msg: &const string) -> void { /* ... */ }
@@ -330,11 +332,17 @@ template[Tag: u8 = 0]
 public func debugAssert(cond: bool, msg: &const string = "") -> void { /* ... */ }
 template[Tag: u8 = 0]
 public func debugAssertLazy(pred: func() -> bool, msgFn: func() -> string) -> void { /* ... */ }
+#[noreturn]
 public func unreachable() -> void { /* ... */ }
+#[noreturn]
 public func unreachableMsg(msg: &const string) -> void { /* ... */ }
+#[noreturn]
 public func todo() -> void { /* ... */ }
+#[noreturn]
 public func todoMsg(msg: &const string) -> void { /* ... */ }
+#[noreturn]
 public func unimplemented() -> void { /* ... */ }
+#[noreturn]
 public func unimplementedMsg(msg: &const string) -> void { /* ... */ }
 public func setPanicHook(hook: NativePanicHook, userData: *u8 = nullptr) -> void { /* ... */ }
 public func clearPanicHook() -> void { /* ... */ }

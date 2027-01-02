@@ -4,8 +4,9 @@ Ink 仓库包含编译器、运行库、标准库和工作区工具。阶段 0 �
 
 历史精简前的快照保存在 [`saved-execution`](https://github.com/ink-programming-language/ink/tree/saved-execution) 分支（提交 `22c3946c4737a7942fc28ab7cfa6f78e6fa3bd31`），旧版命令行文档可查阅[原命令行接口](docs/command-line.md)。
 
-## 前端规范
+## 前端规范与学习文档
 
+- [循序渐进学习指南](docs/learn/README.md)（从入门到高级系统编程的 16 章教程）
 - [词法规则](docs/Ink-Lexical-Rules.md)
 - [预处理文法](docs/Ink-Preprocessor-Rules.bnf)
 - [主语言文法](docs/Ink-grammar-Rules.bnf)

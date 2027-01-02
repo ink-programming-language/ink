@@ -112,14 +112,16 @@ public struct Box {
     public func asMutPtr(&self) -> *T { /* ... */ }
     public func asRef(&const self) -> &const T { /* ... */ }
     public func asMut(&self) -> &T { /* ... */ }
+    public func __deref__(&const self) -> &const T { /* ... */ }
+    public func __deref__(&self) -> &T { /* ... */ }
     public func intoRaw(self) -> *T { /* ... */ }
     public func take(self) -> T { /* ... */ } // 当 isMovable(T)
 }
 
 // 单线程与多线程原子引用计数智能指针及弱引用（基于统一引用计数控制块实现）
-template[T: type] public struct Rc { /* make, fromValue, strongCount, weakCount, asPtr, get, getMut, ptrEq, clone, downgrade */ }
+template[T: type] public struct Rc { /* make, fromValue, strongCount, weakCount, asPtr, get, getMut, __deref__, ptrEq, clone, downgrade */ }
 template[T: type] public struct Weak { /* strongCount, weakCount, ptrEq, upgrade, clone */ }
-template[T: type] public struct Arc { /* make, fromValue, strongCount, weakCount, asPtr, get, getMut, ptrEq, clone, downgrade */ }
+template[T: type] public struct Arc { /* make, fromValue, strongCount, weakCount, asPtr, get, getMut, __deref__, ptrEq, clone, downgrade */ }
 template[T: type] public struct ArcWeak { /* strongCount, weakCount, ptrEq, upgrade, clone */ }
 
 // 固定块大小空闲链表池分配器

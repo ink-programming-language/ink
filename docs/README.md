@@ -20,6 +20,7 @@ AI 在审查或修改 `docs/` 下的文档前应先阅读本文。本文只约�
 | 编译器架构 | [架构总览](architecture/README.md)、[前端（词法/预处理/语法）](architecture/frontend/README.md)、[语义分析](architecture/sema/README.md)、[高层语义 IR](architecture/hir/README.md)、[包级语义元数据](architecture/inkmeta/README.md)、[代码生成](architecture/codegen/README.md)、[工具链](architecture/toolchain/README.md) |
 | 命令行行为 | 历史原型见[原命令行接口](command-line.md)；目标工具链参数、公共退出码与诊断码按[工具链架构索引](architecture/toolchain/README.md)定位各分册 |
 | 当前实现进度 | [项目说明](../README.md)、对应源码和测试结果。目标规范与实现有差异时分别说明 |
+| 学习教程 | [循序渐进学习指南](learn/README.md)（侧重概念建立与示例，不替代规范 SSOT，条款定义直链对应规范） |
 
 - 引用应直达定义，避免只链到目录、多级转引或两处互相引用却都没有定义。语义规则和文法产生式的引用格式遵循[稳定规则编号约定](semantic/README.md#稳定规则编号约定)。
 - 引用处只写本上下文独有的条件或例外，并注明适用范围和优先关系。多处共用的例外归入原规则。

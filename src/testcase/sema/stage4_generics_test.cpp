@@ -560,4 +560,45 @@ public func run() -> i32
         // INK-S0621: non-bool where constraint expression.
         expectSourceDiagnostic("template[T: type] where (123) func badWhere(x: T) -> T { return x; }", core::DiagnosticKind::SemaWhereConstraintNotBool);
     }
+
+    // gen-deduction. Outer template arguments are deduced for static methods returning or taking contextual Self on generic types and generic extensions.
+    TEST(Stage4GenericsTest, OuterStaticMethodAndExtendSelfDeduction)
+    {
+        BuiltinSemaTestHarness Harness;
+        const auto Mod = Harness.addSourceModule("app", R"ink(
+template[T: type]
+public struct Wrapper
+{
+    public var value: T;
+
+    public static func make(v: T) -> Self { return Self(v); }
+    public static func unwrap(w: &const Self) -> T { return w.value; }
+}
+
+template[T: type]
+public struct Box
+{
+    public var inner: T;
+}
+
+template[U: type]
+extend Box[U]
+{
+    public static func fromVal(x: U) -> Self { return Self(x); }
+    public static func readVal(b: &const Self) -> U { return b.inner; }
+}
+
+public func run() -> i32
+{
+    const w = Wrapper.make(cast[i32](7));
+    const b = Box.fromVal(cast[i32](13));
+    return Wrapper.unwrap(w) + Box.readVal(b);
+}
+)ink");
+        ASSERT_TRUE(Mod);
+        ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+        const auto Val = evalIntFunction(Harness, *Mod, "run");
+        ASSERT_TRUE(Val.has_value());
+        EXPECT_EQ(*Val, 20);
+    }
 } // namespace ink::sema::test

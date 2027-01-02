@@ -556,6 +556,63 @@ namespace ink::sema
                 Node.BoundTemplateArgs[Skeleton.Params[I].Name] = *Slots[I].Bound;
             }
         }
+        if (HostInstance == nullptr && ast::isa<ast::FuncDecl>(Skeleton.AstDecl))
+        {
+            if (const SemDeclHeader* DefHdr = Session.findLoadedDeclHeader(Skeleton.TemplateDef); DefHdr != nullptr)
+            {
+                const bool IsNominal = DefHdr->Kind == SemDeclKind::Struct || DefHdr->Kind == SemDeclKind::Class || DefHdr->Kind == SemDeclKind::Union || DefHdr->Kind == SemDeclKind::Enum || DefHdr->Kind == SemDeclKind::Interface;
+                if (IsNominal)
+                {
+                    const auto OwnerSkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(Skeleton.TemplateDef));
+                    const std::size_t OwnerParamCount = (OwnerSkelRes && *OwnerSkelRes != nullptr) ? (*OwnerSkelRes)->Params.size() : Skeleton.Params.size();
+                    if (OwnerParamCount <= Slots.size())
+                    {
+                        bool AllOwnerBound = true;
+                        std::vector<hir::GenericArg> OwnerArgs;
+                        OwnerArgs.reserve(OwnerParamCount);
+                        for (std::size_t I = 0U; I < OwnerParamCount; ++I)
+                        {
+                            if (!Slots[I].Bound.has_value())
+                            {
+                                AllOwnerBound = false;
+                                break;
+                            }
+                            OwnerArgs.push_back(*Slots[I].Bound);
+                        }
+                        if (AllOwnerBound)
+                        {
+                            const auto* OwnerKey = Session.internMonomorphKey({.TemplateDef = Skeleton.TemplateDef, .CanonicalArgs = std::move(OwnerArgs)});
+                            const auto Existing = Session.typeTable().findNominal(Skeleton.TemplateDef, OwnerKey);
+                            Session.nameResolver().scope(SubstScope).BoundSelfType = Existing.has_value() ? *Existing : Session.typeTable().internNominalInstance(Skeleton.TemplateDef, *OwnerKey, hir::TypeFlags::None);
+                        }
+                    }
+                }
+                else if (DefHdr->Kind == SemDeclKind::Extend)
+                {
+                    if (const ValidatedExtend* ValidExt = Session.findValidatedExtend(Skeleton.TemplateDef); ValidExt != nullptr && ValidExt->Template != nullptr && ValidExt->TargetPattern != nullptr)
+                    {
+                        const std::size_t ExtParamCount = ValidExt->Template->Params.size();
+                        bool AllExtBound = ExtParamCount <= Slots.size();
+                        for (std::size_t I = 0U; AllExtBound && I < ExtParamCount; ++I)
+                        {
+                            if (!Slots[I].Bound.has_value())
+                            {
+                                AllExtBound = false;
+                            }
+                        }
+                        if (AllExtBound)
+                        {
+                            SfinaeDiagTrap Trap(Session.diagEmitter());
+                            const hir::TypeId TargetTy = Types.resolveTypeNode(ValidExt->TargetPattern, SubstScope, {}, TypePositionKind::GeneralTypeExpr, nullptr, true);
+                            if (!Trap.encounteredHardError() && TargetTy.valid() && TargetTy != Session.typeTable().builtinError())
+                            {
+                                Session.nameResolver().scope(SubstScope).BoundSelfType = TargetTy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return SubstScope;
     }
 
@@ -1048,6 +1105,46 @@ namespace ink::sema
         INK_RETURN_IF(Leaf.name() == nullptr || !Leaf.name()->isIdentifier(), true);
         const core::Name LeafName = Leaf.name()->identifier();
         const std::string_view LeafText = core::NamePool::instance().text(LeafName);
+
+        // Contextual Self match when deducing outer type/extend arguments from a member method (`static func unwrap(w: Self) -> T`).
+        if (Named->Segments.size() == 1U && Leaf.Suffixes.empty() && LeafText == "Self" && ast::isa<ast::FuncDecl>(Skeleton.AstDecl))
+        {
+            if (const SemDeclHeader* DefHdr = Session.findLoadedDeclHeader(Skeleton.TemplateDef); DefHdr != nullptr)
+            {
+                const bool IsNominal = DefHdr->Kind == SemDeclKind::Struct || DefHdr->Kind == SemDeclKind::Class || DefHdr->Kind == SemDeclKind::Union || DefHdr->Kind == SemDeclKind::Enum || DefHdr->Kind == SemDeclKind::Interface;
+                if (IsNominal)
+                {
+                    INK_RETURN_IF(ConcreteInfo.Kind != hir::SemTypeKind::NominalInstance || ConcreteInfo.NominalDef != DefHdr->Def || ConcreteInfo.InstanceKey == nullptr, false);
+                    const auto OwnerSkelRes = Session.unwrapModuleLoad(Session.getTemplateSkeleton(DefHdr->Def));
+                    const std::size_t OwnerParamCount = (OwnerSkelRes && *OwnerSkelRes != nullptr) ? (*OwnerSkelRes)->Params.size() : Skeleton.Params.size();
+                    INK_RETURN_IF(OwnerParamCount > Slots.size() || ConcreteInfo.InstanceKey->CanonicalArgs.size() != OwnerParamCount, false);
+                    for (std::size_t I = 0U; I < OwnerParamCount; ++I)
+                    {
+                        const hir::GenericArg& ArgVal = ConcreteInfo.InstanceKey->CanonicalArgs[I];
+                        if (Slots[I].Bound.has_value())
+                        {
+                            if (*Slots[I].Bound != ArgVal)
+                            {
+                                Slots[I].Conflict = true;
+                                return false;
+                            }
+                        }
+                        else
+                        {
+                            Slots[I].Bound = ArgVal;
+                        }
+                    }
+                    return true;
+                }
+                if (DefHdr->Kind == SemDeclKind::Extend)
+                {
+                    if (const ValidatedExtend* ValidExt = Session.findValidatedExtend(DefHdr->Def); ValidExt != nullptr && ValidExt->TargetPattern != nullptr)
+                    {
+                        return unifyPatternWithType(Skeleton, ValidExt->TargetPattern, Concrete, IsCallArgPosition, AllowConstPtrRelax, Slots, PackLocked, CallScope, Source, Span);
+                    }
+                }
+            }
+        }
 
         // Direct template type parameter match: `T`!
         if (Named->Segments.size() == 1U && Leaf.Suffixes.empty())

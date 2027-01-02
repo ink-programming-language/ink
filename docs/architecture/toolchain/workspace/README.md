@@ -47,3 +47,5 @@
 | `ink meta` | 分发至 `ink-meta`（`ink::inspect`） | [`inspect/meta.md`](../inspect/meta.md#arch-inspect-meta) |
 | `ink ffi` | 分发至 `ink-ffi`（`ink::ffigen`） | [`ecosystem/ffigen.md`](../ecosystem/ffigen.md#arch-ecosystem-ffigen) |
 | `ink demangle` | 分发至 `ink-demangle`（`ink::demangle`，`--with-meta` 由 `ink::inspect` 适配） | [`inspect/demangle.md`](../inspect/demangle.md#arch-inspect-demangle) |
+| `ink lsp` | 分发至 `ink-lsp`（`ink::lsp`） | [`ide/lsp.md`](../ide/lsp.md#arch-ide-lsp) |
+| `ink link` | 分发至 `ink-link`（`ink::linker`） | [`driver/linker.md`](../driver/linker.md#arch-driver-linker) |
