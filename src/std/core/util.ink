@@ -1,5 +1,8 @@
 // Internal helper utilities for std.core (multi-module std.core.util).
 
+// Maximum legal byte length for a heap-backed Ink string (excluding SSO inlineTag & staticTag bits).
+public comptime const StringMaxLen: usize = (cast[usize](1) << cast[u32](typeInfo(usize).size.value() * 8 - 2)) - 1;
+
 // Shared ASCII hex nibble encoding and decoding helpers.
 public func hexDigit(nibble: u8, uppercase: bool) -> u8 {
     const n = nibble & 0x0F;
@@ -403,8 +406,9 @@ public func countOnesU64(v: u64) -> u32 {
 }
 
 public func leadingZerosU64(v: u64, bitWidth: u32) -> u32 {
+    const w: u32 = if (bitWidth > 64) cast[u32](64) else bitWidth;
     if (v == 0) {
-        return bitWidth;
+        return w;
     }
     var x: u64 = v;
     var n: u32 = 0;
@@ -414,7 +418,7 @@ public func leadingZerosU64(v: u64, bitWidth: u32) -> u32 {
     if ((x & 0xF000000000000000) == 0) { n += 4; x = x << 4; }
     if ((x & 0xC000000000000000) == 0) { n += 2; x = x << 2; }
     if ((x & 0x8000000000000000) == 0) { n += 1; }
-    const pad: u32 = 64 - bitWidth;
+    const pad: u32 = 64 - w;
     return if (n >= pad) (n - pad) else cast[u32](0);
 }
 

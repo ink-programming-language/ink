@@ -789,6 +789,46 @@ namespace ink::sema
             {
                 AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::MutexGuardType, Header, "MutexGuard", core::ConcurrencyModulePath);
             }
+            else if (Header.Kind == SemDeclKind::Struct && Name == "RwLock")
+            {
+                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockType, Header, "RwLock", core::ConcurrencyModulePath);
+                const auto MembersRes = Session.unwrapModuleLoad(Session.getExpandedContainer(Header.Def, nullptr));
+                if (const auto* Members = MembersRes ? *MembersRes : nullptr)
+                {
+                    for (const hir::DefId MDef : Members->OrderedDecls)
+                    {
+                        const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                        if (MHdr && MHdr->Kind == SemDeclKind::Method && MHdr->Visibility == frontend::ast::VisibilityKind::Public && !MHdr->IsStatic && MHdr->Name != core::NAME_None)
+                        {
+                            const std::string_view MName = Pool.text(MHdr->Name);
+                            if (MName == "read")
+                            {
+                                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockRead, *MHdr, "RwLock.read", core::ConcurrencyModulePath);
+                            }
+                            else if (MName == "tryRead")
+                            {
+                                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockTryRead, *MHdr, "RwLock.tryRead", core::ConcurrencyModulePath);
+                            }
+                            else if (MName == "write")
+                            {
+                                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockWrite, *MHdr, "RwLock.write", core::ConcurrencyModulePath);
+                            }
+                            else if (MName == "tryWrite")
+                            {
+                                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockTryWrite, *MHdr, "RwLock.tryWrite", core::ConcurrencyModulePath);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (Header.Kind == SemDeclKind::Struct && Name == "RwLockReadGuard")
+            {
+                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockReadGuardType, Header, "RwLockReadGuard", core::ConcurrencyModulePath);
+            }
+            else if (Header.Kind == SemDeclKind::Struct && Name == "RwLockWriteGuard")
+            {
+                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::RwLockWriteGuardType, Header, "RwLockWriteGuard", core::ConcurrencyModulePath);
+            }
         }
 
         for (const auto& [Kind, Name] : std::array<std::pair<WellKnownItemKind, std::string_view>, 8U>{{
@@ -806,6 +846,73 @@ namespace ink::sema
             {
                 Session.diagEmitter().reportError<core::DiagnosticKind::SemaBootstrapItemMissing>(ModSource, {}, Name, core::ConcurrencyModulePath);
                 AllOk = false;
+            }
+        }
+        return AllOk;
+    }
+
+    bool DeclExpander::bindDebugModuleDeclarations(SemaSession& Session, ModuleId DebugModule)
+    {
+        const SourceModuleProvider* SrcMod = Session.getSourceModule(DebugModule);
+        INK_RETURN_IF(SrcMod == nullptr, false);
+        const hir::DefId ModDef = SrcMod->moduleDef();
+        auto& Pool = core::NamePool::instance();
+        bool AllOk = true;
+        for (const SemDeclHeader& Header : Session.declHeadersInModule(DebugModule))
+        {
+            if (Header.OwnerDef != ModDef || Header.Name == core::NAME_None || Header.Visibility != frontend::ast::VisibilityKind::Public)
+            {
+                continue;
+            }
+            if (Header.Kind == SemDeclKind::Function && Pool.text(Header.Name) == "isDebugBuild")
+            {
+                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::IsDebugBuildFunc, Header, "isDebugBuild", core::DebugModulePath);
+            }
+        }
+        return AllOk;
+    }
+
+    bool DeclExpander::bindTaskSyncModuleDeclarations(SemaSession& Session, ModuleId TaskSyncModule)
+    {
+        const SourceModuleProvider* SrcMod = Session.getSourceModule(TaskSyncModule);
+        INK_RETURN_IF(SrcMod == nullptr, false);
+        const hir::DefId ModDef = SrcMod->moduleDef();
+        auto& Pool = core::NamePool::instance();
+        bool AllOk = true;
+        for (const SemDeclHeader& Header : Session.declHeadersInModule(TaskSyncModule))
+        {
+            if (Header.OwnerDef != ModDef || Header.Name == core::NAME_None || Header.Visibility != frontend::ast::VisibilityKind::Public)
+            {
+                continue;
+            }
+            const std::string_view Name = Pool.text(Header.Name);
+            if (Header.Kind == SemDeclKind::Struct && Name == "AsyncMutex")
+            {
+                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::AsyncMutexType, Header, "AsyncMutex", core::TaskSyncModulePath);
+                const auto MembersRes = Session.unwrapModuleLoad(Session.getExpandedContainer(Header.Def, nullptr));
+                if (const auto* Members = MembersRes ? *MembersRes : nullptr)
+                {
+                    for (const hir::DefId MDef : Members->OrderedDecls)
+                    {
+                        const auto* MHdr = Session.findLoadedDeclHeader(MDef);
+                        if (MHdr && MHdr->Kind == SemDeclKind::Method && MHdr->Visibility == frontend::ast::VisibilityKind::Public && !MHdr->IsStatic && MHdr->Name != core::NAME_None)
+                        {
+                            const std::string_view MName = Pool.text(MHdr->Name);
+                            if (MName == "lock")
+                            {
+                                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::AsyncMutexLock, *MHdr, "AsyncMutex.lock", core::TaskSyncModulePath);
+                            }
+                            else if (MName == "tryLock")
+                            {
+                                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::AsyncMutexTryLock, *MHdr, "AsyncMutex.tryLock", core::TaskSyncModulePath);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (Header.Kind == SemDeclKind::Struct && Name == "AsyncMutexGuard")
+            {
+                AllOk &= bindUniqueWellKnown(Session, WellKnownItemKind::AsyncMutexGuardType, Header, "AsyncMutexGuard", core::TaskSyncModulePath);
             }
         }
         return AllOk;

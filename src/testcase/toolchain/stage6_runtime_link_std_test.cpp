@@ -3677,7 +3677,7 @@ public func main() -> i32 {
     if (DropCount != 3) { return 15; }
 
     const btm = top.iter().collect[BTreeMap[string, i32]]();
-    if (btm.len() != 2 || btm.valuesIter().sum() != 195 || btm.iterRef().map(lambda(kv) => *kv[1]).sum() != 195) { return 16; }
+    if (btm.len() != 2 || btm.valuesIter().sum() != 195 || btm.iterRef().map(lambda(e) => e->value()).sum() != 195) { return 16; }
 
     var bs = BitSet.withBits(128);
     bs.set(2);
@@ -3745,5 +3745,667 @@ public func main() -> i32 {
     return 100;
 }
 )INK");
+    }
+
+    // Verify industrial stdlib review fixes across all packages: BTreeEntry mut/ref iteration, Map SipHash/Entry, Sha256, Unicode 15.1 utf8proc, Url/Json private-field guard/ParseOptions, DateTime safety, fmt scientific/truncation/strconv re-exports, AsyncNotify cold-drop/notifyAll, Latch/Semaphore/Barrier handoff, Condvar(&MutexGuard), select2/AsyncRwLock/AsyncBarrier/AsyncOnceCell/withTaskGroup, and caller-side debugAssert folding.
+    TEST_F(Stage6SysrootFixture, StdIndustrialReviewRegressionSuite)
+    {
+        // 1. Core, derive, algo, hash, collections, and iter upgrades.
+        checkNativePackages({"std.core", "std.algo", "std.derive", "std.hash", "std.collections", "std.iter", "std.fmt", "std.task", "std.test"}, 71, R"INK(
+from std.core import Cell, Ordering, Result;
+from std.algo import equalRange, partitionPoint, sortByKey, unique;
+from std.derive import deriveClone, deriveDefault, deriveDisplay, deriveEq, deriveOrd;
+from std.hash import RandomState, Sha256, SipHasher24;
+from std.collections import BTreeMap, BTreeSet, BitSet, Deque, List, Map, MinHeap;
+from std.fmt import format;
+from std.iter import AsyncGenerator, AsyncIter;
+from std.task import Task, run;
+from std.test import assertApproxEqF32, assertEndsWith, assertEq, assertFalse, assertSliceEq, assertStartsWith, assertTrue, blackBox;
+import std.iter;
+
+public interface Greeter {
+    func tag(&const self) -> i32;
+}
+
+public struct LoudGreeter : Greeter {
+    public var code: i32;
+
+    public func __construct__(&self, code: i32) -> void {
+        self.code = code;
+    }
+
+    public func tag(&const self) -> i32 {
+        return self.code;
+    }
+}
+
+@deriveClone
+public struct GreeterHolder {
+    public const ref: &const Greeter;
+
+    public func __construct__(&self, ref: &const Greeter) -> void {
+        self.ref = ref;
+    }
+}
+
+@deriveEq
+@deriveOrd
+@deriveDisplay
+public struct Score {
+    public var level: i32;
+    public var points: i32;
+
+    public func __construct__(&self, level: i32, points: i32) -> void {
+        self.level = level;
+        self.points = points;
+    }
+}
+
+@deriveDisplay
+@deriveDefault
+public struct DefaultScore {
+    public var level: i32 = 7;
+    public var points: i32 = 42;
+}
+
+private async generator func asyncNums() -> AsyncGenerator[i32] {
+    yield 10;
+    yield 20;
+    yield 30;
+}
+
+private async func testAsyncIter() -> Task[i32] {
+    const total = await asyncNums().intoAsyncIter().fold[i32](0, lambda(acc: i32, x: i32) => acc + x);
+    return total;
+}
+
+public func main() -> i32 {
+    // optional, Result, Cell, Ordering, slice helpers
+    const optA = optional[i32](10);
+    assertTrue(optA.isSome());
+    assertFalse(optA.isNone());
+    assertEq(optA.map[i32](lambda(x: &const i32) => x * 2).valueOr(0), cast[i32](20));
+    assertTrue(optA.filter(lambda(x: &const i32) => x > 5).isSome());
+    assertTrue(Ordering.Less.reverse().isGt());
+
+    const c1 = Cell[i32](3);
+    const c2 = Cell[i32](9);
+    c1.swap(c2);
+    c1.update(lambda(v: i32) => v + 1);
+    assertEq(c1.get(), cast[i32](10));
+    assertEq(c2.get(), cast[i32](3));
+
+    const rOk = Result[i32, string].ok(5).andThen[i32](lambda(x: i32) => Result[i32, string].ok(x + 7));
+    assertEq(rOk.value(), cast[i32](12));
+
+    // @deriveClone on interface ref, @deriveDefault with field defaults, @deriveOrd, @deriveDisplay
+    const g = LoudGreeter(99);
+    const h1 = GreeterHolder(g);
+    const h2 = h1.clone();
+    assertEq(h2.ref.tag(), cast[i32](99));
+
+    const defScore = DefaultScore.defaultValue();
+    assertEq(defScore.level, cast[i32](7));
+    assertEq(defScore.points, cast[i32](42));
+    assertTrue(Score(1, 50) < Score(2, 10));
+    assertStartsWith(format("{}", defScore), "example.DefaultScore(");
+    assertEndsWith(format("{}", defScore), "42)");
+
+    // std.algo: sortByKey, partitionPoint, equalRange, unique
+    var arr: array[i32, 6] = [4, 2, 2, 5, 1, 2];
+    const msl: mut_slice[i32] = arr;
+    sortByKey[i32, i32](msl, lambda(x: &const i32) => x);
+    const sl: slice[i32] = arr;
+    const (lo, hi) = equalRange[i32](sl, 2);
+    assertEq(lo, cast[usize](1));
+    assertEq(hi, cast[usize](4));
+    assertEq(partitionPoint[i32](sl, lambda(x: &const i32) => x < 4), cast[usize](4));
+    const ulen = unique[i32](msl);
+    assertEq(ulen, cast[usize](4));
+    const expectedUniq: array[i32, 4] = [1, 2, 4, 5];
+    const euSlice: slice[i32] = expectedUniq;
+    assertSliceEq[i32](sl[0..ulen], euSlice);
+
+    // std.hash: FIPS 180-4 SHA-256("abc"), SipHasher24, RandomState
+    assertEq(Sha256.digestHex("abc".bytes()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const rs = RandomState();
+    var sh24 = SipHasher24.withKeys(1, 2);
+    sh24.write("ink".bytes());
+    assertTrue(sh24.finish() != 0 || rs.keys()[0] != 0 || rs.keys()[1] != 0);
+
+    // std.collections: Map.withRandomState + Entry + MinHeap + BTreeMap ref/mut/range/pop + BTreeSet algebra + BitSet Display
+    var rmap = Map[string, i32].withRandomState();
+    rmap.entry("hits").orInsert(10) += 5;
+    rmap.entry("hits").orInsert(99) += 1;
+    assertEq(*rmap.get("hits"), cast[i32](16));
+
+    var mh = MinHeap[i32]();
+    mh.push(30);
+    mh.push(10);
+    mh.push(20);
+    assertEq(mh.pop().value(), cast[i32](10));
+
+    var btm = BTreeMap[i32, i32]();
+    _ = btm.insert(10, 100);
+    _ = btm.insert(20, 200);
+    _ = btm.insert(30, 300);
+    _ = btm.insert(40, 400);
+    for (&e in btm) {
+        e.valueMut() += 1;
+    }
+    var refSum: i32 = 0;
+    for (&const e in btm) {
+        refSum += e.value();
+    }
+    assertEq(refSum, cast[i32](1004));
+    const rangeVals = btm.range(15, 35);
+    assertEq(rangeVals.len(), cast[usize](2));
+    var pf = btm.popFirst();
+    var pl = btm.popLast();
+    assertEq(pf.take()[0], cast[i32](10));
+    assertEq(pl.take()[0], cast[i32](40));
+
+    var s1 = BTreeSet[i32]();
+    _ = s1.insert(1); _ = s1.insert(2); _ = s1.insert(3);
+    var s2 = BTreeSet[i32]();
+    _ = s2.insert(2); _ = s2.insert(3); _ = s2.insert(4);
+    const inter = s1.intersectionWith(s2);
+    assertEq(inter.len(), cast[usize](2));
+    assertEq(s1.popFirst().value(), cast[i32](1));
+
+    var bs = BitSet.withBits(16);
+    assertTrue(bs.none());
+    bs.set(3);
+    assertTrue(bs.any());
+    assertStartsWith(format("{}", bs), "BitSet{3}");
+
+    // std.iter: sorted, chunked, partitionList, AsyncIter
+    const rawArr: array[i32, 5] = [5, 1, 4, 2, 3];
+    const sortedList = rawArr.iter().sorted().collectList();
+    assertEq(sortedList[0], cast[i32](1));
+    assertEq(sortedList[4], cast[i32](5));
+    const chunks = rawArr.iter().chunked(2).collectList();
+    assertEq(chunks.len(), cast[usize](3));
+    const (evens, odds) = rawArr.iter().partitionList(lambda(x: &const i32) => (x % 2) == 0);
+    assertEq(evens.len(), cast[usize](2));
+    assertEq(odds.len(), cast[usize](3));
+    assertEq(run[i32](testAsyncIter()), cast[i32](60));
+
+    // std.test helpers
+    assertApproxEqF32(cast[f32](1.0), cast[f32](1.000001));
+    assertEq(blackBox[i32](71), cast[i32](71));
+    return 71;
+}
+)INK");
+
+        // 2. fmt, io, path, fs, env, platform, ffi, time, math, rand, unicode, net, and encoding upgrades.
+        checkNativePackages({"std.fmt", "std.io", "std.path", "std.fs", "std.env", "std.platform", "std.ffi", "std.time", "std.math", "std.rand", "std.unicode", "std.net", "std.encoding", "std.task", "std.test", "std.collections"}, 72, R"INK(
+from std.collections import List, Map, Set;
+from std.core import Result, fromUtf8;
+from std.fmt import StringBuilder, format, parseF64, parseI32;
+from std.io import BufReader, ByteBuffer, IoError, IoErrorKind, LineWriter, SeekFrom;
+from std.path import Path, PathBuf;
+from std.fs import File, OpenOptions, createDirAll, removeDirAll, tryExists;
+from std.env import joinPaths, splitPaths, tempDir;
+from std.platform import LINE_ENDING, POINTER_BITS;
+from std.ffi import CStr, OsString;
+from std.time import DateTime, Duration, Weekday;
+from std.math import FpCategory, checkedLcm, checkedPow, divEuclid, remEuclid;
+import std.math;
+from std.rand import OsRng, Xoshiro256, rangeU64Inclusive;
+from std.unicode import UNICODE_VERSION, caseFold, decodeUtf16Le, decodeUtf16Lossy, encodeUtf16Le, eqIgnoreCase, graphemes, isNfc, normalizeNfc, normalizeNfd, strWidth;
+from std.net import Ipv6Addr, SocketAddr, asyncLookupHost;
+from std.encoding import JsonValue, ParseOptions, Url;
+from std.encoding.base64 import decodeNoPad, decodeStrict, encode, encodeNoPad;
+from std.encoding.hex import decodeBytes as hexDecodeBytes;
+from std.encoding.json import fromJson, parseWithOptions, toJson;
+from std.task import ThreadPool, run;
+from std.test import assertEq, assertFalse, assertTrue;
+
+public enum Color {
+    case Red = 0, Green = 1, Blue = 2;
+}
+
+public struct Payload {
+    public var color: Color;
+    public var ch: char;
+    public var pair: tuple[i32, string];
+    public var tags: Set[i32];
+    public var counts: Map[string, i32];
+
+    public func __construct__(&self, color: Color, ch: char, pair: tuple[i32, string], tags: Set[i32], counts: Map[string, i32]) -> void {
+        self.color = color;
+        self.ch = ch;
+        self.pair = move(pair);
+        self.tags = move(tags);
+        self.counts = move(counts);
+    }
+}
+
+public func main() -> i32 {
+    // std.fmt: strconv re-exports, scientific, string precision, negative +x fix, IoError formatting, StringBuilder pop/truncate
+    assertEq(parseI32("42").value(), cast[i32](42));
+    assertTrue(parseF64("3.5").isOk());
+    assertEq(format("{:.3}", "abcdef"), "abc");
+    assertEq(format("{:e}", 1234.5), "1.234500e3");
+    assertEq(format("{:+x}", cast[i8](-1)), "ff");
+    assertEq(format("{:+}", cast[i8](15)), "+15");
+    assertTrue("disk full" in format("{}", IoError(IoErrorKind.StorageFull, "disk full")));
+    var sb = StringBuilder();
+    sb.pushStr("abcd");
+    const poppedChar = sb.pop();
+    assertEq(poppedChar.value(), 'd');
+    sb.truncate(2);
+    assertEq(move(sb).intoString(), "ab");
+
+    // std.io: BufReader fillBuf/consume/readUntil/lines & LineWriter
+    var mem = ByteBuffer();
+    _ = mem.write("alpha\nbeta\n".bytes());
+    _ = mem.seek(SeekFrom.start(0));
+    var br = BufReader[ByteBuffer](move(mem));
+    var untilRes = br.readUntil(cast[u8](10));
+    assertEq(untilRes.value().len(), cast[usize](6));
+    assertEq(br.readLine().value().value(), "beta");
+
+    var sink = ByteBuffer();
+    var lw = LineWriter[ByteBuffer](move(sink));
+    _ = lw.write("hi\nthere".bytes());
+    var innerRes = move(lw).intoInner();
+    const inner = innerRes.take();
+    assertEq(inner.asBytes().len(), cast[usize](8));
+
+    // std.path, std.env, std.platform, std.ffi
+    assertTrue(POINTER_BITS >= 32 && !LINE_ENDING.isEmpty());
+    const p = Path("/a/b/c.txt");
+    assertEq(p.relativeTo(Path("/a/d")).value().toSlash(), "../b/c.txt");
+    assertTrue(p.typedComponents().len() >= 4);
+    var pList = List[PathBuf]();
+    pList.push(PathBuf("/tmp/one"));
+    pList.push(PathBuf("/tmp/two"));
+    const joined = joinPaths(pList.asSlice());
+    assertEq(splitPaths(joined).len(), cast[usize](2));
+    assertTrue(CStr.fromPtrChecked(nullptr).isNone());
+    const osStr = OsString.fromString("native");
+    assertEq(osStr.toString().value(), "native");
+
+    // std.fs: readAt, writeAt, tryClone, tryExists, removeDirAll
+    var tmpRes = tempDir();
+    const baseDir = tmpRes.take().join("ink_std_review_fs_72");
+    _ = removeDirAll(baseDir);
+    assertTrue(createDirAll(baseDir.join("sub")).isOk());
+    const fPath = baseDir.join("sub").join("data.txt");
+    {
+        var opts = OpenOptions();
+        _ = opts.read(true).write(true).create(true).truncate(true);
+        var fRes = opts.open(fPath);
+        var f = fRes.take();
+        assertEq(f.writeAt(0, "hello world".bytes()).value(), cast[usize](11));
+        assertEq(f.writeAt(6, "INK".bytes()).value(), cast[usize](3));
+        var f2Res = f.tryClone();
+        var f2 = f2Res.take();
+        var rb: array[u8, 11] = [0; 11];
+        const rslice: mut_slice[u8] = rb;
+        assertEq(f2.readAt(0, rslice).value(), cast[usize](11));
+        var utf8Res = fromUtf8(rb);
+        assertEq(utf8Res.take(), "hello INKld");
+    }
+    assertTrue(tryExists(fPath).value());
+    assertTrue(removeDirAll(baseDir).isOk());
+    assertFalse(tryExists(baseDir).value());
+
+    // std.time: DateTime validation, weekday/dayOfYear, mutated-field formatting safety, leap second
+    const leap = DateTime.tryNew(2024, 2, 29, 12, 0, 0, 0);
+    assertTrue(leap.isOk());
+    assertTrue(leap.value().weekday() == Weekday.Thursday);
+    assertEq(leap.value().dayOfYear(), cast[u32](60));
+    assertTrue(DateTime.tryNew(2023, 2, 29, 0, 0, 0, 0).isErr());
+    var badDt = leap.value();
+    badDt.year = -999999;
+    badDt.month = 999;
+    badDt.nanosecond = 2000000000;
+    assertTrue(!badDt.toRfc3339().isEmpty());
+    const ls = DateTime.parseRfc3339("1990-12-31T23:59:60Z").value();
+    assertEq(ls.second, cast[u32](59));
+    assertEq(ls.nanosecond, cast[u32](999999999));
+    assertEq(Duration.fromMins(2).asSecs(), cast[u64](120));
+    assertTrue(Duration.tryFromSecsF64(-1.0).isNone());
+    assertEq(Duration.fromSecs(3).checkedMul(4).value().asSecs(), cast[u64](12));
+
+    // std.math & std.rand
+    assertTrue((cast[f64](1.5)).classify() == FpCategory.Normal);
+    assertEq((cast[f64](2.5)).roundEven(), 2.0);
+    assertEq((cast[f64](3.5)).roundEven(), 4.0);
+    assertEq(checkedLcm(12, 18).value(), cast[u64](36));
+    assertEq(checkedPow(2, 10).value(), cast[i64](1024));
+    assertEq(divEuclid(-7, 3), cast[i64](-3));
+    assertEq(remEuclid(-7, 3), cast[i64](2));
+
+    var rngRes = Xoshiro256.tryFromEntropy();
+    var rng = rngRes.take();
+    rng.jump();
+    const rv = rangeU64Inclusive[Xoshiro256](rng, 5, 5);
+    assertEq(rv, cast[u64](5));
+    var osRng = OsRng();
+    var randBuf: array[u8, 8] = [0; 8];
+    const randMut: mut_slice[u8] = randBuf;
+    assertTrue(osRng.tryFillBytes(randMut).isOk());
+
+    // std.unicode (utf8proc 2.9.0 / Unicode 15.1)
+    assertEq(UNICODE_VERSION, "15.1.0");
+    const decomp = "e\u0301";
+    const comp = normalizeNfc(decomp);
+    assertEq(comp, "\u00E9");
+    assertTrue(isNfc(comp));
+    assertEq(normalizeNfd(comp), decomp);
+    assertEq(caseFold("Stra\u00DFe"), "strasse");
+    assertTrue(eqIgnoreCase("STRASSE", "Stra\u00DFe"));
+    assertEq(strWidth("A\u4E2D"), cast[usize](3));
+    assertEq(graphemes("a" + decomp + "b").len(), cast[usize](3));
+    const u16le = encodeUtf16Le("hi\u4E2D");
+    assertEq(decodeUtf16Le(u16le.asSlice()).value(), "hi\u4E2D");
+    const badSurr: array[u16, 2] = [0xD800, 0x0041];
+    const badSurrSlice: slice[u16] = badSurr;
+    assertEq(decodeUtf16Lossy(badSurrSlice), "\uFFFDA");
+
+    // std.net: RFC 5952 IPv4-mapped + scopeId + asyncLookupHost
+    assertEq(Ipv6Addr.parse("::ffff:192.0.2.1").value().toString(), "::ffff:192.0.2.1");
+    const scoped = SocketAddr.parse("[fe80::1%7]:8080").value();
+    assertEq(scoped.scopeId, cast[u32](7));
+    assertEq(scoped.toString(), "[fe80::1%7]:8080");
+    const pool = ThreadPool(1);
+    const resolved = run[Result[List[SocketAddr], IoError]](asyncLookupHost("localhost", 8080, pool));
+    assertTrue(resolved.isOk() && resolved.value().len() >= 1);
+
+    // std.encoding: Url, base64 strict/noPad, hex bytes, JSON ParseOptions/line/col/types/deep-drop
+    const url = Url.parse("https://user@example.com:8443/a/b?k=1#frag").value();
+    assertEq(url.scheme, "https");
+    assertEq(url.host, "example.com");
+    assertEq(url.port.value(), cast[u16](8443));
+    assertEq(url.path, "/a/b");
+    assertEq(url.query.value(), "k=1");
+    assertEq(url.fragment.value(), "frag");
+
+    const b64Pad = encode("ink!".bytes());
+    assertTrue(decodeStrict(b64Pad).isOk());
+    assertTrue(decodeNoPad(b64Pad).isErr());
+    const b64No = encodeNoPad("ink!".bytes());
+    assertTrue(decodeNoPad(b64No).isOk());
+    assertTrue(decodeStrict(b64No).isErr());
+    assertEq(hexDecodeBytes("696e6b".bytes()).value().len(), cast[usize](3));
+
+    var dupOpts = ParseOptions();
+    dupOpts.rejectDuplicateKeys = true;
+    const dupRes = parseWithOptions("{\"a\":1,\"a\":2}", dupOpts);
+    assertTrue(dupRes.isErr());
+    const errRes = parseWithOptions("{\n  \"a\": @\n}", dupOpts);
+    assertTrue(errRes.isErr() && errRes.error().line == 2);
+
+    var tags = Set[i32]();
+    _ = tags.insert(3);
+    _ = tags.insert(9);
+    var counts = Map[string, i32]();
+    _ = counts.insert("x", 11);
+    const pObj = Payload(Color.Green, 'Z', (7, "ok"), move(tags), move(counts));
+    const jv = toJson[Payload](pObj);
+    assertEq(*jv.get("color")->asString(), "Green");
+    var backRes = fromJson[Payload](jv);
+    const back = backRes.take();
+    assertTrue(back.color == Color.Green);
+    assertEq(back.ch, 'Z');
+    assertEq(back.pair[0], cast[i32](7));
+    assertTrue(9 in back.tags);
+    assertEq(*back.counts.get("x"), cast[i32](11));
+
+    // Deep nested JSON iterative drop check (no stack overflow)
+    var deep = JsonValue.fromInt(1);
+    for (var i: i32 = 0; i < 64; i += 1) {
+        var wrap = JsonValue.array();
+        wrap.push(move(deep));
+        deep = move(wrap);
+    }
+    return 72;
+}
+)INK");
+
+        // 3. atomic, concurrency, task, debug, and test upgrades.
+        checkNativePackages({"std.atomic", "std.concurrency", "std.task", "std.memory", "std.time", "std.debug", "std.test"}, 73, R"INK(
+from std.atomic import Atomic, AtomicPtr, MemoryOrder, spinLoopHint;
+from std.concurrency import AtomicBool, AtomicUsize, Barrier, Condvar, Latch, Mutex, OnceCell, Semaphore, Thread, boundedChannel, unboundedChannel;
+from std.core import Result;
+from std.debug import Backtrace, debugAssert, debugAssertLazy, isDebugBuild;
+from std.memory import Arc;
+from std.task import Either, Interval, MissedTickBehavior, Task, TaskGroup, ThreadPool, run, select2, sleep, withTaskGroup, yieldNow;
+from std.task.sync import AsyncBarrier, AsyncNotify, AsyncOnceCell, AsyncRwLock;
+from std.task.channel import boundedAsyncChannel;
+from std.time import Duration;
+from std.test import assertEq, assertFalse, assertTrue;
+
+private async func fastInt() -> Task[i32] {
+    await yieldNow();
+    return 55;
+}
+
+private async func slowStr() -> Task[string] {
+    await sleep(Duration.fromMillis(200));
+    return "slow";
+}
+
+private async func runGroupBody(g: &TaskGroup, ab: AsyncBarrier, cell: AsyncOnceCell[i32]) -> Task[i32] {
+    var h1 = g.spawn[bool](ab.wait());
+    var h2 = g.spawn[bool](ab.wait());
+    const b1 = await move(h1).wait();
+    const b2 = await move(h2).wait();
+    assertTrue((b1 && !b2) || (!b1 && b2), "async-barrier");
+    const p = await cell.getOrInit(lambda() -> Task[i32] { return fastInt(); });
+    return *p;
+}
+
+private async func asyncSuite() -> Task[i32] {
+    // 1. AsyncNotify cold-drop must NOT lose stored permit!
+    const n = AsyncNotify();
+    n.notifyOne();
+    {
+        var unused = n.notified();
+        _ = &unused;
+    }
+    // Stored permit must still be available when awaited!
+    await n.notified();
+
+    // 2. Heterogeneous select2
+    var pick = await select2[i32, string](fastInt(), slowStr());
+    assertTrue(pick.isFirst(), "select2");
+    assertEq(move(pick).takeFirst(), cast[i32](55));
+
+    // 3. Interval cold-drop & MissedTickBehavior
+    var iv = Interval.every(Duration.fromMillis(5));
+    iv.setMissedTickBehavior(MissedTickBehavior.Skip);
+    {
+        var coldTick = iv.tick();
+        _ = &coldTick;
+    }
+    await iv.tick();
+
+    // 4. AsyncRwLock, AsyncBarrier, AsyncOnceCell, withTaskGroup
+    const rw = AsyncRwLock[i32](10);
+    {
+        const r1 = await rw.read();
+        const r2 = await rw.read();
+        assertEq(*r1 + *r2, cast[i32](20));
+    }
+    {
+        var w = await rw.write();
+        w.getMut() = 35;
+    }
+    assertEq(*(await rw.read()), cast[i32](35));
+
+    const ab = AsyncBarrier(2);
+    const cell = AsyncOnceCell[i32]();
+    const grpSum = await withTaskGroup[i32](lambda[ab = ab.clone(), cell = cell.clone()](g: &TaskGroup) -> Task[i32] {
+        return runGroupBody(g, ab.clone(), cell.clone());
+    });
+    assertEq(grpSum, cast[i32](55));
+
+    // 5. Arc[ThreadPool] (&const self submitClosure) & boundedAsyncChannel
+    const pool = Arc[ThreadPool].make(cast[usize](1));
+    const squared = await pool.get().submitClosure[i32](lambda() -> i32 { return 6 * 6; });
+    assertEq(squared, cast[i32](36));
+
+    const (atx, arx) = boundedAsyncChannel[i32](2);
+    assertTrue(atx.trySend(1), "async-chan-1");
+    assertTrue(atx.trySend(2), "async-chan-2");
+    assertFalse(atx.trySend(3), "async-chan-3");
+    assertEq((await arx.recv()).value(), cast[i32](1));
+    return 73;
+}
+
+public func main() -> i32 {
+    // std.atomic upgrades
+    spinLoopHint();
+    const ab: AtomicBool = Atomic[bool](false);
+    assertFalse(ab.fetchOr(true), "ab-or");
+    assertTrue(ab.fetchXor(true), "ab-xor");
+    assertFalse(ab.fetchAnd(true), "ab-and");
+    const au: AtomicUsize = Atomic[usize](4);
+    assertEq(au.load(), cast[usize](4));
+
+    var x1: i32 = 1;
+    var x2: i32 = 2;
+    const ap = AtomicPtr[i32](addrOf(x1));
+    const prevPtr = ap.fetchUpdate(MemoryOrder.AcqRel, MemoryOrder.Acquire, lambda[p2 = addrOf(x2)](cur: *i32) -> optional[*i32] {
+        _ = cur;
+        return optional[*i32](p2);
+    });
+    assertTrue(prevPtr.hasValue() && prevPtr.value() == addrOf(x1), "ap-prev");
+    assertTrue(ap.load() == addrOf(x2), "ap-new");
+
+    // Condvar paired directly with MutexGuard[T] + waitWhile
+    const m = Arc[Mutex[i32]].make(cast[i32](0));
+    const cv = Arc[Condvar].make();
+    const m2 = m.clone();
+    const cv2 = cv.clone();
+    var th = Thread.spawnVoid(lambda[m2 = move(m2), cv2 = move(cv2)]() -> void {
+        var g = m2.get().lock();
+        g.getMut() = 9;
+        cv2.get().notifyOne();
+    });
+    {
+        var g = m.get().lock();
+        cv.get().waitWhile[i32](g, lambda(v: &const i32) => v < 9);
+        assertEq(*g, cast[i32](9));
+    }
+    move(th).join();
+
+    // Latch & Semaphore handoff-destruction stress
+    for (var iter: i32 = 0; iter < 16; iter += 1) {
+        const lptr = new Latch(1);
+        var lt = Thread.spawnVoid(lambda[lptr]() -> void { lptr->countDown(); });
+        lptr->wait();
+        delete lptr;
+        move(lt).join();
+
+        const sptr = new Semaphore(0);
+        var st = Thread.spawnVoid(lambda[sptr]() -> void { sptr->release(1); });
+        sptr->acquire(1);
+        delete sptr;
+        move(st).join();
+    }
+
+    // OnceCell getOrTryInit, getMut, take
+    var oc = OnceCell[i32]();
+    const errTry = oc.getOrTryInit[string](lambda() -> Result[i32, string] { return Result[i32, string].err("fail"); });
+    assertTrue(errTry.isErr(), "oc-err");
+    const okTry = oc.getOrTryInit[string](lambda() -> Result[i32, string] { return Result[i32, string].ok(12); });
+    assertTrue(okTry.isOk() && *okTry.value() == 12, "oc-ok");
+    *oc.getMut() = 19;
+    assertEq(oc.take().value(), cast[i32](19));
+    assertFalse(oc.isInitialized(), "oc-empty");
+
+    // Sync boundedChannel / unboundedChannel / Result APIs / Receiver.__iter__
+    const (btx, brx) = boundedChannel[i32](1);
+    assertTrue(btx.trySendResult(10).isOk(), "btx-1");
+    const fullErr = btx.trySendResult(20);
+    assertTrue(fullErr.isErr() && fullErr.error().isFull() && fullErr.error().value == 20, "btx-full");
+    assertEq(brx.tryRecvResult().value(), cast[i32](10));
+    btx.close();
+    const (utx, urx) = unboundedChannel[i32]();
+    assertTrue(utx.send(4), "utx-4");
+    assertTrue(utx.send(5), "utx-5");
+    utx.close();
+    var sum: i32 = 0;
+    for (v in urx) { sum += v; }
+    assertEq(sum, cast[i32](9));
+
+    // std.debug Backtrace non-zero capture + debugAssert + debugAssertLazy
+    const bt = Backtrace.capture(8);
+    assertTrue(bt.len() > 0, "bt-len");
+    debugAssert(isDebugBuild() || !isDebugBuild());
+    debugAssertLazy(lambda() -> bool { return true; }, lambda() -> string { return "never"; });
+
+    return run[i32](asyncSuite());
+}
+)INK");
+
+        // 4. Verify fromJson rejects structs with non-public fields at compile time (encapsulation safety).
+        {
+            TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            const fs::path Src = Temp.path() / "private_json.ink";
+            writeFile(Src, R"INK(
+from std.encoding.json import JsonValue, fromJson;
+
+private struct SecretBox {
+    private var secret: i32;
+    public var label: string;
+
+    public func __construct__(&self, secret: i32, label: string) -> void {
+        self.secret = secret;
+        self.label = move(label);
+    }
+}
+
+public func main() -> i32 {
+    const j = JsonValue.object();
+    _ = fromJson[SecretBox](j);
+    return 0;
+}
+)INK");
+            const fs::path Exe = Temp.path() / "private_json.exe";
+            std::vector<std::string> Args = {pathString(Src), "--sysroot", pathString(SysrootDir), "--crate-type=bin", "--emit=link", defaultLinkerFlag(), "-o", pathString(Exe)};
+            const auto Externs = stdDepFlags({"std.encoding"});
+            Args.insert(Args.end(), Externs.begin(), Externs.end());
+            const auto Res = runProcess(inkcExe(), Args, 60000U);
+            ASSERT_TRUE(Res.Launched && Res.Exited);
+            EXPECT_NE(Res.ExitCode, core::ToolExitCode::Success) << "fromJson unexpectedly accepted a struct with private fields";
+            EXPECT_NE(Res.Stderr.find("private/internal"), std::string::npos) << Res.Stderr;
+        }
+
+        // 5. Verify caller-side std.debug.isDebugBuild() and debugAssert/debugAssertLazy fold to false in Release mode even against a Debug-built sysroot.
+        {
+            TemporaryDirectory Temp;
+            ASSERT_FALSE(Temp.path().empty());
+            const fs::path Src = Temp.path() / "release_debug_assert.ink";
+            writeFile(Src, R"INK(
+from std.debug import debugAssert, debugAssertLazy, isDebugBuild, panic;
+
+public func main() -> i32 {
+    if (isDebugBuild()) {
+        return 1;
+    }
+    debugAssert(false, "must be stripped in caller Release mode");
+    debugAssertLazy(lambda() -> bool { panic("predicate must not run in Release mode"); }, lambda() -> string { return "nope"; });
+    return 0;
+}
+)INK");
+            const fs::path Exe = Temp.path() / "release_debug_assert.exe";
+            std::vector<std::string> Args = {pathString(Src), "--sysroot", pathString(SysrootDir), "--build-mode=release", "--crate-type=bin", "--emit=link", defaultLinkerFlag(), "-o", pathString(Exe)};
+            const auto Externs = stdDepFlags({"std.debug"});
+            Args.insert(Args.end(), Externs.begin(), Externs.end());
+            const auto BuildRes = runProcess(inkcExe(), Args, 60000U);
+            ASSERT_TRUE(BuildRes.Launched && BuildRes.Exited);
+            ASSERT_EQ(BuildRes.ExitCode, core::ToolExitCode::Success) << BuildRes.Stderr;
+            const auto RunRes = runProcess(Exe, {}, 15000U);
+            ASSERT_TRUE(RunRes.Launched && RunRes.Exited);
+            EXPECT_EQ(RunRes.ExitCode, 0) << RunRes.Stderr;
+        }
     }
 } // namespace ink::toolchain::test

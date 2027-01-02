@@ -1,8 +1,9 @@
-// std.task.sync — Cancellation-safe DeferAction, WaitQueue, CancellationToken, AsyncNotify, AsyncSemaphore, and AsyncMutex.
+// std.task.sync — Cancellation-safe DeferAction, WaitQueue, CancellationToken, AsyncNotify, AsyncSemaphore, AsyncMutex, AsyncRwLock, AsyncBarrier, and AsyncOnceCell.
 
 from std.atomic import Atomic, MemoryOrder, atomicThreadFence;
 from std.collections import List;
 from std.concurrency import RawMutex;
+from std.core import MaybeUninit;
 from std.memory import Arc;
 from std.task import CompletionSource, Task, fromCallback;
 
@@ -433,6 +434,8 @@ public struct AsyncNotify {
 
     public func notifyAll(&const self) -> void {
         const s: &const NotifyState = self.state.get();
+        // Order against any prior user state store before observing waiterCount.
+        atomicThreadFence(MemoryOrder.SeqCst);
         if (s.waiterCount.load(MemoryOrder.Acquire) == 0) {
             return;
         }
@@ -452,10 +455,8 @@ public struct AsyncNotify {
         }
     }
 
+    // Never consumes storedPermits synchronously so dropping a cold Task[void] cannot lose a permit.
     public func notified(&const self) -> Task[void] {
-        if (self.state.get().storedPermits.exchange(0, MemoryOrder.AcqRel) != 0) {
-            return readyVoidTask();
-        }
         return waitNotifiedState(self.state.clone());
     }
 
@@ -748,6 +749,583 @@ public struct AsyncMutex {
             return optional[AsyncMutexGuard[T]]();
         }
         return optional[AsyncMutexGuard[T]](AsyncMutexGuard[T](permit.take(), self.inner.clone()));
+    }
+
+    public func clone(&const self) -> Self {
+        return Self(self.inner.clone(), 0);
+    }
+}
+
+// ============================================================================
+// AsyncRwLock[T] — Phase-fair, cancellation-safe async reader-writer lock
+// ============================================================================
+
+template[T: type] where (isMovable(T))
+#[noncopyable, nonmovable]
+private struct AsyncRwLockInner {
+    public var mtx: RawMutex;
+    #[mutable]
+    public var readers: usize;
+    #[mutable]
+    public var writerActive: bool;
+    #[mutable]
+    public var readWaiters: WaitQueue[DeferAction];
+    #[mutable]
+    public var writeWaiters: WaitQueue[DeferAction];
+    #[mutable]
+    public var data: T;
+
+    public func __construct__(&self, value: T) -> void {
+        self.mtx = RawMutex();
+        self.readers = 0;
+        self.writerActive = false;
+        self.readWaiters = WaitQueue[DeferAction]();
+        self.writeWaiters = WaitQueue[DeferAction]();
+        self.data = move(value);
+    }
+}
+
+template[T: type] where (isMovable(T))
+private func dispatchAsyncRwWaiters(inner: &const Arc[AsyncRwLockInner[T]], preferReaders: bool) -> void {
+    const s: &const AsyncRwLockInner[T] = inner.get();
+    var prefReaders = preferReaders;
+    while (true) {
+        var writerWake = optional[CompletionSource[DeferAction]]();
+        var readersWake = List[CompletionSource[DeferAction]]();
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (s.writerActive) {
+                return;
+            }
+            if (prefReaders) {
+                if (!s.readWaiters.isEmpty()) {
+                    readersWake = s.readWaiters.drainAll();
+                    s.readers += readersWake.len();
+                } elif (s.readers == 0 && !s.writeWaiters.isEmpty()) {
+                    writerWake = s.writeWaiters.popFront();
+                    s.writerActive = true;
+                } else {
+                    return;
+                }
+            } else {
+                if (s.readers == 0 && !s.writeWaiters.isEmpty()) {
+                    writerWake = s.writeWaiters.popFront();
+                    s.writerActive = true;
+                } elif (s.writeWaiters.isEmpty() && !s.readWaiters.isEmpty()) {
+                    readersWake = s.readWaiters.drainAll();
+                    s.readers += readersWake.len();
+                } else {
+                    return;
+                }
+            }
+        }
+        if (writerWake.hasValue()) {
+            const relay = inner.clone();
+            var guard = DeferAction(lambda[relay = move(relay)]() -> void {
+                releaseAsyncRwWrite[T](relay);
+            });
+            var unused = writerWake.value().tryComplete(move(guard));
+            if (!unused.hasValue()) {
+                return;
+            }
+            // Waiter was already cancelled; disarm relay and release writerActive before looping.
+            var ret = unused.take();
+            ret.disarm();
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                s.writerActive = false;
+            }
+            prefReaders = true;
+            continue;
+        }
+        if (!readersWake.isEmpty()) {
+            var failed: usize = 0;
+            for (var i: usize = 0; i < readersWake.len(); i += 1) {
+                const relay = inner.clone();
+                var guard = DeferAction(lambda[relay = move(relay)]() -> void {
+                    releaseAsyncRwRead[T](relay);
+                });
+                var unused = readersWake[i].tryComplete(move(guard));
+                if (unused.hasValue()) {
+                    var ret = unused.take();
+                    ret.disarm();
+                    failed += 1;
+                }
+            }
+            if (failed > 0) {
+                var needRedispatch = false;
+                {
+                    var g = s.mtx.lock();
+                    _ = &g;
+                    s.readers -= failed;
+                    if (s.readers == 0) {
+                        needRedispatch = true;
+                    }
+                }
+                if (needRedispatch) {
+                    prefReaders = false;
+                    continue;
+                }
+            }
+            return;
+        }
+        return;
+    }
+}
+
+template[T: type] where (isMovable(T))
+private func releaseAsyncRwRead(inner: &const Arc[AsyncRwLockInner[T]]) -> void {
+    const s: &const AsyncRwLockInner[T] = inner.get();
+    var becameZero = false;
+    {
+        var g = s.mtx.lock();
+        _ = &g;
+        if (s.readers > 0) {
+            s.readers -= 1;
+            if (s.readers == 0) {
+                becameZero = true;
+            }
+        }
+    }
+    if (becameZero) {
+        dispatchAsyncRwWaiters[T](inner, false);
+    }
+}
+
+template[T: type] where (isMovable(T))
+private func releaseAsyncRwWrite(inner: &const Arc[AsyncRwLockInner[T]]) -> void {
+    const s: &const AsyncRwLockInner[T] = inner.get();
+    {
+        var g = s.mtx.lock();
+        _ = &g;
+        s.writerActive = false;
+    }
+    dispatchAsyncRwWaiters[T](inner, true);
+}
+
+template[T: type] where (isMovable(T))
+private func acquireAsyncRwReadAction(inner: Arc[AsyncRwLockInner[T]]) -> Task[DeferAction] {
+    return fromCallback[DeferAction](lambda[inner = move(inner)](src: CompletionSource[DeferAction]) -> func() -> void {
+        const s: &const AsyncRwLockInner[T] = inner.get();
+        var id: u64 = 0;
+        var immediate = false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (!s.writerActive && s.writeWaiters.isEmpty()) {
+                s.readers += 1;
+                immediate = true;
+            } else {
+                id = s.readWaiters.push(src);
+            }
+        }
+        if (immediate) {
+            const relay = inner.clone();
+            var guard = DeferAction(lambda[relay = move(relay)]() -> void {
+                releaseAsyncRwRead[T](relay);
+            });
+            var unused = src.tryComplete(move(guard));
+            if (unused.hasValue()) {
+                var ret = unused.take();
+                ret.disarm();
+                releaseAsyncRwRead[T](inner);
+            }
+            return lambda[src = move(src)]() -> void {
+                src.confirmStopped();
+            };
+        }
+        return lambda[inner = inner.clone(), src = move(src), id]() -> void {
+            const sh: &const AsyncRwLockInner[T] = inner.get();
+            {
+                var g = sh.mtx.lock();
+                _ = &g;
+                _ = sh.readWaiters.removeById(id);
+            }
+            src.confirmStopped();
+        };
+    });
+}
+
+template[T: type] where (isMovable(T))
+private func acquireAsyncRwWriteAction(inner: Arc[AsyncRwLockInner[T]]) -> Task[DeferAction] {
+    return fromCallback[DeferAction](lambda[inner = move(inner)](src: CompletionSource[DeferAction]) -> func() -> void {
+        const s: &const AsyncRwLockInner[T] = inner.get();
+        var id: u64 = 0;
+        var immediate = false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (!s.writerActive && s.readers == 0) {
+                s.writerActive = true;
+                immediate = true;
+            } else {
+                id = s.writeWaiters.push(src);
+            }
+        }
+        if (immediate) {
+            const relay = inner.clone();
+            var guard = DeferAction(lambda[relay = move(relay)]() -> void {
+                releaseAsyncRwWrite[T](relay);
+            });
+            var unused = src.tryComplete(move(guard));
+            if (unused.hasValue()) {
+                var ret = unused.take();
+                ret.disarm();
+                releaseAsyncRwWrite[T](inner);
+            }
+            return lambda[src = move(src)]() -> void {
+                src.confirmStopped();
+            };
+        }
+        return lambda[inner = inner.clone(), src = move(src), id]() -> void {
+            const sh: &const AsyncRwLockInner[T] = inner.get();
+            var wakeReaders = false;
+            {
+                var g = sh.mtx.lock();
+                _ = &g;
+                if (sh.writeWaiters.removeById(id)) {
+                    if (!sh.writerActive && sh.writeWaiters.isEmpty() && !sh.readWaiters.isEmpty()) {
+                        wakeReaders = true;
+                    }
+                }
+            }
+            if (wakeReaders) {
+                dispatchAsyncRwWaiters[T](inner, true);
+            }
+            src.confirmStopped();
+        };
+    });
+}
+
+template[T: type] where (isMovable(T))
+#[noncopyable]
+public struct AsyncRwLockReadGuard {
+    private var inner: Arc[AsyncRwLockInner[T]];
+    private var active: bool;
+
+    private func __construct__(&self, inner: Arc[AsyncRwLockInner[T]]) -> void {
+        self.inner = move(inner);
+        self.active = true;
+    }
+
+    public func get(&const self) -> &const T {
+        return self.inner.get().data;
+    }
+
+    public func __deref__(&const self) -> &const T {
+        return self.inner.get().data;
+    }
+
+    private func releaseNow(&self) -> void {
+        if (!self.active) {
+            return;
+        }
+        self.active = false;
+        releaseAsyncRwRead[T](self.inner);
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.releaseNow();
+        swap(self.inner, other.inner);
+        self.active = other.active;
+        other.active = false;
+    }
+
+    public func __deinit__(&self) -> void {
+        self.releaseNow();
+    }
+}
+
+template[T: type] where (isMovable(T))
+#[noncopyable]
+public struct AsyncRwLockWriteGuard {
+    private var inner: Arc[AsyncRwLockInner[T]];
+    private var active: bool;
+
+    private func __construct__(&self, inner: Arc[AsyncRwLockInner[T]]) -> void {
+        self.inner = move(inner);
+        self.active = true;
+    }
+
+    public func get(&const self) -> &const T {
+        return self.inner.get().data;
+    }
+
+    public func getMut(&self) -> &T {
+        return self.inner.get().data;
+    }
+
+    public func __deref__(&const self) -> &const T {
+        return self.inner.get().data;
+    }
+
+    public func __deref__(&self) -> &T {
+        return self.inner.get().data;
+    }
+
+    private func releaseNow(&self) -> void {
+        if (!self.active) {
+            return;
+        }
+        self.active = false;
+        releaseAsyncRwWrite[T](self.inner);
+    }
+
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.releaseNow();
+        swap(self.inner, other.inner);
+        self.active = other.active;
+        other.active = false;
+    }
+
+    public func __deinit__(&self) -> void {
+        self.releaseNow();
+    }
+}
+
+template[T: type] where (isMovable(T))
+private async func lockAsyncRwReadInner(inner: Arc[AsyncRwLockInner[T]]) -> Task[AsyncRwLockReadGuard[T]] {
+    var action = await acquireAsyncRwReadAction[T](inner.clone());
+    action.disarm();
+    return AsyncRwLockReadGuard[T](move(inner));
+}
+
+template[T: type] where (isMovable(T))
+private async func lockAsyncRwWriteInner(inner: Arc[AsyncRwLockInner[T]]) -> Task[AsyncRwLockWriteGuard[T]] {
+    var action = await acquireAsyncRwWriteAction[T](inner.clone());
+    action.disarm();
+    return AsyncRwLockWriteGuard[T](move(inner));
+}
+
+template[T: type] where (isMovable(T))
+public struct AsyncRwLock {
+    private var inner: Arc[AsyncRwLockInner[T]];
+
+    public func __construct__(&self, value: T) -> void {
+        self.inner = Arc[AsyncRwLockInner[T]].make(move(value));
+    }
+
+    private func __construct__(&self, existing: Arc[AsyncRwLockInner[T]], _tag: u8) -> void {
+        self.inner = move(existing);
+    }
+
+    public func read(&const self) -> Task[AsyncRwLockReadGuard[T]] {
+        return lockAsyncRwReadInner[T](self.inner.clone());
+    }
+
+    public func tryRead(&const self) -> optional[AsyncRwLockReadGuard[T]] {
+        const s: &const AsyncRwLockInner[T] = self.inner.get();
+        var acquired = false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (!s.writerActive && s.writeWaiters.isEmpty()) {
+                s.readers += 1;
+                acquired = true;
+            }
+        }
+        if (!acquired) {
+            return optional[AsyncRwLockReadGuard[T]]();
+        }
+        return optional[AsyncRwLockReadGuard[T]](AsyncRwLockReadGuard[T](self.inner.clone()));
+    }
+
+    public func write(&const self) -> Task[AsyncRwLockWriteGuard[T]] {
+        return lockAsyncRwWriteInner[T](self.inner.clone());
+    }
+
+    public func tryWrite(&const self) -> optional[AsyncRwLockWriteGuard[T]] {
+        const s: &const AsyncRwLockInner[T] = self.inner.get();
+        var acquired = false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            if (!s.writerActive && s.readers == 0) {
+                s.writerActive = true;
+                acquired = true;
+            }
+        }
+        if (!acquired) {
+            return optional[AsyncRwLockWriteGuard[T]]();
+        }
+        return optional[AsyncRwLockWriteGuard[T]](AsyncRwLockWriteGuard[T](self.inner.clone()));
+    }
+
+    public func clone(&const self) -> Self {
+        return Self(self.inner.clone(), 0);
+    }
+}
+
+// ============================================================================
+// AsyncBarrier — Reusable, cancellation-safe async barrier
+// ============================================================================
+
+#[noncopyable, nonmovable]
+private struct AsyncBarrierState {
+    public var mtx: RawMutex;
+    public var total: usize;
+    #[mutable]
+    public var arrived: usize;
+    #[mutable]
+    public var waiters: WaitQueue[bool];
+
+    public func __construct__(&self, parties: usize) -> void {
+        self.mtx = RawMutex();
+        self.total = if (parties == 0) cast[usize](1) else parties;
+        self.arrived = 0;
+        self.waiters = WaitQueue[bool]();
+    }
+}
+
+public struct AsyncBarrier {
+    private var state: Arc[AsyncBarrierState];
+
+    public func __construct__(&self, parties: usize) -> void {
+        self.state = Arc[AsyncBarrierState].make(parties);
+    }
+
+    private func __construct__(&self, existing: Arc[AsyncBarrierState]) -> void {
+        self.state = move(existing);
+    }
+
+    // Suspends until all parties arrive; returns true for the single leader task per generation.
+    public func wait(&const self) -> Task[bool] {
+        const st = self.state.clone();
+        return fromCallback[bool](lambda[st = move(st)](src: CompletionSource[bool]) -> func() -> void {
+            const s: &const AsyncBarrierState = st.get();
+            var id: u64 = 0;
+            var isLeader = false;
+            var toWake = List[CompletionSource[bool]]();
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                if (s.arrived + 1 >= s.total) {
+                    s.arrived = 0;
+                    toWake = s.waiters.drainAll();
+                    isLeader = true;
+                } else {
+                    s.arrived += 1;
+                    id = s.waiters.push(src);
+                }
+            }
+            if (isLeader) {
+                for (var i: usize = 0; i < toWake.len(); i += 1) {
+                    _ = toWake[i].complete(false);
+                }
+                _ = src.complete(true);
+                return lambda[src = move(src)]() -> void {
+                    src.confirmStopped();
+                };
+            }
+            return lambda[st = st.clone(), src = move(src), id]() -> void {
+                const sh: &const AsyncBarrierState = st.get();
+                {
+                    var g = sh.mtx.lock();
+                    _ = &g;
+                    if (sh.waiters.removeById(id) && sh.arrived > 0) {
+                        sh.arrived -= 1;
+                    }
+                }
+                src.confirmStopped();
+            };
+        });
+    }
+
+    public func clone(&const self) -> Self {
+        return Self(self.state.clone());
+    }
+}
+
+// ============================================================================
+// AsyncOnceCell[T] — Cancellation-safe async lazy one-time initialization cell
+// ============================================================================
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+#[noncopyable, nonmovable]
+private struct AsyncOnceCellInner {
+    public var initFlag: Atomic[u8];
+    public var initLock: AsyncMutex[u8];
+    #[mutable]
+    public var slot: MaybeUninit[T];
+
+    public func __construct__(&self) -> void {
+        self.initFlag = Atomic[u8](0);
+        self.initLock = AsyncMutex[u8](0);
+        self.slot = MaybeUninit[T].uninit();
+    }
+
+    public func __deinit__(&self) -> void {
+        if (self.initFlag.load(MemoryOrder.Acquire) != 0) {
+            self.slot.assumeInitDrop();
+            self.initFlag.store(0, MemoryOrder.Relaxed);
+        }
+    }
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+private async func asyncOnceCellGetOrInitImpl(inner: Arc[AsyncOnceCellInner[T]], initFn: func() -> Task[T]) -> Task[*const T] {
+    if (inner.get().initFlag.load(MemoryOrder.Acquire) != 0) {
+        return inner.get().slot.asPtr();
+    }
+    var guard = await inner.get().initLock.lock();
+    _ = &guard;
+    if (inner.get().initFlag.load(MemoryOrder.Acquire) == 0) {
+        var val = await initFn();
+        _ = inner.get().slot.write(move(val));
+        inner.get().initFlag.store(1, MemoryOrder.Release);
+    }
+    return inner.get().slot.asPtr();
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public struct AsyncOnceCell {
+    private var inner: Arc[AsyncOnceCellInner[T]];
+
+    public func __construct__(&self) -> void {
+        self.inner = Arc[AsyncOnceCellInner[T]].make();
+    }
+
+    private func __construct__(&self, existing: Arc[AsyncOnceCellInner[T]], _tag: u8) -> void {
+        self.inner = move(existing);
+    }
+
+    public func isInitialized(&const self) -> bool {
+        return self.inner.get().initFlag.load(MemoryOrder.Acquire) != 0;
+    }
+
+    public func get(&const self) -> *const T {
+        if (self.inner.get().initFlag.load(MemoryOrder.Acquire) == 0) {
+            return nullptr;
+        }
+        return self.inner.get().slot.asPtr();
+    }
+
+    public func set(&const self, value: T) -> bool {
+        if (self.inner.get().initFlag.load(MemoryOrder.Acquire) != 0) {
+            return false;
+        }
+        var guardOpt = self.inner.get().initLock.tryLock();
+        if (!guardOpt.hasValue()) {
+            return false;
+        }
+        if (self.inner.get().initFlag.load(MemoryOrder.Acquire) != 0) {
+            return false;
+        }
+        _ = self.inner.get().slot.write(move(value));
+        self.inner.get().initFlag.store(1, MemoryOrder.Release);
+        return true;
+    }
+
+    public func getOrInit(&const self, initFn: func() -> Task[T]) -> Task[*const T] {
+        return asyncOnceCellGetOrInitImpl[T](self.inner.clone(), move(initFn));
     }
 
     public func clone(&const self) -> Self {

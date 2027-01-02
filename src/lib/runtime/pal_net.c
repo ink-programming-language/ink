@@ -284,20 +284,178 @@ void palNetDrainLoopback(int64_t ReadSock)
     }
 }
 
-int32_t palNetWsaPollMany(void* Pfds, uint32_t Count, int32_t TimeoutMs, int32_t* OutErr)
+typedef struct InkWinDynFdSet
+{
+        u_int fd_count;
+        SOCKET fd_array[1];
+} InkWinDynFdSet;
+
+static InkWinDynFdSet* winAllocFdSet(uint32_t Cap)
+{
+    const size_t Slots = Cap == 0U ? 1U : (size_t)Cap;
+    if (Slots > (SIZE_MAX - sizeof(InkWinDynFdSet)) / sizeof(SOCKET))
+    {
+        return NULL;
+    }
+    InkWinDynFdSet* Set = (InkWinDynFdSet*)malloc(sizeof(InkWinDynFdSet) + (Slots - 1U) * sizeof(SOCKET));
+    if (Set != NULL)
+    {
+        Set->fd_count = 0U;
+    }
+    return Set;
+}
+
+static bool winFdSetContains(const InkWinDynFdSet* Set, SOCKET S)
+{
+    if (Set == NULL)
+    {
+        return false;
+    }
+    for (u_int I = 0U; I < Set->fd_count; ++I)
+    {
+        if (Set->fd_array[I] == S)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Use Winsock select(read, write, except) with dynamically sized fd_sets instead of WSAPoll so
+// refused non-blocking connect() sockets always report POLLERR via exceptfds across all Windows versions.
+int32_t palNetWsaPollMany(void* PfdsRaw, uint32_t Count, int32_t TimeoutMs, int32_t* OutErr)
 {
     palSetErr(OutErr, 0);
     if (!ensureNetInit(OutErr))
     {
         return -1;
     }
-    const int Rc = Ws.WsaPoll((LPWSAPOLLFD)Pfds, (ULONG)Count, (INT)TimeoutMs);
-    if (Rc < 0)
+    if (Count == 0U)
     {
-        palSetErr(OutErr, netLastError());
+        return 0;
+    }
+    WSAPOLLFD* Pfds = (WSAPOLLFD*)PfdsRaw;
+    struct
+    {
+            u_int fd_count;
+            SOCKET fd_array[64];
+    } StackRd, StackWr, StackEx;
+
+    InkWinDynFdSet* Rd = (Count <= 64U) ? (InkWinDynFdSet*)&StackRd : winAllocFdSet(Count);
+    InkWinDynFdSet* Wr = (Count <= 64U) ? (InkWinDynFdSet*)&StackWr : winAllocFdSet(Count);
+    InkWinDynFdSet* Ex = (Count <= 64U) ? (InkWinDynFdSet*)&StackEx : winAllocFdSet(Count);
+    if (Rd == NULL || Wr == NULL || Ex == NULL)
+    {
+        if (Count > 64U)
+        {
+            free(Rd);
+            free(Wr);
+            free(Ex);
+        }
+        palSetErr(OutErr, INK_OS_ENOMEM);
         return -1;
     }
-    return (int32_t)Rc;
+    Rd->fd_count = 0U;
+    Wr->fd_count = 0U;
+    Ex->fd_count = 0U;
+
+    uint32_t InvalidCount = 0U;
+    for (uint32_t I = 0U; I < Count; ++I)
+    {
+        Pfds[I].revents = 0;
+        if (Pfds[I].fd == INVALID_SOCKET)
+        {
+            Pfds[I].revents = POLLNVAL;
+            ++InvalidCount;
+            continue;
+        }
+        if ((Pfds[I].events & POLLRDNORM) != 0)
+        {
+            Rd->fd_array[Rd->fd_count++] = Pfds[I].fd;
+        }
+        if ((Pfds[I].events & POLLWRNORM) != 0)
+        {
+            Wr->fd_array[Wr->fd_count++] = Pfds[I].fd;
+            Ex->fd_array[Ex->fd_count++] = Pfds[I].fd;
+        }
+    }
+    if (InvalidCount > 0U)
+    {
+        if (Count > 64U)
+        {
+            free(Rd);
+            free(Wr);
+            free(Ex);
+        }
+        return (int32_t)InvalidCount;
+    }
+    if (Rd->fd_count == 0U && Wr->fd_count == 0U && Ex->fd_count == 0U)
+    {
+        if (Count > 64U)
+        {
+            free(Rd);
+            free(Wr);
+            free(Ex);
+        }
+        return 0;
+    }
+
+    struct timeval Tv;
+    struct timeval* TvPtr = NULL;
+    if (TimeoutMs >= 0)
+    {
+        Tv.tv_sec = TimeoutMs / 1000;
+        Tv.tv_usec = (TimeoutMs % 1000) * 1000;
+        TvPtr = &Tv;
+    }
+    const int Rc = Ws.Select(0, Rd->fd_count > 0U ? (fd_set*)Rd : NULL, Wr->fd_count > 0U ? (fd_set*)Wr : NULL, Ex->fd_count > 0U ? (fd_set*)Ex : NULL, TvPtr);
+    if (Rc < 0)
+    {
+        const int32_t Err = netLastError();
+        if (Count > 64U)
+        {
+            free(Rd);
+            free(Wr);
+            free(Ex);
+        }
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    int32_t ReadyCount = 0;
+    if (Rc > 0)
+    {
+        for (uint32_t I = 0U; I < Count; ++I)
+        {
+            SHORT Rev = 0;
+            if ((Pfds[I].events & POLLRDNORM) != 0 && winFdSetContains(Rd, Pfds[I].fd))
+            {
+                Rev |= POLLRDNORM;
+            }
+            if ((Pfds[I].events & POLLWRNORM) != 0)
+            {
+                if (winFdSetContains(Wr, Pfds[I].fd))
+                {
+                    Rev |= POLLWRNORM;
+                }
+                if (winFdSetContains(Ex, Pfds[I].fd))
+                {
+                    Rev |= POLLERR;
+                }
+            }
+            Pfds[I].revents = Rev;
+            if (Rev != 0)
+            {
+                ++ReadyCount;
+            }
+        }
+    }
+    if (Count > 64U)
+    {
+        free(Rd);
+        free(Wr);
+        free(Ex);
+    }
+    return ReadyCount;
 }
 
 static uint16_t netHtons(uint16_t Host)
@@ -387,6 +545,8 @@ static void posixConfigureNewSocket(InkSock S, bool HasCloexec)
 #ifdef SO_NOSIGPIPE
     int One = 1;
     (void)setsockopt(S, SOL_SOCKET, SO_NOSIGPIPE, &One, (socklen_t)sizeof(One));
+#elif !defined(MSG_NOSIGNAL)
+    palIgnoreSigpipeOnce();
 #endif
 }
 #endif
@@ -897,6 +1057,20 @@ int32_t __ink_net_sock_shutdown(int64_t Sock, uint32_t How, int32_t* OutErr)
     return 0;
 }
 
+void palNetCloseRawNoReactor(int64_t Sock)
+{
+    if (!palNetEnsureReady())
+    {
+        return;
+    }
+    const InkSock S = palI64ToSock(Sock);
+    if (S == INK_INVALID_SOCK)
+    {
+        return;
+    }
+    closeSockRaw(S);
+}
+
 void __ink_net_sock_close(int64_t Sock)
 {
     if (!palNetEnsureReady())
@@ -908,6 +1082,9 @@ void __ink_net_sock_close(int64_t Sock)
     {
         return;
     }
+    // Wake and detach any reactor entries waiting on this socket before closing the OS handle/fd
+    // so epoll/kqueue/select waiters never hang indefinitely or race with FD reuse.
+    inkReactorNotifySocketClosing(Sock);
     closeSockRaw(S);
 }
 
@@ -1401,10 +1578,9 @@ int32_t palNetPollOnce(int64_t Sock, uint32_t Events, int32_t TimeoutMs, uint32_
         Pfd.events |= POLLWRNORM;
     }
     Pfd.revents = 0;
-    const int Rc = Ws.WsaPoll(&Pfd, 1U, TimeoutMs);
+    const int32_t Rc = palNetWsaPollMany(&Pfd, 1U, TimeoutMs, OutErr);
     if (Rc < 0)
     {
-        palSetErr(OutErr, netLastError());
         return -1;
     }
     uint32_t Out = 0U;

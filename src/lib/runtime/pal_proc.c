@@ -58,13 +58,196 @@ typedef struct InkChildProcess
 } InkChildProcess;
 
 #if defined(_WIN32)
+static bool appendWinProgramArg(PalWideBuf* Buf, const wchar_t* Prog)
+{
+    const size_t Len = wcslen(Prog);
+    if (Len == 0U)
+    {
+        return false;
+    }
+    bool NeedQuotes = false;
+    for (size_t I = 0U; I < Len; ++I)
+    {
+        const wchar_t Ch = Prog[I];
+        if (Ch == L'"' || Ch == L'\r' || Ch == L'\n')
+        {
+            return false;
+        }
+        if (Ch == L' ' || Ch == L'\t' || Ch == L'\v' || Ch == L'\f')
+        {
+            NeedQuotes = true;
+        }
+    }
+    if (!NeedQuotes)
+    {
+        return palWideBufAppend(Buf, Prog, Len);
+    }
+    return palWideBufPush(Buf, L'"') && palWideBufAppend(Buf, Prog, Len) && palWideBufPush(Buf, L'"');
+}
+
+static bool winIsBatchScriptPath(const wchar_t* Path)
+{
+    if (Path == NULL)
+    {
+        return false;
+    }
+    const size_t Len = wcslen(Path);
+    if (Len < 4U)
+    {
+        return false;
+    }
+    const wchar_t* Ext = Path + (Len - 4U);
+    return (CompareStringOrdinal(Ext, 4, L".bat", 4, TRUE) == CSTR_EQUAL) || (CompareStringOrdinal(Ext, 4, L".cmd", 4, TRUE) == CSTR_EQUAL);
+}
+
+static bool winArgHasBatchInjectionChars(const wchar_t* Arg)
+{
+    for (size_t I = 0U; Arg[I] != L'\0'; ++I)
+    {
+        const wchar_t Ch = Arg[I];
+        if (Ch == L'\r' || Ch == L'\n' || Ch == L'&' || Ch == L'|' || Ch == L'<' || Ch == L'>' || Ch == L'^' || Ch == L'%' || Ch == L'!')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const wchar_t* winFindEnvInBlock(const wchar_t* EnvBlock, const wchar_t* KeyName)
+{
+    if (EnvBlock == NULL)
+    {
+        return NULL;
+    }
+    const size_t KeyLen = wcslen(KeyName);
+    const wchar_t* P = EnvBlock;
+    while (*P != L'\0')
+    {
+        const size_t EntryLen = wcslen(P);
+        if (EntryLen > KeyLen && P[KeyLen] == L'=' && CompareStringOrdinal(P, (int)KeyLen, KeyName, (int)KeyLen, TRUE) == CSTR_EQUAL)
+        {
+            return P + KeyLen + 1U;
+        }
+        P += EntryLen + 1U;
+    }
+    return NULL;
+}
+
+static bool winPathIsRegularFile(const wchar_t* Candidate)
+{
+    const DWORD Attr = GetFileAttributesW(Candidate);
+    return Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY) == 0U;
+}
+
+// Resolve bare program name against a custom child environment's PATH (matching POSIX execve semantics)
+// without falling back to the parent process's PATH or CWD when custom env is provided.
+static wchar_t* winResolveInCustomPath(const wchar_t* ProgW, const wchar_t* EnvBlock)
+{
+    if (wcschr(ProgW, L'\\') != NULL || wcschr(ProgW, L'/') != NULL || wcschr(ProgW, L':') != NULL)
+    {
+        return NULL;
+    }
+    const wchar_t* PathEnv = winFindEnvInBlock(EnvBlock, L"PATH");
+    if (PathEnv == NULL || PathEnv[0] == L'\0')
+    {
+        return NULL;
+    }
+    const wchar_t* PathExtEnv = winFindEnvInBlock(EnvBlock, L"PATHEXT");
+    if (PathExtEnv == NULL || PathExtEnv[0] == L'\0')
+    {
+        PathExtEnv = L".COM;.EXE;.BAT;.CMD";
+    }
+    const size_t ProgLen = wcslen(ProgW);
+    const bool HasDot = (wcschr(ProgW, L'.') != NULL);
+    const wchar_t* Dir = PathEnv;
+    while (*Dir != L'\0')
+    {
+        const wchar_t* Semi = wcschr(Dir, L';');
+        size_t DirLen = Semi != NULL ? (size_t)(Semi - Dir) : wcslen(Dir);
+        while (DirLen > 0U && (*Dir == L' ' || *Dir == L'"'))
+        {
+            ++Dir;
+            --DirLen;
+        }
+        while (DirLen > 0U && (Dir[DirLen - 1U] == L' ' || Dir[DirLen - 1U] == L'"'))
+        {
+            --DirLen;
+        }
+        if (DirLen > 0U)
+        {
+            const bool NeedSep = (Dir[DirLen - 1U] != L'\\' && Dir[DirLen - 1U] != L'/');
+            if (HasDot)
+            {
+                const size_t Total = DirLen + (NeedSep ? 1U : 0U) + ProgLen;
+                wchar_t* Cand = (wchar_t*)malloc((Total + 1U) * sizeof(wchar_t));
+                if (Cand != NULL)
+                {
+                    memcpy(Cand, Dir, DirLen * sizeof(wchar_t));
+                    size_t Pos = DirLen;
+                    if (NeedSep)
+                    {
+                        Cand[Pos++] = L'\\';
+                    }
+                    memcpy(Cand + Pos, ProgW, (ProgLen + 1U) * sizeof(wchar_t));
+                    if (winPathIsRegularFile(Cand))
+                    {
+                        return Cand;
+                    }
+                    free(Cand);
+                }
+            }
+            const wchar_t* Ext = PathExtEnv;
+            while (*Ext != L'\0')
+            {
+                const wchar_t* ExtSemi = wcschr(Ext, L';');
+                const size_t ExtLen = ExtSemi != NULL ? (size_t)(ExtSemi - Ext) : wcslen(Ext);
+                if (ExtLen > 0U)
+                {
+                    const size_t Total = DirLen + (NeedSep ? 1U : 0U) + ProgLen + ExtLen;
+                    wchar_t* Cand = (wchar_t*)malloc((Total + 1U) * sizeof(wchar_t));
+                    if (Cand != NULL)
+                    {
+                        memcpy(Cand, Dir, DirLen * sizeof(wchar_t));
+                        size_t Pos = DirLen;
+                        if (NeedSep)
+                        {
+                            Cand[Pos++] = L'\\';
+                        }
+                        memcpy(Cand + Pos, ProgW, ProgLen * sizeof(wchar_t));
+                        Pos += ProgLen;
+                        memcpy(Cand + Pos, Ext, ExtLen * sizeof(wchar_t));
+                        Cand[Pos + ExtLen] = L'\0';
+                        if (winPathIsRegularFile(Cand))
+                        {
+                            return Cand;
+                        }
+                        free(Cand);
+                    }
+                }
+                if (ExtSemi == NULL)
+                {
+                    break;
+                }
+                Ext = ExtSemi + 1U;
+            }
+        }
+        if (Semi == NULL)
+        {
+            break;
+        }
+        Dir = Semi + 1U;
+    }
+    return NULL;
+}
+
 static bool appendQuotedWinArg(PalWideBuf* Buf, const wchar_t* Arg)
 {
     const size_t ArgLen = wcslen(Arg);
     bool NeedQuotes = (ArgLen == 0U);
     for (size_t I = 0U; I < ArgLen && !NeedQuotes; ++I)
     {
-        if (Arg[I] == L' ' || Arg[I] == L'\t' || Arg[I] == L'"')
+        const wchar_t Ch = Arg[I];
+        if (Ch == L' ' || Ch == L'\t' || Ch == L'"' || Ch == L'\r' || Ch == L'\n' || Ch == L'\v' || Ch == L'\f')
         {
             NeedQuotes = true;
         }
@@ -437,6 +620,13 @@ static char** buildPosixEnvp(uint8_t ClearEnv, const uint8_t* const* EnvKeyPtrs,
             return NULL;
         }
         const size_t KL = strlen(K);
+        if (KL == 0U || strchr(K, '=') != NULL)
+        {
+            free(K);
+            posixEnvFree(Envp);
+            palSetErr(OutErr, EINVAL);
+            return NULL;
+        }
         if (EnvValPtrs[I] == NULL && EnvValLens[I] == SIZE_MAX)
         {
             for (size_t J = 0U; J < Count; ++J)
@@ -457,14 +647,6 @@ static char** buildPosixEnvp(uint8_t ClearEnv, const uint8_t* const* EnvKeyPtrs,
         if (V == NULL)
         {
             free(K);
-            posixEnvFree(Envp);
-            palSetErr(OutErr, EINVAL);
-            return NULL;
-        }
-        if (KL == 0U || strchr(K, '=') != NULL)
-        {
-            free(K);
-            free(V);
             posixEnvFree(Envp);
             palSetErr(OutErr, EINVAL);
             return NULL;
@@ -557,6 +739,26 @@ static int posixMoveFdAboveStdio(int Fd)
     return Moved;
 }
 
+static int posixOpenNoIntr(const char* Path, int Flags)
+{
+    int Fd = -1;
+    do
+    {
+        Fd = open(Path, Flags);
+    } while (Fd < 0 && errno == EINTR);
+    return Fd;
+}
+
+static int posixDup2NoIntr(int OldFd, int NewFd)
+{
+    int Res = -1;
+    do
+    {
+        Res = dup2(OldFd, NewFd);
+    } while (Res < 0 && errno == EINTR);
+    return Res;
+}
+
 // Async-signal-safe PATH lookup + execve using a stack buffer (no heap allocation after fork).
 static void posixExecWithEnv(const char* Prog, char* const* Argv, char* const* Envp)
 {
@@ -577,6 +779,12 @@ static void posixExecWithEnv(const char* Prog, char* const* Argv, char* const* E
     if (PathVal == NULL)
     {
         PathVal = "/usr/bin:/bin";
+    }
+    if (PathVal[0] == '\0')
+    {
+        // Explicit empty PATH="" must never execute binaries from the current working directory.
+        errno = ENOENT;
+        return;
     }
     const size_t ProgLen = strlen(Prog);
     int SavedErr = ENOENT;
@@ -652,16 +860,63 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
         palSetErr(OutErr, INK_OS_EINVAL);
         return NULL;
     }
+
+    wchar_t* EnvBlock = NULL;
+    if (ClearEnv != 0U || EnvCount > 0U)
+    {
+        int32_t EnvErr = 0;
+        EnvBlock = buildWinEnvBlock(ClearEnv, EnvKeyPtrs, EnvKeyLens, EnvValPtrs, EnvValLens, EnvCount, &EnvErr);
+        if (EnvBlock == NULL)
+        {
+            free(ProgW);
+            palSetErr(OutErr, EnvErr != 0 ? EnvErr : INK_OS_ENOMEM);
+            return NULL;
+        }
+    }
+
+    wchar_t* ResolvedAppW = NULL;
+    if (EnvBlock != NULL && wcschr(ProgW, L'\\') == NULL && wcschr(ProgW, L'/') == NULL && wcschr(ProgW, L':') == NULL)
+    {
+        ResolvedAppW = winResolveInCustomPath(ProgW, EnvBlock);
+        if (ResolvedAppW == NULL)
+        {
+            free(ProgW);
+            free(EnvBlock);
+            palSetErr(OutErr, (int32_t)ERROR_FILE_NOT_FOUND);
+            return NULL;
+        }
+    }
+    const bool IsBatch = winIsBatchScriptPath(ResolvedAppW != NULL ? ResolvedAppW : ProgW);
+
     PalWideBuf CmdBuf = {NULL, 0U, 0U};
-    bool CmdOk = appendQuotedWinArg(&CmdBuf, ProgW);
+    bool CmdOk = appendWinProgramArg(&CmdBuf, ResolvedAppW != NULL ? ResolvedAppW : ProgW);
     free(ProgW);
+    if (!CmdOk)
+    {
+        palWideBufFree(&CmdBuf);
+        free(ResolvedAppW);
+        free(EnvBlock);
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return NULL;
+    }
     for (size_t I = 0U; I < ArgCount && CmdOk; ++I)
     {
         wchar_t* ArgW = palUtf8ToWideAlloc(ArgPtrs[I], ArgLens[I]);
         if (ArgW == NULL)
         {
             palWideBufFree(&CmdBuf);
+            free(ResolvedAppW);
+            free(EnvBlock);
             palSetErr(OutErr, INK_OS_EINVAL);
+            return NULL;
+        }
+        if (IsBatch && winArgHasBatchInjectionChars(ArgW))
+        {
+            free(ArgW);
+            palWideBufFree(&CmdBuf);
+            free(ResolvedAppW);
+            free(EnvBlock);
+            palSetErr(OutErr, (int32_t)ERROR_INVALID_PARAMETER);
             return NULL;
         }
         CmdOk = appendQuotedWinArg(&CmdBuf, ArgW);
@@ -671,7 +926,17 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     if (!CmdOk)
     {
         palWideBufFree(&CmdBuf);
+        free(ResolvedAppW);
+        free(EnvBlock);
         palSetErr(OutErr, INK_OS_ENOMEM);
+        return NULL;
+    }
+    if (CmdBuf.Len > 32767U)
+    {
+        palWideBufFree(&CmdBuf);
+        free(ResolvedAppW);
+        free(EnvBlock);
+        palSetErr(OutErr, (int32_t)ERROR_FILENAME_EXCED_RANGE);
         return NULL;
     }
 
@@ -682,29 +947,22 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
         if (CwdW == NULL)
         {
             palWideBufFree(&CmdBuf);
+            free(ResolvedAppW);
+            free(EnvBlock);
             palSetErr(OutErr, INK_OS_EINVAL);
             return NULL;
         }
     }
 
-    wchar_t* EnvBlock = NULL;
-    if (ClearEnv != 0U || EnvCount > 0U)
-    {
-        int32_t EnvErr = 0;
-        EnvBlock = buildWinEnvBlock(ClearEnv, EnvKeyPtrs, EnvKeyLens, EnvValPtrs, EnvValLens, EnvCount, &EnvErr);
-        if (EnvBlock == NULL)
-        {
-            palWideBufFree(&CmdBuf);
-            free(CwdW);
-            palSetErr(OutErr, EnvErr != 0 ? EnvErr : INK_OS_ENOMEM);
-            return NULL;
-        }
-    }
+    SECURITY_ATTRIBUTES SaInherit;
+    memset(&SaInherit, 0, sizeof(SaInherit));
+    SaInherit.nLength = sizeof(SaInherit);
+    SaInherit.bInheritHandle = TRUE;
 
-    SECURITY_ATTRIBUTES Sa;
-    memset(&Sa, 0, sizeof(Sa));
-    Sa.nLength = sizeof(Sa);
-    Sa.bInheritHandle = TRUE;
+    SECURITY_ATTRIBUTES SaNoInherit;
+    memset(&SaNoInherit, 0, sizeof(SaNoInherit));
+    SaNoInherit.nLength = sizeof(SaNoInherit);
+    SaNoInherit.bInheritHandle = FALSE;
 
     HANDLE ChildIn = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE ChildOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -720,7 +978,7 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     const bool AllRedirected = (StdinMode != INK_STDIO_INHERIT && StdoutMode != INK_STDIO_INHERIT && StderrMode != INK_STDIO_INHERIT);
     if (StdinMode == INK_STDIO_NULL)
     {
-        ChildIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &Sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        ChildIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &SaInherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (ChildIn == INVALID_HANDLE_VALUE)
         {
             SetupErr = GetLastError();
@@ -732,12 +990,18 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     {
         HANDLE Rd = NULL;
         HANDLE Wr = NULL;
-        if (!CreatePipe(&Rd, &Wr, &Sa, 0))
+        if (!CreatePipe(&Rd, &Wr, &SaNoInherit, 0))
         {
             SetupErr = GetLastError();
             goto win_cleanup_fail;
         }
-        SetHandleInformation(Wr, HANDLE_FLAG_INHERIT, 0);
+        if (!SetHandleInformation(Rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+        {
+            SetupErr = GetLastError();
+            CloseHandle(Rd);
+            CloseHandle(Wr);
+            goto win_cleanup_fail;
+        }
         ChildIn = Rd;
         ParentInWrite = Wr;
         CloseInParent[CloseCount++] = Rd;
@@ -745,7 +1009,7 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
 
     if (StdoutMode == INK_STDIO_NULL)
     {
-        ChildOut = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &Sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        ChildOut = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &SaInherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (ChildOut == INVALID_HANDLE_VALUE)
         {
             SetupErr = GetLastError();
@@ -757,12 +1021,18 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     {
         HANDLE Rd = NULL;
         HANDLE Wr = NULL;
-        if (!CreatePipe(&Rd, &Wr, &Sa, 0))
+        if (!CreatePipe(&Rd, &Wr, &SaNoInherit, 0))
         {
             SetupErr = GetLastError();
             goto win_cleanup_fail;
         }
-        SetHandleInformation(Rd, HANDLE_FLAG_INHERIT, 0);
+        if (!SetHandleInformation(Wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+        {
+            SetupErr = GetLastError();
+            CloseHandle(Rd);
+            CloseHandle(Wr);
+            goto win_cleanup_fail;
+        }
         ChildOut = Wr;
         ParentOutRead = Rd;
         CloseInParent[CloseCount++] = Wr;
@@ -770,7 +1040,7 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
 
     if (StderrMode == INK_STDIO_NULL)
     {
-        ChildErr = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &Sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        ChildErr = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &SaInherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (ChildErr == INVALID_HANDLE_VALUE)
         {
             SetupErr = GetLastError();
@@ -782,12 +1052,18 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     {
         HANDLE Rd = NULL;
         HANDLE Wr = NULL;
-        if (!CreatePipe(&Rd, &Wr, &Sa, 0))
+        if (!CreatePipe(&Rd, &Wr, &SaNoInherit, 0))
         {
             SetupErr = GetLastError();
             goto win_cleanup_fail;
         }
-        SetHandleInformation(Rd, HANDLE_FLAG_INHERIT, 0);
+        if (!SetHandleInformation(Wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+        {
+            SetupErr = GetLastError();
+            CloseHandle(Rd);
+            CloseHandle(Wr);
+            goto win_cleanup_fail;
+        }
         ChildErr = Wr;
         ParentErrRead = Rd;
         CloseInParent[CloseCount++] = Wr;
@@ -858,35 +1134,40 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
         {
             SIZE_T AttrSize = 0U;
             (void)InitializeProcThreadAttributeList(NULL, 1U, 0U, &AttrSize);
-            if (AttrSize > 0U)
+            if (AttrSize == 0U)
             {
-                AttrList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(AttrSize);
-                if (AttrList != NULL && InitializeProcThreadAttributeList(AttrList, 1U, 0U, &AttrSize))
-                {
-                    if (UpdateProcThreadAttribute(AttrList, 0U, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, InheritHandles, InheritCount * sizeof(HANDLE), NULL, NULL))
-                    {
-                        SiEx.StartupInfo.cb = sizeof(SiEx);
-                        SiEx.lpAttributeList = AttrList;
-                        Flags |= EXTENDED_STARTUPINFO_PRESENT;
-                    }
-                    else
-                    {
-                        DeleteProcThreadAttributeList(AttrList);
-                        free(AttrList);
-                        AttrList = NULL;
-                    }
-                }
-                else
-                {
-                    free(AttrList);
-                    AttrList = NULL;
-                }
+                SetupErr = GetLastError();
+                goto win_cleanup_fail;
             }
+            AttrList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(AttrSize);
+            if (AttrList == NULL)
+            {
+                SetupErr = ERROR_OUTOFMEMORY;
+                goto win_cleanup_fail;
+            }
+            if (!InitializeProcThreadAttributeList(AttrList, 1U, 0U, &AttrSize))
+            {
+                SetupErr = GetLastError();
+                free(AttrList);
+                AttrList = NULL;
+                goto win_cleanup_fail;
+            }
+            if (!UpdateProcThreadAttribute(AttrList, 0U, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, InheritHandles, InheritCount * sizeof(HANDLE), NULL, NULL))
+            {
+                SetupErr = GetLastError();
+                DeleteProcThreadAttributeList(AttrList);
+                free(AttrList);
+                AttrList = NULL;
+                goto win_cleanup_fail;
+            }
+            SiEx.StartupInfo.cb = sizeof(SiEx);
+            SiEx.lpAttributeList = AttrList;
+            Flags |= EXTENDED_STARTUPINFO_PRESENT;
         }
     }
     PROCESS_INFORMATION Pi;
     memset(&Pi, 0, sizeof(Pi));
-    const BOOL Ok = CreateProcessW(NULL, CmdBuf.Data, NULL, NULL, CustomStdio ? TRUE : FALSE, Flags, EnvBlock, CwdW, &SiEx.StartupInfo, &Pi);
+    const BOOL Ok = CreateProcessW(ResolvedAppW, CmdBuf.Data, NULL, NULL, CustomStdio ? TRUE : FALSE, Flags, EnvBlock, CwdW, &SiEx.StartupInfo, &Pi);
     if (AttrList != NULL)
     {
         DeleteProcThreadAttributeList(AttrList);
@@ -896,10 +1177,12 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     if (!Ok)
     {
         SetupErr = GetLastError();
+        free(ResolvedAppW);
         goto win_cleanup_fail;
     }
 
     palWideBufFree(&CmdBuf);
+    free(ResolvedAppW);
     free(CwdW);
     free(EnvBlock);
     for (size_t I = 0U; I < CloseCount; ++I)
@@ -914,6 +1197,9 @@ void* __ink_proc_spawn(const uint8_t* ProgPtr, size_t ProgLen, const uint8_t* co
     InkChildProcess* Child = (InkChildProcess*)calloc(1U, sizeof(InkChildProcess));
     if (Child == NULL)
     {
+        // Terminate and reap the newly spawned child instead of leaking an orphan process on OOM.
+        (void)TerminateProcess(Pi.hProcess, 1U);
+        (void)WaitForSingleObject(Pi.hProcess, 5000U);
         CloseHandle(Pi.hProcess);
         if (ParentInWrite != INVALID_HANDLE_VALUE)
         {
@@ -1172,8 +1458,8 @@ win_cleanup_fail:
 
         if (StdinMode == INK_STDIO_NULL)
         {
-            const int NullFd = open("/dev/null", O_RDONLY);
-            if (NullFd < 0 || dup2(NullFd, STDIN_FILENO) < 0)
+            const int NullFd = posixOpenNoIntr("/dev/null", O_RDONLY);
+            if (NullFd < 0 || posixDup2NoIntr(NullFd, STDIN_FILENO) < 0)
             {
                 const int Err = errno;
                 const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
@@ -1187,7 +1473,7 @@ win_cleanup_fail:
         }
         else if (StdinMode == INK_STDIO_PIPED)
         {
-            if (dup2(ChildInRd, STDIN_FILENO) < 0)
+            if (posixDup2NoIntr(ChildInRd, STDIN_FILENO) < 0)
             {
                 const int Err = errno;
                 const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
@@ -1202,8 +1488,8 @@ win_cleanup_fail:
 
         if (StdoutMode == INK_STDIO_NULL)
         {
-            const int NullFd = open("/dev/null", O_WRONLY);
-            if (NullFd < 0 || dup2(NullFd, STDOUT_FILENO) < 0)
+            const int NullFd = posixOpenNoIntr("/dev/null", O_WRONLY);
+            if (NullFd < 0 || posixDup2NoIntr(NullFd, STDOUT_FILENO) < 0)
             {
                 const int Err = errno;
                 const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
@@ -1217,7 +1503,7 @@ win_cleanup_fail:
         }
         else if (StdoutMode == INK_STDIO_PIPED)
         {
-            if (dup2(ChildOutWr, STDOUT_FILENO) < 0)
+            if (posixDup2NoIntr(ChildOutWr, STDOUT_FILENO) < 0)
             {
                 const int Err = errno;
                 const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
@@ -1232,8 +1518,8 @@ win_cleanup_fail:
 
         if (StderrMode == INK_STDIO_NULL)
         {
-            const int NullFd = open("/dev/null", O_WRONLY);
-            if (NullFd < 0 || dup2(NullFd, STDERR_FILENO) < 0)
+            const int NullFd = posixOpenNoIntr("/dev/null", O_WRONLY);
+            if (NullFd < 0 || posixDup2NoIntr(NullFd, STDERR_FILENO) < 0)
             {
                 const int Err = errno;
                 const ssize_t Ignored = write(ChildErrWr, &Err, sizeof(Err));
@@ -1801,6 +2087,7 @@ int32_t __ink_proc_drain_pipes(int64_t H1, int64_t H2, void (*OnData)(void* Ctx,
 
 static InkOsLock CtrlCLock = INK_OS_LOCK_INIT;
 #if defined(_WIN32)
+static InkOsLock CtrlCRegLock = INK_OS_LOCK_INIT;
 static void (*CtrlCHandlerFn)(void*) = NULL;
 static void* CtrlCHandlerData = NULL;
 static bool CtrlCRegistered = false;
@@ -1853,9 +2140,12 @@ static void posixSigIntHandler(int Sig)
 
 bool __ink_proc_set_ctrlc_handler(void (*Handler)(void*), void* UserData)
 {
-    osLockAcquire(&CtrlCLock);
     bool Ok = true;
 #if defined(_WIN32)
+    // Serialize SetConsoleCtrlHandler registration on CtrlCRegLock (never acquired by winCtrlCHandler)
+    // while updating handler pointers under CtrlCLock to prevent both duplicate registration and AB-BA deadlock.
+    osLockAcquire(&CtrlCRegLock);
+    osLockAcquire(&CtrlCLock);
     if (Handler != NULL && !CtrlCRegistered)
     {
         CtrlCHandlerFn = Handler;
@@ -1873,11 +2163,11 @@ bool __ink_proc_set_ctrlc_handler(void (*Handler)(void*), void* UserData)
             CtrlCHandlerData = NULL;
         }
         osLockRelease(&CtrlCLock);
+        osLockRelease(&CtrlCRegLock);
         return Ok;
     }
     if (Handler == NULL && CtrlCRegistered)
     {
-        // Release CtrlCLock before SetConsoleCtrlHandler(..., FALSE) to prevent AB-BA deadlock with winCtrlCHandler.
         CtrlCHandlerFn = NULL;
         CtrlCHandlerData = NULL;
         CtrlCRegistered = false;
@@ -1889,13 +2179,16 @@ bool __ink_proc_set_ctrlc_handler(void (*Handler)(void*), void* UserData)
             CtrlCRegistered = true;
             osLockRelease(&CtrlCLock);
         }
+        osLockRelease(&CtrlCRegLock);
         return Ok;
     }
     CtrlCHandlerFn = Handler;
     CtrlCHandlerData = UserData;
     osLockRelease(&CtrlCLock);
+    osLockRelease(&CtrlCRegLock);
     return Ok;
 #else
+    osLockAcquire(&CtrlCLock);
     if (Handler == NULL)
     {
         struct sigaction Sa;

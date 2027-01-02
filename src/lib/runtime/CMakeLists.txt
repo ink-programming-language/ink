@@ -3,7 +3,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(ink_runtime LANGUAGES C)
 endif()
 
-set(INK_RUNTIME_SOURCES os_sync.c driver_context.c heap.c trap.c argv.c exit_service.c string.c float_format.c float_parse.c mutex.c task_executor.c task_sources.c task_group.c task_combinators.c task_callback.c task_threadpool.c task_reactor.c task_mt_executor.c generator.c pal_mem.c pal_debug.c pal_io.c pal_time.c pal_fs.c pal_env.c pal_proc.c pal_sync.c pal_net.c pal_math.c pal_rand.c pal_ffi.c)
+set(INK_RUNTIME_SOURCES os_sync.c driver_context.c heap.c trap.c argv.c exit_service.c string.c float_format.c float_parse.c mutex.c task_executor.c task_sources.c task_group.c task_combinators.c task_callback.c task_threadpool.c task_reactor.c task_mt_executor.c generator.c pal_mem.c pal_debug.c pal_io.c pal_time.c pal_fs.c pal_env.c pal_proc.c pal_sync.c pal_net.c pal_math.c pal_rand.c pal_ffi.c pal_unicode.c)
 
 function(ink_configure_runtime_target TargetName ForceTargetCrt)
     target_compile_features("${TargetName}" PUBLIC c_std_11)
@@ -11,7 +11,7 @@ function(ink_configure_runtime_target TargetName ForceTargetCrt)
     target_include_directories("${TargetName}" PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>")
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_compile_definitions("${TargetName}" PRIVATE _GNU_SOURCE)
+        target_compile_definitions("${TargetName}" PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
     elseif(APPLE)
         target_compile_definitions("${TargetName}" PRIVATE _DARWIN_C_SOURCE)
     endif()

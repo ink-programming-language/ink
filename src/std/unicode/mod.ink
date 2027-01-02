@@ -1,15 +1,94 @@
-// std.unicode — UTF-8/UTF-16/UTF-32 codecs, Unicode scalar classification, and case mapping.
+// std.unicode — Full Unicode 15.1 (via pinned utf8proc 2.9.0 PAL) properties, case mapping, normalization (NFC/NFD/NFKC/NFKD), UAX #29 graphemes, display width, and UTF-8/UTF-16/UTF-32 codecs.
 // Zero dependency on std.fmt so std.fmt can depend on std.unicode.
 
-from std.core import Error, Result, Utf8Error, fromUtf8Unchecked, trapBoundsCheck;
+from std.core import Debug, Display, Error, Result, TextSink, Utf8Error, fromUtf8Unchecked, isComptime, trapBoundsCheck;
 from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, findInvalidUtf8Byte, utf8ScalarByteLen;
 from std.collections import List;
+
+public comptime const UNICODE_VERSION: string = "15.1.0";
+public comptime const REPLACEMENT_CHAR: char = char.fromU32(0xFFFD).value();
+
+#[abi("C"), linkImport("__ink_unicode_category")]
+private func rtUnicodeCategory(cp: u32) -> u32;
+
+#[abi("C"), linkImport("__ink_unicode_char_width")]
+private func rtUnicodeCharWidth(cp: u32) -> i32;
+
+#[abi("C"), linkImport("__ink_unicode_to_lower")]
+private func rtUnicodeToLower(cp: u32) -> u32;
+
+#[abi("C"), linkImport("__ink_unicode_to_upper")]
+private func rtUnicodeToUpper(cp: u32) -> u32;
+
+#[abi("C"), linkImport("__ink_unicode_to_title")]
+private func rtUnicodeToTitle(cp: u32) -> u32;
+
+#[abi("C"), linkImport("__ink_unicode_is_lower")]
+private func rtUnicodeIsLower(cp: u32) -> bool;
+
+#[abi("C"), linkImport("__ink_unicode_is_upper")]
+private func rtUnicodeIsUpper(cp: u32) -> bool;
+
+#[abi("C"), linkImport("__ink_unicode_grapheme_break")]
+private func rtUnicodeGraphemeBreak(prev: u32, next: u32, state: *i32) -> bool;
+
+#[abi("C"), linkImport("__ink_unicode_normalize")]
+private func rtUnicodeNormalize(ptr: *const u8, len: usize, mode: u32, outBuf: *u8, outCap: usize, outLen: *usize) -> i32;
+
+// ============================================================================
+// GeneralCategory (Unicode 15.1, matching utf8proc_category_t values 0..29)
+// ============================================================================
+
+public enum GeneralCategory {
+    case Unassigned = 0, UppercaseLetter = 1, LowercaseLetter = 2, TitlecaseLetter = 3, ModifierLetter = 4, OtherLetter = 5;
+    case NonspacingMark = 6, SpacingMark = 7, EnclosingMark = 8;
+    case DecimalNumber = 9, LetterNumber = 10, OtherNumber = 11;
+    case ConnectorPunctuation = 12, DashPunctuation = 13, OpenPunctuation = 14, ClosePunctuation = 15, InitialPunctuation = 16, FinalPunctuation = 17, OtherPunctuation = 18;
+    case MathSymbol = 19, CurrencySymbol = 20, ModifierSymbol = 21, OtherSymbol = 22;
+    case SpaceSeparator = 23, LineSeparator = 24, ParagraphSeparator = 25;
+    case Control = 26, Format = 27, Surrogate = 28, PrivateUse = 29;
+}
+
+private func generalCategoryFromCode(code: u32) -> GeneralCategory {
+    switch (code) {
+        case 1: { return GeneralCategory.UppercaseLetter; }
+        case 2: { return GeneralCategory.LowercaseLetter; }
+        case 3: { return GeneralCategory.TitlecaseLetter; }
+        case 4: { return GeneralCategory.ModifierLetter; }
+        case 5: { return GeneralCategory.OtherLetter; }
+        case 6: { return GeneralCategory.NonspacingMark; }
+        case 7: { return GeneralCategory.SpacingMark; }
+        case 8: { return GeneralCategory.EnclosingMark; }
+        case 9: { return GeneralCategory.DecimalNumber; }
+        case 10: { return GeneralCategory.LetterNumber; }
+        case 11: { return GeneralCategory.OtherNumber; }
+        case 12: { return GeneralCategory.ConnectorPunctuation; }
+        case 13: { return GeneralCategory.DashPunctuation; }
+        case 14: { return GeneralCategory.OpenPunctuation; }
+        case 15: { return GeneralCategory.ClosePunctuation; }
+        case 16: { return GeneralCategory.InitialPunctuation; }
+        case 17: { return GeneralCategory.FinalPunctuation; }
+        case 18: { return GeneralCategory.OtherPunctuation; }
+        case 19: { return GeneralCategory.MathSymbol; }
+        case 20: { return GeneralCategory.CurrencySymbol; }
+        case 21: { return GeneralCategory.ModifierSymbol; }
+        case 22: { return GeneralCategory.OtherSymbol; }
+        case 23: { return GeneralCategory.SpaceSeparator; }
+        case 24: { return GeneralCategory.LineSeparator; }
+        case 25: { return GeneralCategory.ParagraphSeparator; }
+        case 26: { return GeneralCategory.Control; }
+        case 27: { return GeneralCategory.Format; }
+        case 28: { return GeneralCategory.Surrogate; }
+        case 29: { return GeneralCategory.PrivateUse; }
+        default: { return GeneralCategory.Unassigned; }
+    }
+}
 
 // ============================================================================
 // Codec error types
 // ============================================================================
 
-public struct Utf16Error : Error {
+public struct Utf16Error : Error, Display, Debug {
     public const index: usize;
 
     public func __construct__(&self, index: usize) -> void {
@@ -24,12 +103,22 @@ public struct Utf16Error : Error {
         return 1;
     }
 
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Utf16Error(index=");
+        out.writeStr(self.index.toString());
+        out.writeStr(")");
+    }
+
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.index == other.index;
     }
 }
 
-public struct Utf32Error : Error {
+public struct Utf32Error : Error, Display, Debug {
     public const index: usize;
 
     public func __construct__(&self, index: usize) -> void {
@@ -42,6 +131,16 @@ public struct Utf32Error : Error {
 
     public func code(&const self) -> i32 {
         return 1;
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Utf32Error(index=");
+        out.writeStr(self.index.toString());
+        out.writeStr(")");
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
@@ -87,7 +186,7 @@ public func decodeUtf8At(bytes: slice[u8], offset: usize) -> optional[tuple[char
 }
 
 // ============================================================================
-// UTF-16 & UTF-32 codecs
+// UTF-16 & UTF-32 codecs (native + LE/BE byte encoders/decoders + lossy)
 // ============================================================================
 
 public func isHighSurrogate(unit: u16) -> bool {
@@ -118,7 +217,7 @@ public func decodeUtf16(units: slice[u16]) -> Result[string, Utf16Error] {
     var i: usize = 0;
     const n = units.len();
     while (i < n) {
-        const u = units.getUnchecked(i);
+        const u = units[i];
         if (isHighSurrogate(u)) {
             if (i + 1 >= n || !isLowSurrogate(units.getUnchecked(i + 1))) {
                 return Result[string, Utf16Error].err(Utf16Error(i));
@@ -135,6 +234,83 @@ public func decodeUtf16(units: slice[u16]) -> Result[string, Utf16Error] {
         }
     }
     return Result[string, Utf16Error].ok(fromUtf8Unchecked(buf.asSlice()));
+}
+
+public func decodeUtf16Lossy(units: slice[u16]) -> string {
+    var buf = List[u8].withCapacity(units.len());
+    var i: usize = 0;
+    const n = units.len();
+    while (i < n) {
+        const u = units[i];
+        if (isHighSurrogate(u)) {
+            if (i + 1 < n && isLowSurrogate(units.getUnchecked(i + 1))) {
+                const lo = units.getUnchecked(i + 1);
+                const cp = 0x10000 + ((cast[u32](u - 0xD800) << 10) | cast[u32](lo - 0xDC00));
+                appendScalarUtf8(buf, char.fromU32(cp).value());
+                i += 2;
+            } else {
+                appendScalarUtf8(buf, REPLACEMENT_CHAR);
+                i += 1;
+            }
+        } elif (isLowSurrogate(u)) {
+            appendScalarUtf8(buf, REPLACEMENT_CHAR);
+            i += 1;
+        } else {
+            appendScalarUtf8(buf, char.fromU32(cast[u32](u)).value());
+            i += 1;
+        }
+    }
+    return fromUtf8Unchecked(buf.asSlice());
+}
+
+public func encodeUtf16Le(s: &const string) -> List[u8] {
+    const units = encodeUtf16(s);
+    var out = List[u8].withCapacity(units.len() * 2);
+    for (var i: usize = 0; i < units.len(); i += 1) {
+        const u = units[i];
+        out.push(cast[u8](u & 0xFF));
+        out.push(cast[u8]((u >> 8) & 0xFF));
+    }
+    return out;
+}
+
+public func encodeUtf16Be(s: &const string) -> List[u8] {
+    const units = encodeUtf16(s);
+    var out = List[u8].withCapacity(units.len() * 2);
+    for (var i: usize = 0; i < units.len(); i += 1) {
+        const u = units[i];
+        out.push(cast[u8]((u >> 8) & 0xFF));
+        out.push(cast[u8](u & 0xFF));
+    }
+    return out;
+}
+
+public func decodeUtf16Le(bytes: slice[u8]) -> Result[string, Utf16Error] {
+    const n = bytes.len();
+    if ((n & 1) != 0) {
+        return Result[string, Utf16Error].err(Utf16Error(n / 2));
+    }
+    var units = List[u16].withCapacity(n / 2);
+    var i: usize = 0;
+    while (i < n) {
+        units.push(cast[u16](bytes.getUnchecked(i)) | (cast[u16](bytes.getUnchecked(i + 1)) << 8));
+        i += 2;
+    }
+    return decodeUtf16(units.asSlice());
+}
+
+public func decodeUtf16Be(bytes: slice[u8]) -> Result[string, Utf16Error] {
+    const n = bytes.len();
+    if ((n & 1) != 0) {
+        return Result[string, Utf16Error].err(Utf16Error(n / 2));
+    }
+    var units = List[u16].withCapacity(n / 2);
+    var i: usize = 0;
+    while (i < n) {
+        units.push((cast[u16](bytes.getUnchecked(i)) << 8) | cast[u16](bytes.getUnchecked(i + 1)));
+        i += 2;
+    }
+    return decodeUtf16(units.asSlice());
 }
 
 public func encodeUtf32(s: &const string) -> List[u32] {
@@ -158,17 +334,118 @@ public func decodeUtf32(codePoints: slice[u32]) -> Result[string, Utf32Error] {
     return Result[string, Utf32Error].ok(fromUtf8Unchecked(buf.asSlice()));
 }
 
+public func encodeUtf32Le(s: &const string) -> List[u8] {
+    const cps = encodeUtf32(s);
+    var out = List[u8].withCapacity(cps.len() * 4);
+    for (var i: usize = 0; i < cps.len(); i += 1) {
+        const cp = cps[i];
+        out.push(cast[u8](cp & 0xFF));
+        out.push(cast[u8]((cp >> 8) & 0xFF));
+        out.push(cast[u8]((cp >> 16) & 0xFF));
+        out.push(cast[u8]((cp >> 24) & 0xFF));
+    }
+    return out;
+}
+
+public func encodeUtf32Be(s: &const string) -> List[u8] {
+    const cps = encodeUtf32(s);
+    var out = List[u8].withCapacity(cps.len() * 4);
+    for (var i: usize = 0; i < cps.len(); i += 1) {
+        const cp = cps[i];
+        out.push(cast[u8]((cp >> 24) & 0xFF));
+        out.push(cast[u8]((cp >> 16) & 0xFF));
+        out.push(cast[u8]((cp >> 8) & 0xFF));
+        out.push(cast[u8](cp & 0xFF));
+    }
+    return out;
+}
+
+public func decodeUtf32Le(bytes: slice[u8]) -> Result[string, Utf32Error] {
+    const n = bytes.len();
+    if ((n & 3) != 0) {
+        return Result[string, Utf32Error].err(Utf32Error(n / 4));
+    }
+    var cps = List[u32].withCapacity(n / 4);
+    var i: usize = 0;
+    while (i < n) {
+        const cp = cast[u32](bytes.getUnchecked(i)) | (cast[u32](bytes.getUnchecked(i + 1)) << 8) | (cast[u32](bytes.getUnchecked(i + 2)) << 16) | (cast[u32](bytes.getUnchecked(i + 3)) << 24);
+        cps.push(cp);
+        i += 4;
+    }
+    return decodeUtf32(cps.asSlice());
+}
+
+public func decodeUtf32Be(bytes: slice[u8]) -> Result[string, Utf32Error] {
+    const n = bytes.len();
+    if ((n & 3) != 0) {
+        return Result[string, Utf32Error].err(Utf32Error(n / 4));
+    }
+    var cps = List[u32].withCapacity(n / 4);
+    var i: usize = 0;
+    while (i < n) {
+        const cp = (cast[u32](bytes.getUnchecked(i)) << 24) | (cast[u32](bytes.getUnchecked(i + 1)) << 16) | (cast[u32](bytes.getUnchecked(i + 2)) << 8) | cast[u32](bytes.getUnchecked(i + 3));
+        cps.push(cp);
+        i += 4;
+    }
+    return decodeUtf32(cps.asSlice());
+}
+
 // ============================================================================
-// Unicode scalar properties & case mapping (ASCII + Latin-1 + Latin Ext-A + Greek + Cyrillic + CJK/Kana/Hangul)
+// Unicode 15.1 scalar properties, display width, and case mapping (utf8proc 2.9.0)
 // ============================================================================
+
+public func generalCategory(ch: char) -> GeneralCategory {
+    const cp = cast[u32](ch);
+    if (isComptime()) {
+        if (cp >= 0x41 && cp <= 0x5A) { return GeneralCategory.UppercaseLetter; }
+        if (cp >= 0x61 && cp <= 0x7A) { return GeneralCategory.LowercaseLetter; }
+        if (cp >= 0x30 && cp <= 0x39) { return GeneralCategory.DecimalNumber; }
+        if (cp == 0x20) { return GeneralCategory.SpaceSeparator; }
+        if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) { return GeneralCategory.Control; }
+        return GeneralCategory.OtherSymbol;
+    }
+    return generalCategoryFromCode(rtUnicodeCategory(cp));
+}
+
+public func charWidth(ch: char) -> i32 {
+    const cp = cast[u32](ch);
+    if (cp < 0x80) {
+        if (cp < 0x20 || cp == 0x7F) { return 0; }
+        return 1;
+    }
+    if (isComptime()) {
+        return 1;
+    }
+    return rtUnicodeCharWidth(cp);
+}
+
+public func strWidth(s: &const string) -> usize {
+    var total: usize = 0;
+    for (ch in s.chars()) {
+        const w = charWidth(ch);
+        if (w > 0) {
+            total += cast[usize](w);
+        }
+    }
+    return total;
+}
 
 public func isWhitespace(ch: char) -> bool {
     const cp = cast[u32](ch);
-    if (cp == 0x20 || (cp >= 0x09 && cp <= 0x0D)) { return true; }
-    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680) { return true; }
-    if (cp >= 0x2000 && cp <= 0x200A) { return true; }
-    if (cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) { return true; }
-    return false;
+    if (cp < 0x80) {
+        return cp == 0x20 || (cp >= 0x09 && cp <= 0x0D);
+    }
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) {
+        return true;
+    }
+    if (cp >= 0x2000 && cp <= 0x200A) {
+        return true;
+    }
+    if (isComptime()) {
+        return false;
+    }
+    const cat = rtUnicodeCategory(cp);
+    return cat == 23 || cat == 24 || cat == 25; // Zs, Zl, Zp
 }
 
 public func isControl(ch: char) -> bool {
@@ -178,64 +455,51 @@ public func isControl(ch: char) -> bool {
 
 public func isDecimalDigit(ch: char) -> bool {
     const cp = cast[u32](ch);
-    return cp >= 0x30 && cp <= 0x39;
-}
-
-private func isLatinExtAUpper(cp: u32) -> bool {
-    if (cp >= 0x0100 && cp <= 0x0136) { return (cp & 1) == 0; }
-    if (cp >= 0x0139 && cp <= 0x0147) { return (cp & 1) == 1; }
-    if (cp >= 0x014A && cp <= 0x0176) { return (cp & 1) == 0; }
-    if (cp == 0x0178) { return true; } // Ÿ
-    if (cp >= 0x0179 && cp <= 0x017D) { return (cp & 1) == 1; }
-    return false;
-}
-
-private func isLatinExtALower(cp: u32) -> bool {
-    if (cp >= 0x0101 && cp <= 0x0137) { return (cp & 1) == 1; }
-    if (cp == 0x0138) { return true; } // ĸ
-    if (cp >= 0x013A && cp <= 0x0148) { return (cp & 1) == 0; }
-    if (cp == 0x0149) { return true; } // ŉ
-    if (cp >= 0x014B && cp <= 0x0177) { return (cp & 1) == 1; }
-    if (cp >= 0x017A && cp <= 0x017E) { return (cp & 1) == 0; }
-    if (cp == 0x017F) { return true; } // ſ (long s)
-    return false;
+    if (cp < 0x80) {
+        return cp >= 0x30 && cp <= 0x39;
+    }
+    if (isComptime()) {
+        return false;
+    }
+    return rtUnicodeCategory(cp) == 9; // Nd (Decimal_Number across all Unicode scripts)
 }
 
 public func isUppercase(ch: char) -> bool {
     const cp = cast[u32](ch);
-    if (cp >= 0x41 && cp <= 0x5A) { return true; }
-    if (cp >= 0xC0 && cp <= 0xD6) { return true; }
-    if (cp >= 0xD8 && cp <= 0xDE) { return true; }
-    if (isLatinExtAUpper(cp)) { return true; }
-    if (cp == 0x0386 || (cp >= 0x0388 && cp <= 0x038A) || cp == 0x038C || (cp >= 0x038E && cp <= 0x038F)) { return true; } // Accented Greek uppercase (Ά, Έ..Ί, Ό, Ύ..Ώ)
-    if (cp >= 0x0391 && cp <= 0x03A1) { return true; } // Greek Alpha-Rho
-    if (cp >= 0x03A3 && cp <= 0x03AB) { return true; } // Greek Sigma-Upsilon (incl. Ϊ, Ϋ)
-    if (cp >= 0x0400 && cp <= 0x042F) { return true; } // Cyrillic (incl. Ё U+0401)
-    return false;
+    if (cp < 0x80) {
+        return cp >= 0x41 && cp <= 0x5A;
+    }
+    if (isComptime()) {
+        return (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE);
+    }
+    return rtUnicodeIsUpper(cp);
 }
 
 public func isLowercase(ch: char) -> bool {
     const cp = cast[u32](ch);
-    if (cp >= 0x61 && cp <= 0x7A) { return true; }
-    if (cp >= 0xDF && cp <= 0xF6) { return true; }
-    if (cp >= 0xF8 && cp <= 0xFF) { return true; }
-    if (isLatinExtALower(cp)) { return true; }
-    if (cp == 0x0390 || (cp >= 0x03AC && cp <= 0x03CE)) { return true; } // Greek lowercase (incl. ΐ, ά..ώ, ς, ϊ, ϋ)
-    if (cp >= 0x0430 && cp <= 0x045F) { return true; } // Cyrillic lowercase (incl. ё U+0451)
-    return false;
+    if (cp < 0x80) {
+        return cp >= 0x61 && cp <= 0x7A;
+    }
+    if (isComptime()) {
+        return (cp >= 0xDF && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFF);
+    }
+    return rtUnicodeIsLower(cp);
 }
 
 public func isAlphabetic(ch: char) -> bool {
     const cp = cast[u32](ch);
-    if (isUppercase(ch) || isLowercase(ch)) { return true; }
-    // Hiragana letters (excluding unassigned U+3040, U+3097..U+309C)
-    if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F)) { return true; }
-    // Katakana letters (excluding punctuation U+30A0, U+30FB)
-    if ((cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF)) { return true; }
-    // CJK Unified Ideographs and Hangul Syllables (U+AC00..U+D7A3)
-    if (cp >= 0x4E00 && cp <= 0x9FFF) { return true; }
-    if (cp >= 0xAC00 && cp <= 0xD7A3) { return true; }
-    return false;
+    if (cp < 0x80) {
+        return (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A);
+    }
+    if (isComptime()) {
+        return isUppercase(ch) || isLowercase(ch);
+    }
+    const cat = rtUnicodeCategory(cp);
+    // Lu, Ll, Lt, Lm, Lo, Nl
+    if ((cat >= 1 && cat <= 5) || cat == 10) {
+        return true;
+    }
+    return rtUnicodeIsUpper(cp) || rtUnicodeIsLower(cp);
 }
 
 public func isAlphanumeric(ch: char) -> bool {
@@ -244,62 +508,46 @@ public func isAlphanumeric(ch: char) -> bool {
 
 public func toLowercaseChar(ch: char) -> char {
     const cp = cast[u32](ch);
-    if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE)) {
-        return char.fromU32(cp + 0x20).value();
+    if (cp < 0x80) {
+        if (cp >= 0x41 && cp <= 0x5A) { return char.fromU32(cp + 0x20).value(); }
+        return ch;
     }
-    if (cp == 0x0130) {
-        return 'i'; // İ -> i (single-char simple lowercase)
+    if (isComptime()) {
+        if ((cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE)) { return char.fromU32(cp + 0x20).value(); }
+        return ch;
     }
-    if (cp == 0x0178) {
-        return char.fromU32(0x00FF).value(); // Ÿ -> ÿ
-    }
-    if (isLatinExtAUpper(cp)) {
-        return char.fromU32(cp + 1).value();
-    }
-    if (cp == 0x0386) { return char.fromU32(0x03AC).value(); } // Ά -> ά
-    if (cp >= 0x0388 && cp <= 0x038A) { return char.fromU32(cp + 0x25).value(); } // Έ..Ί -> έ..ί
-    if (cp == 0x038C) { return char.fromU32(0x03CC).value(); } // Ό -> ό
-    if (cp >= 0x038E && cp <= 0x038F) { return char.fromU32(cp + 0x3F).value(); } // Ύ..Ώ -> ύ..ώ
-    if ((cp >= 0x0391 && cp <= 0x03A1) || (cp >= 0x03A3 && cp <= 0x03AB) || (cp >= 0x0410 && cp <= 0x042F)) {
-        return char.fromU32(cp + 0x20).value();
-    }
-    if (cp >= 0x0400 && cp <= 0x040F) {
-        return char.fromU32(cp + 0x50).value(); // Cyrillic Ѐ..Џ -> ѐ..џ (incl. Ё -> ё)
-    }
-    return ch;
+    const mapped = rtUnicodeToLower(cp);
+    const out = char.fromU32(mapped);
+    return if (out.hasValue()) out.value() else ch;
 }
 
 public func toUppercaseChar(ch: char) -> char {
     const cp = cast[u32](ch);
-    if ((cp >= 0x61 && cp <= 0x7A) || (cp >= 0xE0 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFE)) {
-        return char.fromU32(cp - 0x20).value();
+    if (cp < 0x80) {
+        if (cp >= 0x61 && cp <= 0x7A) { return char.fromU32(cp - 0x20).value(); }
+        return ch;
     }
-    if (cp == 0x00FF) {
-        return char.fromU32(0x0178).value(); // ÿ -> Ÿ
+    if (isComptime()) {
+        if ((cp >= 0xE0 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFE)) { return char.fromU32(cp - 0x20).value(); }
+        return ch;
     }
-    if (cp == 0x0131) {
-        return 'I'; // ı (dotless i) -> I
+    const mapped = rtUnicodeToUpper(cp);
+    const out = char.fromU32(mapped);
+    return if (out.hasValue()) out.value() else ch;
+}
+
+public func toTitlecaseChar(ch: char) -> char {
+    const cp = cast[u32](ch);
+    if (cp < 0x80) {
+        if (cp >= 0x61 && cp <= 0x7A) { return char.fromU32(cp - 0x20).value(); }
+        return ch;
     }
-    if (cp == 0x017F) {
-        return 'S'; // long s -> S
+    if (isComptime()) {
+        return toUppercaseChar(ch);
     }
-    if (isLatinExtALower(cp) && cp != 0x0138 && cp != 0x0149) {
-        return char.fromU32(cp - 1).value();
-    }
-    if (cp == 0x03AC) { return char.fromU32(0x0386).value(); } // ά -> Ά
-    if (cp >= 0x03AD && cp <= 0x03AF) { return char.fromU32(cp - 0x25).value(); } // έ..ί -> Έ..Ί
-    if (cp == 0x03C2) {
-        return char.fromU32(0x03A3).value(); // final sigma ς -> Σ
-    }
-    if (cp == 0x03CC) { return char.fromU32(0x038C).value(); } // ό -> Ό
-    if (cp >= 0x03CD && cp <= 0x03CE) { return char.fromU32(cp - 0x3F).value(); } // ύ..ώ -> Ύ..Ώ
-    if ((cp >= 0x03B1 && cp <= 0x03C1) || (cp >= 0x03C3 && cp <= 0x03CB) || (cp >= 0x0430 && cp <= 0x044F)) {
-        return char.fromU32(cp - 0x20).value();
-    }
-    if (cp >= 0x0450 && cp <= 0x045F) {
-        return char.fromU32(cp - 0x50).value(); // Cyrillic ѐ..џ -> Ѐ..Џ (incl. ё -> Ё)
-    }
-    return ch;
+    const mapped = rtUnicodeToTitle(cp);
+    const out = char.fromU32(mapped);
+    return if (out.hasValue()) out.value() else ch;
 }
 
 private func isCaseIgnorableChar(ch: char) -> bool {
@@ -307,8 +555,14 @@ private func isCaseIgnorableChar(ch: char) -> bool {
     if (cp == 0x27 || cp == 0x2E || cp == 0x3A || cp == 0x00AD || cp == 0x2019 || cp == 0x200C || cp == 0x200D) {
         return true;
     }
-    if (cp >= 0x0300 && cp <= 0x036F) {
-        return true; // Combining Diacritical Marks
+    if (!isComptime()) {
+        const cat = rtUnicodeCategory(cp);
+        // Mn, Me, Cf, Lm, Sk are Case_Ignorable per Unicode D136.
+        if (cat == 6 || cat == 8 || cat == 27 || cat == 4 || cat == 21) {
+            return true;
+        }
+    } elif (cp >= 0x0300 && cp <= 0x036F) {
+        return true;
     }
     return false;
 }
@@ -339,11 +593,11 @@ public func toLowercase(s: &const string) -> string {
         const cp = cast[u32](ch);
         if (cp == 0x0130) {
             // Unicode SpecialCasing: İ (U+0130) -> 'i' + U+0307 (COMBINING DOT ABOVE)
-            buf.push(105); // 'i'
+            buf.push(105);
             buf.push(0xCC);
             buf.push(0x87);
         } elif (cp == 0x03A3) {
-            // Unicode SpecialCasing Final_Sigma: preceded by cased and not followed by cased (ignoring case-ignorable chars).
+            // Unicode SpecialCasing Final_Sigma
             var hasBefore = false;
             var j = i;
             while (j > 0) {
@@ -382,15 +636,137 @@ public func toUppercase(s: &const string) -> string {
     }
     var buf = List[u8].withCapacity(bytes.len());
     for (ch in s.chars()) {
-        if (cast[u32](ch) == 0x00DF) {
+        const cp = cast[u32](ch);
+        if (cp == 0x00DF) {
             // Unicode SpecialCasing: ß -> SS
             buf.push(cast[u8]('S'));
             buf.push(cast[u8]('S'));
+        } elif (cp == 0xFB00) {
+            buf.extendFromSlice("FF".bytes());
+        } elif (cp == 0xFB01) {
+            buf.extendFromSlice("FI".bytes());
+        } elif (cp == 0xFB02) {
+            buf.extendFromSlice("FL".bytes());
+        } elif (cp == 0xFB03) {
+            buf.extendFromSlice("FFI".bytes());
+        } elif (cp == 0xFB04) {
+            buf.extendFromSlice("FFL".bytes());
+        } elif (cp == 0xFB05 || cp == 0xFB06) {
+            buf.extendFromSlice("ST".bytes());
         } else {
             appendScalarUtf8(buf, toUppercaseChar(ch));
         }
     }
     return fromUtf8Unchecked(buf.asSlice());
+}
+
+// ============================================================================
+// Unicode Normalization (NFC, NFD, NFKC, NFKD), Case Folding, and Graphemes
+// ============================================================================
+
+private func normalizeWithMode(s: &const string, mode: u32) -> string {
+    const bytes = s.bytes();
+    const n = bytes.len();
+    if (n == 0) {
+        return "";
+    }
+    if (mode != 4 && isPureAscii(bytes)) {
+        return s;
+    }
+    if (isComptime()) {
+        return if (mode == 4) toLowercase(s) else s;
+    }
+    var stackBuf: array[u8, 256] = [0; 256];
+    const stackMut: mut_slice[u8] = stackBuf;
+    var outLen: usize = 0;
+    const fastStatus = rtUnicodeNormalize(bytes.asPtr(), n, mode, stackMut.asMutPtr(), 256, addrOf(outLen));
+    if (fastStatus == 1) {
+        const view: slice[u8] = stackBuf;
+        return fromUtf8Unchecked(view[0..outLen]);
+    }
+    if (fastStatus == -1 && outLen > 256) {
+        const cap = outLen;
+        const dynBuf = allocBuffer[u8](cap);
+        var outLen2: usize = 0;
+        const status = rtUnicodeNormalize(bytes.asPtr(), n, mode, dynBuf.asMutPtr(), cap, addrOf(outLen2));
+        if (status == 1) {
+            const view: slice[u8] = dynBuf;
+            const out = fromUtf8Unchecked(view[0..outLen2]);
+            freeBuffer[u8](dynBuf);
+            return out;
+        }
+        freeBuffer[u8](dynBuf);
+    }
+    return s;
+}
+
+public func normalizeNfc(s: &const string) -> string { return normalizeWithMode(s, 0); }
+public func normalizeNfd(s: &const string) -> string { return normalizeWithMode(s, 1); }
+public func normalizeNfkc(s: &const string) -> string { return normalizeWithMode(s, 2); }
+public func normalizeNfkd(s: &const string) -> string { return normalizeWithMode(s, 3); }
+
+public func isNfc(s: &const string) -> bool {
+    const bytes = s.bytes();
+    if (isPureAscii(bytes)) {
+        return true;
+    }
+    return normalizeNfc(s) == s;
+}
+
+// Canonical Unicode case folding (suitable for locale-independent case-insensitive matching).
+public func caseFold(s: &const string) -> string {
+    const bytes = s.bytes();
+    if (isPureAscii(bytes)) {
+        return s.toAsciiLower();
+    }
+    return normalizeWithMode(s, 4);
+}
+
+public func eqIgnoreCase(a: &const string, b: &const string) -> bool {
+    return caseFold(a) == caseFold(b);
+}
+
+// UAX #29 Extended Grapheme Cluster segmentation.
+public func graphemes(s: &const string) -> List[string] {
+    var out = List[string]();
+    const bytes = s.bytes();
+    const n = bytes.len();
+    if (n == 0) {
+        return out;
+    }
+    if (isComptime()) {
+        for (ch in s.chars()) {
+            out.push(ch.toString());
+        }
+        return out;
+    }
+    var clusterStart: usize = 0;
+    var pos: usize = 0;
+    var hasPrev = false;
+    var prevCp: u32 = 0;
+    var state: i32 = 0;
+    while (pos < n) {
+        const dec = decodeUtf8Scalar(bytes, pos);
+        if (!dec.hasValue()) {
+            pos += 1;
+            continue;
+        }
+        const (cp, step) = dec.value();
+        if (hasPrev) {
+            if (rtUnicodeGraphemeBreak(prevCp, cp, addrOf(state))) {
+                out.push(fromUtf8Unchecked(bytes[clusterStart..pos]));
+                clusterStart = pos;
+            }
+        } else {
+            hasPrev = true;
+        }
+        prevCp = cp;
+        pos += step;
+    }
+    if (clusterStart < n) {
+        out.push(fromUtf8Unchecked(bytes[clusterStart..n]));
+    }
+    return out;
 }
 
 public func trimWhitespace(s: &const string) -> string {

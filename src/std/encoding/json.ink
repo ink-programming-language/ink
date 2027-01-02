@@ -1,27 +1,59 @@
-// std.encoding.json — Strict RFC 8259 JSON DOM (tagged union with i64/u64/f64 fidelity), parser, serializer, and comptime reflection toJson/fromJson.
+// std.encoding.json — Strict RFC 8259 JSON DOM (tagged union with i64/u64/f64 fidelity & SipHash-protected objects), parser, serializer, and safe comptime reflection toJson/fromJson.
 
-from std.core import Error, MaybeUninit, Result, fromUtf8Unchecked;
+from std.core import Debug, Display, Error, MaybeUninit, Result, TextSink, fromUtf8, fromUtf8Unchecked;
 from std.core.util import decodeHexNibble, hexDigit;
-from std.collections import List, Map;
+from std.collections import List, Map, Set;
 from std.fmt import StringBuilder;
 from std.fmt.strconv import parseF64Bytes, parseI64Bytes, parseU64Bytes;
 
-public struct JsonError : Error {
+public struct JsonError : Error, Display, Debug {
     public var msg: string;
     public var offset: usize;
+    public var line: usize;
+    public var column: usize;
 
-    public func __construct__(&self, msg: string, offset: usize = 0) -> void {
+    public func __construct__(&self, msg: string, offset: usize = 0, line: usize = 1, column: usize = 1) -> void {
         self.msg = move(msg);
         self.offset = offset;
+        self.line = line;
+        self.column = column;
     }
 
     public func message(&const self) -> string {
-        return self.msg + " at offset " + self.offset.toString();
+        return self.msg + " at line " + self.line.toString() + ", column " + self.column.toString() + " (offset " + self.offset.toString() + ")";
     }
 
     public func code(&const self) -> i32 {
         return 1;
     }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("JsonError(\"");
+        out.writeStr(self.message());
+        out.writeStr("\")");
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.msg == other.msg && self.offset == other.offset && self.line == other.line && self.column == other.column;
+    }
+}
+
+public struct ParseOptions {
+    public var maxDepth: usize;
+    public var rejectDuplicateKeys: bool;
+
+    public func __construct__(&self, maxDepth: usize = 128, rejectDuplicateKeys: bool = false) -> void {
+        self.maxDepth = maxDepth;
+        self.rejectDuplicateKeys = rejectDuplicateKeys;
+    }
+}
+
+public interface ToJson {
+    func toJson(&const self) -> JsonValue;
 }
 
 public enum JsonKind {
@@ -64,7 +96,7 @@ private func u64EqualsF64Exact(uv: u64, fv: f64) -> bool {
 // ============================================================================
 
 #[noncopyable]
-public struct JsonValue {
+public struct JsonValue : Display, Debug {
     private var tag: JsonTag;
     private var payload: JsonPayload;
 
@@ -145,7 +177,10 @@ public struct JsonValue {
     public static func object() -> Self {
         var j = Self();
         j.tag = JsonTag.Object;
-        j.payload.objPtr = ptrCast[*u8](new Map[string, JsonValue]());
+        // Use per-object 128-bit randomized SipHash keys to resist JSON key-collision HashDoS.
+        const m = new Map[string, JsonValue]();
+        *m = Map[string, JsonValue].withRandomState();
+        j.payload.objPtr = ptrCast[*u8](m);
         return j;
     }
 
@@ -240,13 +275,62 @@ public struct JsonValue {
     private func resetStorage(&self) -> void {
         if (self.tag == JsonTag.String) {
             self.payload.strVal.__deinit__();
-        } elif (self.tag == JsonTag.Array && self.payload.arrPtr != nullptr) {
-            delete ptrCast[*List[JsonValue]](self.payload.arrPtr);
-        } elif (self.tag == JsonTag.Object && self.payload.objPtr != nullptr) {
-            delete ptrCast[*Map[string, JsonValue]](self.payload.objPtr);
+            self.payload = JsonPayload();
+            self.tag = JsonTag.Null;
+            return;
+        }
+        if ((self.tag != JsonTag.Array || self.payload.arrPtr == nullptr) && (self.tag != JsonTag.Object || self.payload.objPtr == nullptr)) {
+            self.payload = JsonPayload();
+            self.tag = JsonTag.Null;
+            return;
+        }
+        // Iterative worklist destruction avoids call-stack overflow on arbitrarily deep JSON trees.
+        var arrWork = List[*List[JsonValue]]();
+        var objWork = List[*Map[string, JsonValue]]();
+        if (self.tag == JsonTag.Array) {
+            arrWork.push(ptrCast[*List[JsonValue]](self.payload.arrPtr));
+            self.payload.arrPtr = nullptr;
+        } else {
+            objWork.push(ptrCast[*Map[string, JsonValue]](self.payload.objPtr));
+            self.payload.objPtr = nullptr;
         }
         self.payload = JsonPayload();
         self.tag = JsonTag.Null;
+        while (!arrWork.isEmpty() || !objWork.isEmpty()) {
+            while (!arrWork.isEmpty()) {
+                const lp = arrWork.pop().value();
+                while (!lp->isEmpty()) {
+                    var childOpt = lp->pop();
+                    var child = childOpt.take();
+                    if (child.tag == JsonTag.Array && child.payload.arrPtr != nullptr) {
+                        arrWork.push(ptrCast[*List[JsonValue]](child.payload.arrPtr));
+                        child.payload.arrPtr = nullptr;
+                        child.tag = JsonTag.Null;
+                    } elif (child.tag == JsonTag.Object && child.payload.objPtr != nullptr) {
+                        objWork.push(ptrCast[*Map[string, JsonValue]](child.payload.objPtr));
+                        child.payload.objPtr = nullptr;
+                        child.tag = JsonTag.Null;
+                    }
+                }
+                delete lp;
+            }
+            while (!objWork.isEmpty()) {
+                const mp = objWork.pop().value();
+                for (&entry in *mp) {
+                    const vp = &entry.valueMut();
+                    if (vp->tag == JsonTag.Array && vp->payload.arrPtr != nullptr) {
+                        arrWork.push(ptrCast[*List[JsonValue]](vp->payload.arrPtr));
+                        vp->payload.arrPtr = nullptr;
+                        vp->tag = JsonTag.Null;
+                    } elif (vp->tag == JsonTag.Object && vp->payload.objPtr != nullptr) {
+                        objWork.push(ptrCast[*Map[string, JsonValue]](vp->payload.objPtr));
+                        vp->payload.objPtr = nullptr;
+                        vp->tag = JsonTag.Null;
+                    }
+                }
+                delete mp;
+            }
+        }
     }
 
     public func push(&self, item: JsonValue) -> void {
@@ -262,7 +346,9 @@ public struct JsonValue {
         if (self.tag != JsonTag.Object || self.payload.objPtr == nullptr) {
             self.resetStorage();
             self.tag = JsonTag.Object;
-            self.payload.objPtr = ptrCast[*u8](new Map[string, JsonValue]());
+            const m = new Map[string, JsonValue]();
+            *m = Map[string, JsonValue].withRandomState();
+            self.payload.objPtr = ptrCast[*u8](m);
         }
         _ = ptrCast[*Map[string, JsonValue]](self.payload.objPtr)->insert(move(key), move(val));
     }
@@ -320,7 +406,10 @@ public struct JsonValue {
         self.resetStorage();
     }
 
-    public func clone(&const self) -> JsonValue {
+    private func cloneDepth(&const self, depth: usize) -> JsonValue {
+        if (depth > MaxJsonDepth) {
+            return Self.null();
+        }
         switch (self.tag) {
             case JsonTag.Null: { return Self.null(); }
             case JsonTag.Bool: { return Self.fromBool(self.payload.boolVal); }
@@ -334,7 +423,7 @@ public struct JsonValue {
                 const src = self.asArray();
                 if (src != nullptr) {
                     for (var i: usize = 0; i < src->len(); i += 1) {
-                        arr.push((*src)[i].clone());
+                        arr.push((*src)[i].cloneDepth(depth + 1));
                     }
                 }
                 return arr;
@@ -344,7 +433,7 @@ public struct JsonValue {
                 const src = self.asObject();
                 if (src != nullptr) {
                     for (&const entry in *src) {
-                        obj.set(entry.key, entry.value().clone());
+                        obj.set(entry.key, entry.value().cloneDepth(depth + 1));
                     }
                 }
                 return obj;
@@ -352,7 +441,12 @@ public struct JsonValue {
         }
     }
 
-    public func __eq__(&const self, other: &const Self) -> bool {
+    public func clone(&const self) -> JsonValue {
+        return self.cloneDepth(0);
+    }
+
+    private func eqDepth(&const self, other: &const Self, depth: usize) -> bool {
+        if (depth > MaxJsonDepth) { return false; }
         if (self.kind() != other.kind()) { return false; }
         switch (self.kind()) {
             case JsonKind.Null: { return true; }
@@ -384,7 +478,7 @@ public struct JsonValue {
                 if (a == nullptr || b == nullptr) { return a == b; }
                 if (a->len() != b->len()) { return false; }
                 for (var i: usize = 0; i < a->len(); i += 1) {
-                    if (!((*a)[i] == (*b)[i])) { return false; }
+                    if (!(*a)[i].eqDepth((*b)[i], depth + 1)) { return false; }
                 }
                 return true;
             }
@@ -395,11 +489,23 @@ public struct JsonValue {
                 if (a->len() != b->len()) { return false; }
                 for (&const entry in *a) {
                     const ov = b->get(entry.key);
-                    if (ov == nullptr || !(*ov == entry.value())) { return false; }
+                    if (ov == nullptr || !ov->eqDepth(entry.value(), depth + 1)) { return false; }
                 }
                 return true;
             }
         }
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.eqDepth(other, 0);
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(stringify(self));
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr(stringify(self));
     }
 }
 
@@ -431,13 +537,35 @@ extend JsonValue {
 
 private comptime const MaxJsonDepth: usize = 128;
 
+private func computeLineCol(bytes: slice[u8], offset: usize) -> tuple[usize, usize] {
+    const limit = if (offset < bytes.len()) offset else bytes.len();
+    var line: usize = 1;
+    var col: usize = 1;
+    for (var i: usize = 0; i < limit; i += 1) {
+        if (bytes.getUnchecked(i) == 10) {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    return (line, col);
+}
+
 private struct JsonParser {
     private var bytes: slice[u8];
     private var pos: usize;
+    private var opts: ParseOptions;
 
-    public func __construct__(&self, bytes: slice[u8]) -> void {
+    public func __construct__(&self, bytes: slice[u8], opts: ParseOptions = ParseOptions()) -> void {
         self.bytes = bytes;
         self.pos = 0;
+        self.opts = opts;
+    }
+
+    private func makeError(&const self, msg: string, off: usize) -> JsonError {
+        const (ln, col) = computeLineCol(self.bytes, off);
+        return JsonError(move(msg), off, ln, col);
     }
 
     private func skipWs(&self) -> void {
@@ -643,25 +771,25 @@ private struct JsonParser {
     }
 
     public func parseValue(&self, depth: usize) -> Result[JsonValue, JsonError] {
-        if (depth > MaxJsonDepth) {
-            return Result[JsonValue, JsonError].err(JsonError("JSON nesting depth exceeded", self.pos));
+        if (depth > self.opts.maxDepth) {
+            return Result[JsonValue, JsonError].err(self.makeError("JSON nesting depth exceeded", self.pos));
         }
         self.skipWs();
         if (self.pos >= self.bytes.len()) {
-            return Result[JsonValue, JsonError].err(JsonError("unexpected end of JSON input", self.pos));
+            return Result[JsonValue, JsonError].err(self.makeError("unexpected end of JSON input", self.pos));
         }
         const b = self.bytes[self.pos];
         if (b == 110) { // 'n'
             if (self.expectLiteral("null")) { return Result[JsonValue, JsonError].ok(JsonValue.null()); }
-            return Result[JsonValue, JsonError].err(JsonError("expected 'null'", self.pos));
+            return Result[JsonValue, JsonError].err(self.makeError("expected 'null'", self.pos));
         }
         if (b == 116) { // 't'
             if (self.expectLiteral("true")) { return Result[JsonValue, JsonError].ok(JsonValue.fromBool(true)); }
-            return Result[JsonValue, JsonError].err(JsonError("expected 'true'", self.pos));
+            return Result[JsonValue, JsonError].err(self.makeError("expected 'true'", self.pos));
         }
         if (b == 102) { // 'f'
             if (self.expectLiteral("false")) { return Result[JsonValue, JsonError].ok(JsonValue.fromBool(false)); }
-            return Result[JsonValue, JsonError].err(JsonError("expected 'false'", self.pos));
+            return Result[JsonValue, JsonError].err(self.makeError("expected 'false'", self.pos));
         }
         if (b == 34) { // '"'
             var s = self.parseString();
@@ -682,14 +810,14 @@ private struct JsonParser {
                 arr.push(item.take());
                 self.skipWs();
                 if (self.pos >= self.bytes.len()) {
-                    return Result[JsonValue, JsonError].err(JsonError("unterminated JSON array", self.pos));
+                    return Result[JsonValue, JsonError].err(self.makeError("unterminated JSON array", self.pos));
                 }
                 if (self.bytes[self.pos] == 93) {
                     self.pos += 1;
                     return Result[JsonValue, JsonError].ok(move(arr));
                 }
                 if (self.bytes[self.pos] != 44) {
-                    return Result[JsonValue, JsonError].err(JsonError("expected ',' or ']' in JSON array", self.pos));
+                    return Result[JsonValue, JsonError].err(self.makeError("expected ',' or ']' in JSON array", self.pos));
                 }
                 self.pos += 1;
             }
@@ -704,26 +832,31 @@ private struct JsonParser {
             }
             while (true) {
                 self.skipWs();
+                const keyStart = self.pos;
                 var kRes = self.parseString();
                 if (kRes.isErr()) { return Result[JsonValue, JsonError].err(kRes.takeError()); }
+                var key = kRes.take();
+                if (self.opts.rejectDuplicateKeys && obj.get(key) != nullptr) {
+                    return Result[JsonValue, JsonError].err(self.makeError("duplicate JSON object key '" + key + "'", keyStart));
+                }
                 self.skipWs();
                 if (self.pos >= self.bytes.len() || self.bytes[self.pos] != 58) {
-                    return Result[JsonValue, JsonError].err(JsonError("expected ':' after JSON object key", self.pos));
+                    return Result[JsonValue, JsonError].err(self.makeError("expected ':' after JSON object key", self.pos));
                 }
                 self.pos += 1;
                 var vRes = self.parseValue(depth + 1);
                 if (vRes.isErr()) { return Result[JsonValue, JsonError].err(vRes.takeError()); }
-                obj.set(kRes.take(), vRes.take());
+                obj.set(move(key), vRes.take());
                 self.skipWs();
                 if (self.pos >= self.bytes.len()) {
-                    return Result[JsonValue, JsonError].err(JsonError("unterminated JSON object", self.pos));
+                    return Result[JsonValue, JsonError].err(self.makeError("unterminated JSON object", self.pos));
                 }
                 if (self.bytes[self.pos] == 125) {
                     self.pos += 1;
                     return Result[JsonValue, JsonError].ok(move(obj));
                 }
                 if (self.bytes[self.pos] != 44) {
-                    return Result[JsonValue, JsonError].err(JsonError("expected ',' or '}' in JSON object", self.pos));
+                    return Result[JsonValue, JsonError].err(self.makeError("expected ',' or '}' in JSON object", self.pos));
                 }
                 self.pos += 1;
             }
@@ -731,20 +864,20 @@ private struct JsonParser {
         if (b == 45 || (b >= 48 && b <= 57)) {
             return self.parseNumber();
         }
-        return Result[JsonValue, JsonError].err(JsonError("unexpected character in JSON input", self.pos));
+        return Result[JsonValue, JsonError].err(self.makeError("unexpected character in JSON input", self.pos));
     }
 
     public func expectEnd(&self) -> Result[tuple[], JsonError] {
         self.skipWs();
         if (self.pos != self.bytes.len()) {
-            return Result[tuple[], JsonError].err(JsonError("trailing characters after JSON value", self.pos));
+            return Result[tuple[], JsonError].err(self.makeError("trailing characters after JSON value", self.pos));
         }
         return Result[tuple[], JsonError].ok(());
     }
 }
 
-public func parse(text: &const string) -> Result[JsonValue, JsonError] {
-    var parser = JsonParser(text.bytes());
+public func parseWithOptions(text: &const string, opts: ParseOptions) -> Result[JsonValue, JsonError] {
+    var parser = JsonParser(text.bytes(), opts);
     var val = parser.parseValue(0);
     if (val.isErr()) {
         return val;
@@ -754,6 +887,25 @@ public func parse(text: &const string) -> Result[JsonValue, JsonError] {
         return Result[JsonValue, JsonError].err(endCheck.takeError());
     }
     return val;
+}
+
+public func parse(text: &const string) -> Result[JsonValue, JsonError] {
+    return parseWithOptions(text, ParseOptions());
+}
+
+public func parseBytesWithOptions(bytes: slice[u8], opts: ParseOptions) -> Result[JsonValue, JsonError] {
+    var utf = fromUtf8(bytes);
+    if (utf.isErr()) {
+        const off = utf.error().validUpTo;
+        const (ln, col) = computeLineCol(bytes, off);
+        return Result[JsonValue, JsonError].err(JsonError("invalid UTF-8 in JSON byte input", off, ln, col));
+    }
+    const text = utf.take();
+    return parseWithOptions(text, opts);
+}
+
+public func parseBytes(bytes: slice[u8]) -> Result[JsonValue, JsonError] {
+    return parseBytesWithOptions(bytes, ParseOptions());
 }
 
 // ============================================================================
@@ -793,6 +945,10 @@ private func writeJsonEscaped(sb: &StringBuilder, s: &const string) -> void {
 }
 
 private func writeJsonValue(sb: &StringBuilder, val: &const JsonValue, pretty: bool, indentStep: usize, level: usize) -> void {
+    if (level > MaxJsonDepth) {
+        sb.writeStr("null");
+        return;
+    }
     switch (val.tag) {
         case JsonTag.Null: { sb.writeStr("null"); }
         case JsonTag.Bool: { sb.writeStr(if (val.payload.boolVal) "true" else "false"); }
@@ -940,10 +1096,94 @@ private comptime func jsonListElemType(T: type) -> type {
     return void;
 }
 
+private comptime func isJsonStringMapType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) { return false; }
+    for (var i: usize = 0; i < info.methods.len(); i += 1) {
+        const m = info.methods[i];
+        if (m.name == "get" && m.isPublic && !m.isStatic && m.params.len() == 1 && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                const valT = retInfo.elemType.value();
+                if (typeInfo(valT).isMovable && T == Map[string, valT]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+private comptime func jsonStringMapValType(T: type) -> type {
+    const info = typeInfo(T);
+    for (var i: usize = 0; i < info.methods.len(); i += 1) {
+        const m = info.methods[i];
+        if (m.name == "get" && m.isPublic && !m.isStatic && m.params.len() == 1 && m.retType.hasValue()) {
+            const retInfo = typeInfo(m.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                return retInfo.elemType.value();
+            }
+        }
+    }
+    return void;
+}
+
+private comptime func jsonSetElemTypeOpt(T: type) -> optional[type] {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) { return optional[type](); }
+    var hasSubset = false;
+    var iterType = optional[type]();
+    for (var i: usize = 0; i < info.methods.len(); i += 1) {
+        const m = info.methods[i];
+        if (m.name == "isSubsetOf" && m.isPublic) { hasSubset = true; }
+        if (m.name == "__iter_ref__" && m.isPublic && !m.isStatic && !m.isGeneric && m.params.len() == 0 && m.retType.hasValue()) {
+            iterType = m.retType;
+        }
+    }
+    if (!hasSubset || !iterType.hasValue()) { return optional[type](); }
+    const iterInfo = typeInfo(iterType.value());
+    if (iterInfo.kind != TypeKind.Struct) { return optional[type](); }
+    for (var j: usize = 0; j < iterInfo.methods.len(); j += 1) {
+        const nm = iterInfo.methods[j];
+        if (nm.name == "__next__" && nm.isPublic && !nm.isStatic && nm.params.len() == 0 && nm.retType.hasValue()) {
+            const retInfo = typeInfo(nm.retType.value());
+            if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                return retInfo.elemType;
+            }
+        }
+    }
+    return optional[type]();
+}
+
+private comptime func isJsonSetType(T: type) -> bool {
+    const elemOpt = jsonSetElemTypeOpt(T);
+    if (!elemOpt.hasValue()) { return false; }
+    return typeInfo(elemOpt.value()).isMovable && T == Set[elemOpt.value()];
+}
+
+private comptime func jsonSetElemType(T: type) -> type {
+    const elemOpt = jsonSetElemTypeOpt(T);
+    return if (elemOpt.hasValue()) elemOpt.value() else void;
+}
+
+private comptime func hasAllPublicFields(T: type) -> bool {
+    const info = typeInfo(T);
+    for (var i: usize = 0; i < info.fields.len(); i += 1) {
+        if (!info.fields[i].isPublic) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template[T: type]
 public func toJson(value: &const T) -> JsonValue {
     comptime const info = typeInfo(T);
-    comptime if (T == bool) ${
+    comptime if (T == JsonValue) ${
+        return value.clone();
+    } elif (T is ToJson) ${
+        return value.toJson();
+    } elif (T == bool) ${
         return JsonValue.fromBool(value);
     } elif (info.kind == TypeKind.Int) ${
         return JsonValue.fromInt(cast[i64](value));
@@ -951,14 +1191,34 @@ public func toJson(value: &const T) -> JsonValue {
         return JsonValue.fromUInt(cast[u64](value));
     } elif (info.kind == TypeKind.Float) ${
         return JsonValue.fromFloat(cast[f64](value));
+    } elif (info.kind == TypeKind.Char) ${
+        return JsonValue.fromString(value.toString());
     } elif (info.kind == TypeKind.String) ${
         return JsonValue.fromString(value);
     } elif (info.kind == TypeKind.Enum) ${
+        comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
+            comptime const v = info.variants[i];
+            comptime if (v.discriminant.isSigned) ${
+                if (cast[i64](value) == comptime(v.discriminant.signedVal)) {
+                    return JsonValue.fromString(comptime(v.name));
+                }
+            } else ${
+                if (cast[u64](value) == comptime(v.discriminant.unsignedVal)) {
+                    return JsonValue.fromString(comptime(v.name));
+                }
+            }
+        }
         comptime if (info.variants.len() > 0 && !info.variants[0].discriminant.isSigned) ${
             return JsonValue.fromUInt(cast[u64](value));
         } else ${
             return JsonValue.fromInt(cast[i64](value));
         }
+    } elif (info.kind == TypeKind.Tuple) ${
+        var arr = JsonValue.array();
+        comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
+            arr.push(toJson(value[i]));
+        }
+        return arr;
     } elif (info.kind == TypeKind.Array || info.kind == TypeKind.Slice || info.kind == TypeKind.MutSlice) ${
         var arr = JsonValue.array();
         const n = value.len();
@@ -978,7 +1238,22 @@ public func toJson(value: &const T) -> JsonValue {
             arr.push(toJson(value[i]));
         }
         return arr;
+    } elif (isJsonStringMapType(T)) ${
+        var obj = JsonValue.object();
+        for (&const entry in value) {
+            obj.set(entry.key, toJson(entry.value()));
+        }
+        return obj;
+    } elif (isJsonSetType(T)) ${
+        var arr = JsonValue.array();
+        for (&const item in value) {
+            arr.push(toJson(item));
+        }
+        return arr;
     } elif (info.kind == TypeKind.Struct) ${
+        comptime if (!hasAllPublicFields(T)) ${
+            compileError("toJson cannot reflect structs with private/internal fields; make all fields public or implement std.encoding.json.ToJson");
+        }
         var obj = JsonValue.object();
         comptime for (f in typeInfo(T).fields) {
             obj.set(comptime(f.name), toJson(value.$#(f)));
@@ -993,6 +1268,12 @@ template[T: type]
 public func toJsonString(value: &const T) -> string {
     const j = toJson[T](value);
     return stringify(j);
+}
+
+template[T: type]
+public func toJsonStringPretty(value: &const T, indent: usize = 2) -> string {
+    const j = toJson[T](value);
+    return stringifyPretty(j, indent);
 }
 
 template[FT: type]
@@ -1075,10 +1356,46 @@ private func fromJsonListImpl(val: &const JsonValue) -> Result[List[Elem], JsonE
     return Result[List[Elem], JsonError].ok(move(out));
 }
 
+template[Val: type]
+private func fromJsonStringMapImpl(val: &const JsonValue) -> Result[Map[string, Val], JsonError] {
+    const obj = val.asObject();
+    if (obj == nullptr) {
+        return Result[Map[string, Val], JsonError].err(JsonError("expected JSON object for Map[string, V]"));
+    }
+    var out = Map[string, Val].withRandomState(obj->len());
+    for (&const entry in *obj) {
+        var vRes = fromJson[Val](entry.value());
+        if (vRes.isErr()) {
+            return Result[Map[string, Val], JsonError].err(vRes.takeError());
+        }
+        _ = out.insert(entry.key, vRes.take());
+    }
+    return Result[Map[string, Val], JsonError].ok(move(out));
+}
+
+template[Elem: type]
+private func fromJsonSetImpl(val: &const JsonValue) -> Result[Set[Elem], JsonError] {
+    const arr = val.asArray();
+    if (arr == nullptr) {
+        return Result[Set[Elem], JsonError].err(JsonError("expected JSON array for Set"));
+    }
+    var out = Set[Elem].withRandomState(arr->len());
+    for (var i: usize = 0; i < arr->len(); i += 1) {
+        var itemRes = fromJson[Elem]((*arr)[i]);
+        if (itemRes.isErr()) {
+            return Result[Set[Elem], JsonError].err(itemRes.takeError());
+        }
+        _ = out.insert(itemRes.take());
+    }
+    return Result[Set[Elem], JsonError].ok(move(out));
+}
+
 template[T: type]
 public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
     comptime const info = typeInfo(T);
-    comptime if (T == bool) ${
+    comptime if (T == JsonValue) ${
+        return Result[T, JsonError].ok(val.clone());
+    } elif (T == bool) ${
         const b = val.asBool();
         if (!b.hasValue()) { return Result[T, JsonError].err(JsonError("expected JSON bool")); }
         return Result[T, JsonError].ok(b.value());
@@ -1118,14 +1435,31 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
             }
             return Result[T, JsonError].ok(narrowed);
         }
+    } elif (info.kind == TypeKind.Char) ${
+        const sp = val.asString();
+        if (sp == nullptr || sp->charCount() != 1) {
+            return Result[T, JsonError].err(JsonError("expected single-character JSON string for char"));
+        }
+        var it = sp->chars();
+        return Result[T, JsonError].ok(it.__next__().value());
     } elif (info.kind == TypeKind.String) ${
         const sp = val.asString();
         if (sp == nullptr) { return Result[T, JsonError].err(JsonError("expected JSON string")); }
         return Result[T, JsonError].ok(*sp);
     } elif (info.kind == TypeKind.Enum) ${
+        const sp = val.asString();
+        if (sp != nullptr) {
+            comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
+                comptime const v = info.variants[i];
+                if (*sp == comptime(v.name)) {
+                    return Result[T, JsonError].ok(T.$#(v.name));
+                }
+            }
+            return Result[T, JsonError].err(JsonError("unknown enum variant name '" + *sp + "'"));
+        }
         comptime if (info.variants.len() > 0 && !info.variants[0].discriminant.isSigned) ${
             const uv = val.asU64();
-            if (!uv.hasValue()) { return Result[T, JsonError].err(JsonError("expected unsigned integer for enum")); }
+            if (!uv.hasValue()) { return Result[T, JsonError].err(JsonError("expected string or unsigned integer for enum")); }
             const target = uv.value();
             comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
                 comptime const v = info.variants[i];
@@ -1136,7 +1470,7 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
             return Result[T, JsonError].err(JsonError("unknown enum discriminant"));
         } else ${
             const iv = val.asI64();
-            if (!iv.hasValue()) { return Result[T, JsonError].err(JsonError("expected integer for enum")); }
+            if (!iv.hasValue()) { return Result[T, JsonError].err(JsonError("expected string or integer for enum")); }
             const target = iv.value();
             comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
                 comptime const v = info.variants[i];
@@ -1146,15 +1480,60 @@ public func fromJson(val: &const JsonValue) -> Result[T, JsonError] {
             }
             return Result[T, JsonError].err(JsonError("unknown enum discriminant"));
         }
+    } elif (info.kind == TypeKind.Tuple) ${
+        const arr = val.asArray();
+        if (arr == nullptr) {
+            return Result[T, JsonError].err(JsonError("expected JSON array for tuple"));
+        }
+        if (arr->len() != comptime(info.tupleElems.len())) {
+            return Result[T, JsonError].err(JsonError("JSON array length mismatch for tuple"));
+        }
+        var slot = MaybeUninit[T].uninit();
+        const rawBase = ptrCast[*u8](slot.asMutPtr());
+        var errOpt = optional[JsonError]();
+        var initCount: usize = 0;
+        comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
+            if (!errOpt.hasValue()) {
+                var eRes = fromJson[$(info.tupleElems[i])]((*arr)[i]);
+                if (eRes.isErr()) {
+                    errOpt = optional[JsonError](eRes.takeError());
+                } else {
+                    const elemPtr = addrOf((*slot.asMutPtr())[i]);
+                    _ = new[elemPtr] $(info.tupleElems[i])(eRes.take());
+                    initCount += 1;
+                }
+            }
+        }
+        _ = rawBase;
+        if (errOpt.hasValue()) {
+            var remaining = initCount;
+            while (remaining > 0) {
+                remaining -= 1;
+                comptime for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
+                    if (i == remaining) {
+                        addrOf((*slot.asMutPtr())[i])->__deinit__();
+                    }
+                }
+            }
+            return Result[T, JsonError].err(errOpt.take());
+        }
+        return Result[T, JsonError].ok(move(slot).assumeInit());
     } elif (info.kind == TypeKind.Array) ${
         return fromJsonArrayImpl[T, $(info.elemType.value())](val);
     } elif (isJsonOptionalType(T)) ${
         return fromJsonOptionalImpl[$(jsonOptionalElemType(T))](val);
     } elif (isJsonListType(T)) ${
         return fromJsonListImpl[$(jsonListElemType(T))](val);
+    } elif (isJsonStringMapType(T)) ${
+        return fromJsonStringMapImpl[$(jsonStringMapValType(T))](val);
+    } elif (isJsonSetType(T)) ${
+        return fromJsonSetImpl[$(jsonSetElemType(T))](val);
     } elif (info.kind == TypeKind.Struct) ${
         comptime if (info.isPacked) ${
             compileError("fromJson does not support #[packed] structs");
+        }
+        comptime if (!hasAllPublicFields(T)) ${
+            compileError("fromJson cannot construct structs with private/internal fields because bypassing constructors would break type invariants");
         }
         if (!val.isObject()) {
             return Result[T, JsonError].err(JsonError("expected JSON object for struct"));

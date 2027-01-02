@@ -275,6 +275,7 @@ template[T: type] where (isMovable(T)) public func forget(value: T) -> void { /*
 
 public enum Ordering {
     case Less = -1, Equal = 0, Greater = 1;
+    // extend Ordering: reverse() -> Ordering, isLt(), isEq(), isGt()
 }
 
 template[T: type] where (hasLt(T))
@@ -289,12 +290,12 @@ public interface Error {
     func code(&const self) -> i32;
 }
 
-public struct SimpleError : Error {
+public struct SimpleError : Error, Display, Debug {
     public var msg: string;
     public var errCode: i32;
 }
 
-public struct Utf8Error : Error {
+public struct Utf8Error : Error, Display, Debug {
     public const validUpTo: usize;
 }
 
@@ -358,6 +359,8 @@ public struct Cell {
     public func get(&const self) -> T { /* ... */ }                  // 当 isCopyConstructible(T)
     public func set(&const self, value: T) -> void { /* ... */ }
     public func replace(&const self, value: T) -> T { /* ... */ }
+    public func swap(&const self, other: &const Self) -> void { /* ... */ }
+    public func update(&const self, f: func(T) -> T) -> void { /* ... */ } // 当 isCopyConstructible(T)
     public func getMut(&self) -> &T { /* ... */ }
     public func asPtr(&const self) -> *T { /* ... */ }
     public func intoInner(self) -> T { /* ... */ }
@@ -387,10 +390,15 @@ public struct Result {
     public func map(self, f: func(T) -> U) -> Result[U, E] { /* ... */ }
     template[F: type]
     public func mapErr(self, f: func(E) -> F) -> Result[T, F] { /* ... */ }
+    template[U: type]
+    public func andThen(self, f: func(T) -> Result[U, E]) -> Result[U, E] { /* ... */ }
+    template[F: type]
+    public func orElse(self, f: func(E) -> Result[T, F]) -> Result[T, F] { /* ... */ }
+    // 当 hasEq(T) && hasEq(E) 时提供 __eq__。
 }
 
 public func fromUtf8(bytes: slice[u8]) -> Result[string, Utf8Error] { /* ... */ }
 public func fromUtf8Lossy(bytes: slice[u8]) -> string { /* ... */ }
 ```
 
-对不处于对应活跃分支的 `Result[T, E]` 调用 `value()`、`valueMut()`、`take()`、`error()`、`errorMut()` 或 `takeError()` 时，按 [`checkCast`](../semantic/02-types-and-conversions.md#conv-checkcast) 失败语义触发运行期陷阱。`MaybeUninit[T]` 与 `ManuallyDrop[T]` 析构时不自动析构内部值，生命周期由调用者显式管理。
+`zeroed[T]()` 要求 `T` 为允许全零位模式的有效类型（编译期拒绝含枚举、反射句柄或不可零初始化嵌套字段的类型）。`slice[T]` 与 `mut_slice[T]` 另提供常用边界安全辅助方法（`isEmpty`、`first`、`last`、`get`、`splitAt`、`startsWith`、`endsWith`、`find`；`mut_slice[T]` 另提供 `firstMut`、`lastMut`、`getMut`、`splitAtMut`、`swap`、`fill`、`copyFromSlice`）。对不处于对应活跃分支的 `Result[T, E]` 调用 `value()`、`valueMut()`、`take()`、`error()`、`errorMut()` 或 `takeError()` 时，按 [`checkCast`](../semantic/02-types-and-conversions.md#conv-checkcast) 失败语义触发运行期陷阱。`MaybeUninit[T]` 与 `ManuallyDrop[T]` 析构时不自动析构内部值，生命周期由调用者显式管理。

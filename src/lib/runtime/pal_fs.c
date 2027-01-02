@@ -122,6 +122,26 @@ static DWORD winQueryReparseTag(const wchar_t* WidePath)
         {
             break;
         }
+        if (Len == 7U && WidePath[0] == L'\\' && WidePath[1] == L'\\' && WidePath[2] == L'?' && WidePath[3] == L'\\' && WidePath[5] == L':')
+        {
+            break;
+        }
+        // Preserve \\server\share\ root trailing separator.
+        if (Len > 4U && (WidePath[0] == L'\\' || WidePath[0] == L'/') && (WidePath[1] == L'\\' || WidePath[1] == L'/') && WidePath[2] != L'?')
+        {
+            size_t Slashes = 0U;
+            for (size_t K = 2U; K < Len - 1U; ++K)
+            {
+                if (WidePath[K] == L'\\' || WidePath[K] == L'/')
+                {
+                    ++Slashes;
+                }
+            }
+            if (Slashes <= 1U)
+            {
+                break;
+            }
+        }
         --Len;
     }
     wchar_t StackTrim[320];
@@ -1161,34 +1181,61 @@ int32_t __ink_fs_hard_link(const uint8_t* SrcPtr, size_t SrcLen, const uint8_t* 
 }
 
 #if defined(_WIN32)
+static bool winHasTrailingDotOrSpace(const wchar_t* Path, size_t Len)
+{
+    return Len > 0U && (Path[Len - 1U] == L' ' || Path[Len - 1U] == L'.');
+}
+
 static int32_t winEmitStrippedNtPath(const wchar_t* Raw, size_t RawWChars, uint8_t* OutBuf, size_t OutCap, size_t* OutLen, int32_t* OutErr)
 {
-    // Strip Windows extended/NT prefixes (\\?\UNC\ or \??\UNC\ -> \\, and \\?\C:\ or \??\C:\ -> C:\).
+    // Strip Windows extended/NT prefixes only when safe to reopen without \\?\ (< 248 chars, no trailing dot/space).
     const bool IsExtPrefix = RawWChars >= 4U && Raw[0] == L'\\' && (Raw[1] == L'\\' || Raw[1] == L'?') && Raw[2] == L'?' && Raw[3] == L'\\';
     if (IsExtPrefix)
     {
         if (RawWChars >= 8U && (Raw[4] == L'U' || Raw[4] == L'u') && (Raw[5] == L'N' || Raw[5] == L'n') && (Raw[6] == L'C' || Raw[6] == L'c') && Raw[7] == L'\\')
         {
             const size_t TailLen = RawWChars - 8U;
-            wchar_t* Unc = (wchar_t*)malloc((TailLen + 2U) * sizeof(wchar_t));
-            if (Unc == NULL)
+            if (TailLen + 2U < 248U && !winHasTrailingDotOrSpace(Raw + 8, TailLen))
+            {
+                wchar_t* Unc = (wchar_t*)malloc((TailLen + 2U) * sizeof(wchar_t));
+                if (Unc == NULL)
+                {
+                    palSetErr(OutErr, INK_OS_ENOMEM);
+                    return INK_PAL_BUF_ERR;
+                }
+                Unc[0] = L'\\';
+                Unc[1] = L'\\';
+                if (TailLen > 0U)
+                {
+                    memcpy(Unc + 2, Raw + 8, TailLen * sizeof(wchar_t));
+                }
+                const int32_t Status = palWideToUtf8Buf(Unc, (int)(TailLen + 2U), OutBuf, OutCap, OutLen);
+                free(Unc);
+                return Status;
+            }
+        }
+        else if (RawWChars >= 6U && Raw[4] != L'\\' && Raw[5] == L':')
+        {
+            const size_t StrippedLen = RawWChars - 4U;
+            if (StrippedLen < 248U && !winHasTrailingDotOrSpace(Raw + 4, StrippedLen))
+            {
+                return palWideToUtf8Buf(Raw + 4, (int)StrippedLen, OutBuf, OutCap, OutLen);
+            }
+        }
+        // Normalize NT \??\ prefix to Win32 \\?\ so callers can pass the result back to CreateFileW.
+        if (Raw[1] == L'?')
+        {
+            wchar_t* Fixed = (wchar_t*)malloc(RawWChars * sizeof(wchar_t));
+            if (Fixed == NULL)
             {
                 palSetErr(OutErr, INK_OS_ENOMEM);
                 return INK_PAL_BUF_ERR;
             }
-            Unc[0] = L'\\';
-            Unc[1] = L'\\';
-            if (TailLen > 0U)
-            {
-                memcpy(Unc + 2, Raw + 8, TailLen * sizeof(wchar_t));
-            }
-            const int32_t Status = palWideToUtf8Buf(Unc, (int)(TailLen + 2U), OutBuf, OutCap, OutLen);
-            free(Unc);
+            memcpy(Fixed, Raw, RawWChars * sizeof(wchar_t));
+            Fixed[1] = L'\\';
+            const int32_t Status = palWideToUtf8Buf(Fixed, (int)RawWChars, OutBuf, OutCap, OutLen);
+            free(Fixed);
             return Status;
-        }
-        if (RawWChars >= 6U && Raw[4] != L'\\' && Raw[5] == L':')
-        {
-            return palWideToUtf8Buf(Raw + 4, (int)(RawWChars - 4U), OutBuf, OutCap, OutLen);
         }
     }
     return palWideToUtf8Buf(Raw, (int)RawWChars, OutBuf, OutCap, OutLen);
@@ -1759,4 +1806,719 @@ void __ink_fs_dir_close(void* IterRaw)
     }
 #endif
     free(Iter);
+}
+
+// ============================================================================
+// TOCTOU-safe remove_dir_all (openat/O_NOFOLLOW/unlinkat on POSIX, native UTF-16 on Windows)
+// ============================================================================
+
+#if defined(_WIN32)
+typedef struct WinDirNameList
+{
+        wchar_t** Items;
+        size_t Count;
+        size_t Cap;
+} WinDirNameList;
+
+static bool winDirNamePush(WinDirNameList* List, const wchar_t* Name)
+{
+    if (List->Count == List->Cap)
+    {
+        const size_t Next = List->Cap == 0U ? 16U : List->Cap * 2U;
+        if (Next < List->Cap || Next > SIZE_MAX / sizeof(wchar_t*))
+        {
+            return false;
+        }
+        wchar_t** Grown = (wchar_t**)realloc(List->Items, Next * sizeof(wchar_t*));
+        if (Grown == NULL)
+        {
+            return false;
+        }
+        List->Items = Grown;
+        List->Cap = Next;
+    }
+    const size_t Len = wcslen(Name);
+    wchar_t* Copy = (wchar_t*)malloc((Len + 1U) * sizeof(wchar_t));
+    if (Copy == NULL)
+    {
+        return false;
+    }
+    memcpy(Copy, Name, (Len + 1U) * sizeof(wchar_t));
+    List->Items[List->Count++] = Copy;
+    return true;
+}
+
+static void winDirNameFree(WinDirNameList* List)
+{
+    for (size_t I = 0U; I < List->Count; ++I)
+    {
+        free(List->Items[I]);
+    }
+    free(List->Items);
+    List->Items = NULL;
+    List->Count = 0U;
+    List->Cap = 0U;
+}
+
+static wchar_t* winJoinChildPath(const wchar_t* Dir, const wchar_t* Child)
+{
+    const size_t DLen = wcslen(Dir);
+    const size_t CLen = wcslen(Child);
+    const bool NeedSep = (DLen > 0U && Dir[DLen - 1U] != L'\\' && Dir[DLen - 1U] != L'/');
+    wchar_t* Out = (wchar_t*)malloc((DLen + (NeedSep ? 1U : 0U) + CLen + 1U) * sizeof(wchar_t));
+    if (Out == NULL)
+    {
+        return NULL;
+    }
+    memcpy(Out, Dir, DLen * sizeof(wchar_t));
+    size_t Pos = DLen;
+    if (NeedSep)
+    {
+        Out[Pos++] = L'\\';
+    }
+    memcpy(Out + Pos, Child, (CLen + 1U) * sizeof(wchar_t));
+    return Out;
+}
+
+static int32_t winRemoveDirAllWide(const wchar_t* RootWide, int32_t* OutErr)
+{
+    // Iterative post-order stack holding at most 1 open FindHandle at a time (prevents handle exhaustion
+    // and supports unpaired UTF-16 surrogates natively without UTF-8 round-tripping).
+    typedef struct WinRemoveFrame
+    {
+            wchar_t* Path;
+            bool ChildrenQueued;
+    } WinRemoveFrame;
+
+    size_t Cap = 16U;
+    size_t Len = 0U;
+    WinRemoveFrame* Stack = (WinRemoveFrame*)malloc(Cap * sizeof(WinRemoveFrame));
+    if (Stack == NULL)
+    {
+        palSetErr(OutErr, INK_OS_ENOMEM);
+        return -1;
+    }
+    const size_t RLen = wcslen(RootWide);
+    wchar_t* RootCopy = (wchar_t*)malloc((RLen + 1U) * sizeof(wchar_t));
+    if (RootCopy == NULL)
+    {
+        free(Stack);
+        palSetErr(OutErr, INK_OS_ENOMEM);
+        return -1;
+    }
+    memcpy(RootCopy, RootWide, (RLen + 1U) * sizeof(wchar_t));
+    Stack[Len].Path = RootCopy;
+    Stack[Len].ChildrenQueued = false;
+    ++Len;
+
+    int32_t Status = 0;
+    while (Len > 0U && Status == 0)
+    {
+        WinRemoveFrame* Top = &Stack[Len - 1U];
+        const DWORD Attr = GetFileAttributesW(Top->Path);
+        if (Attr == INVALID_FILE_ATTRIBUTES)
+        {
+            const DWORD Err = GetLastError();
+            if (Err == ERROR_FILE_NOT_FOUND || Err == ERROR_PATH_NOT_FOUND)
+            {
+                free(Top->Path);
+                --Len;
+                continue;
+            }
+            palSetErr(OutErr, (int32_t)Err);
+            Status = -1;
+            break;
+        }
+        // Never descend into symlinks/junctions (reparse points).
+        if ((Attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
+        {
+            BOOL Ok = (Attr & FILE_ATTRIBUTE_DIRECTORY) != 0U ? RemoveDirectoryW(Top->Path) : DeleteFileW(Top->Path);
+            if (!Ok && (Attr & FILE_ATTRIBUTE_READONLY) != 0U)
+            {
+                (void)SetFileAttributesW(Top->Path, Attr & ~FILE_ATTRIBUTE_READONLY);
+                Ok = (Attr & FILE_ATTRIBUTE_DIRECTORY) != 0U ? RemoveDirectoryW(Top->Path) : DeleteFileW(Top->Path);
+            }
+            if (!Ok)
+            {
+                palSetErr(OutErr, (int32_t)GetLastError());
+                Status = -1;
+                break;
+            }
+            free(Top->Path);
+            --Len;
+            continue;
+        }
+        if ((Attr & FILE_ATTRIBUTE_DIRECTORY) == 0U)
+        {
+            BOOL Ok = DeleteFileW(Top->Path);
+            if (!Ok && (Attr & FILE_ATTRIBUTE_READONLY) != 0U)
+            {
+                (void)SetFileAttributesW(Top->Path, Attr & ~FILE_ATTRIBUTE_READONLY);
+                Ok = DeleteFileW(Top->Path);
+            }
+            if (!Ok)
+            {
+                palSetErr(OutErr, (int32_t)GetLastError());
+                Status = -1;
+                break;
+            }
+            free(Top->Path);
+            --Len;
+            continue;
+        }
+        if (Top->ChildrenQueued)
+        {
+            if (!RemoveDirectoryW(Top->Path))
+            {
+                if ((Attr & FILE_ATTRIBUTE_READONLY) != 0U)
+                {
+                    (void)SetFileAttributesW(Top->Path, Attr & ~FILE_ATTRIBUTE_READONLY);
+                }
+                if (!RemoveDirectoryW(Top->Path))
+                {
+                    palSetErr(OutErr, (int32_t)GetLastError());
+                    Status = -1;
+                    break;
+                }
+            }
+            free(Top->Path);
+            --Len;
+            continue;
+        }
+        Top->ChildrenQueued = true;
+        wchar_t* Pattern = winJoinChildPath(Top->Path, L"*");
+        if (Pattern == NULL)
+        {
+            palSetErr(OutErr, INK_OS_ENOMEM);
+            Status = -1;
+            break;
+        }
+        WIN32_FIND_DATAW Fd;
+        HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Fd, FindExSearchNameMatch, NULL, 0U);
+        free(Pattern);
+        if (Find == INVALID_HANDLE_VALUE)
+        {
+            const DWORD Err = GetLastError();
+            if (Err == ERROR_FILE_NOT_FOUND || Err == ERROR_NO_MORE_FILES)
+            {
+                continue;
+            }
+            palSetErr(OutErr, (int32_t)Err);
+            Status = -1;
+            break;
+        }
+        WinDirNameList SubDirs = {NULL, 0U, 0U};
+        do
+        {
+            if ((Fd.cFileName[0] == L'.' && Fd.cFileName[1] == L'\0') || (Fd.cFileName[0] == L'.' && Fd.cFileName[1] == L'.' && Fd.cFileName[2] == L'\0'))
+            {
+                continue;
+            }
+            wchar_t* ChildPath = winJoinChildPath(Top->Path, Fd.cFileName);
+            if (ChildPath == NULL)
+            {
+                palSetErr(OutErr, INK_OS_ENOMEM);
+                Status = -1;
+                break;
+            }
+            const bool IsReparse = (Fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U;
+            const bool IsDir = (Fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U;
+            if (IsDir && !IsReparse)
+            {
+                if (!winDirNamePush(&SubDirs, ChildPath))
+                {
+                    free(ChildPath);
+                    palSetErr(OutErr, INK_OS_ENOMEM);
+                    Status = -1;
+                    break;
+                }
+                free(ChildPath);
+            }
+            else
+            {
+                BOOL Ok = (IsDir && IsReparse) ? RemoveDirectoryW(ChildPath) : DeleteFileW(ChildPath);
+                if (!Ok && (Fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0U)
+                {
+                    (void)SetFileAttributesW(ChildPath, Fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+                    Ok = (IsDir && IsReparse) ? RemoveDirectoryW(ChildPath) : DeleteFileW(ChildPath);
+                }
+                if (!Ok)
+                {
+                    palSetErr(OutErr, (int32_t)GetLastError());
+                    free(ChildPath);
+                    Status = -1;
+                    break;
+                }
+                free(ChildPath);
+            }
+        } while (FindNextFileW(Find, &Fd));
+        FindClose(Find);
+        if (Status == 0)
+        {
+            for (size_t I = 0U; I < SubDirs.Count; ++I)
+            {
+                if (Len == Cap)
+                {
+                    const size_t Next = Cap * 2U;
+                    WinRemoveFrame* Grown = (WinRemoveFrame*)realloc(Stack, Next * sizeof(WinRemoveFrame));
+                    if (Grown == NULL)
+                    {
+                        palSetErr(OutErr, INK_OS_ENOMEM);
+                        Status = -1;
+                        break;
+                    }
+                    Stack = Grown;
+                    Cap = Next;
+                }
+                Stack[Len].Path = SubDirs.Items[I];
+                Stack[Len].ChildrenQueued = false;
+                SubDirs.Items[I] = NULL;
+                ++Len;
+            }
+        }
+        winDirNameFree(&SubDirs);
+    }
+    for (size_t I = 0U; I < Len; ++I)
+    {
+        free(Stack[I].Path);
+    }
+    free(Stack);
+    return Status;
+}
+#else
+// TOCTOU-safe POSIX remove_dir_all using openat(O_NOFOLLOW | O_DIRECTORY) + unlinkat.
+// Never follows symlinks and handles arbitrary non-UTF-8 byte filenames natively.
+static int32_t posixRemoveDirContentsAt(int DirFd, int32_t* OutErr)
+{
+    const int DupFd = dup(DirFd);
+    if (DupFd < 0)
+    {
+        palSetErr(OutErr, errno);
+        return -1;
+    }
+    DIR* Dir = fdopendir(DupFd);
+    if (Dir == NULL)
+    {
+        const int Err = errno;
+        close(DupFd);
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    for (;;)
+    {
+        errno = 0;
+        struct dirent* Ent = readdir(Dir);
+        if (Ent == NULL)
+        {
+            if (errno != 0)
+            {
+                const int Err = errno;
+                closedir(Dir);
+                palSetErr(OutErr, Err);
+                return -1;
+            }
+            break;
+        }
+        const char* Name = Ent->d_name;
+        if ((Name[0] == '.' && Name[1] == '\0') || (Name[0] == '.' && Name[1] == '.' && Name[2] == '\0'))
+        {
+            continue;
+        }
+        // Try unlinking as non-directory first; if EISDIR/EPERM, descend via O_NOFOLLOW|O_DIRECTORY.
+        if (unlinkat(DirFd, Name, 0) == 0)
+        {
+            continue;
+        }
+        if (errno == ENOENT)
+        {
+            continue;
+        }
+        if (errno != EISDIR && errno != EPERM)
+        {
+            const int Err = errno;
+            closedir(Dir);
+            palSetErr(OutErr, Err);
+            return -1;
+        }
+        int SubFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+        SubFlags |= O_CLOEXEC;
+#endif
+        const int SubFd = openat(DirFd, Name, SubFlags);
+        if (SubFd < 0)
+        {
+            if (errno == ENOENT)
+            {
+                continue;
+            }
+            // If replaced by a symlink or non-directory in the meantime, unlink it directly.
+            if (errno == ELOOP || errno == ENOTDIR)
+            {
+                if (unlinkat(DirFd, Name, 0) != 0 && errno != ENOENT)
+                {
+                    const int Err = errno;
+                    closedir(Dir);
+                    palSetErr(OutErr, Err);
+                    return -1;
+                }
+                continue;
+            }
+            const int Err = errno;
+            closedir(Dir);
+            palSetErr(OutErr, Err);
+            return -1;
+        }
+        if (posixRemoveDirContentsAt(SubFd, OutErr) != 0)
+        {
+            close(SubFd);
+            closedir(Dir);
+            return -1;
+        }
+        close(SubFd);
+        if (unlinkat(DirFd, Name, AT_REMOVEDIR) != 0 && errno != ENOENT)
+        {
+            const int Err = errno;
+            closedir(Dir);
+            palSetErr(OutErr, Err);
+            return -1;
+        }
+    }
+    closedir(Dir);
+    return 0;
+}
+#endif
+
+int32_t __ink_fs_remove_dir_all(const uint8_t* PathPtr, size_t PathLen, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (PathPtr == NULL || PathLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+#if defined(_WIN32)
+    wchar_t StackWide[320];
+    int32_t ConvErr = 0;
+    wchar_t* Wide = palUtf8ToWideBuf(PathPtr, PathLen, StackWide, sizeof(StackWide) / sizeof(StackWide[0]), &ConvErr);
+    if (Wide == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
+    const int32_t Status = winRemoveDirAllWide(Wide, OutErr);
+    palFreeWideBuf(Wide, StackWide);
+    return Status;
+#else
+    char StackPath[512];
+    int32_t ConvErr = 0;
+    char* Path = palUtf8ToCStrBuf(PathPtr, PathLen, StackPath, sizeof(StackPath), &ConvErr);
+    if (Path == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
+    struct stat St;
+    if (lstat(Path, &St) != 0)
+    {
+        const int Err = errno;
+        palFreeCStrBuf(Path, StackPath);
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    if (!S_ISDIR(St.st_mode))
+    {
+        const int Rc = unlink(Path);
+        const int Err = Rc != 0 ? errno : 0;
+        palFreeCStrBuf(Path, StackPath);
+        if (Rc != 0)
+        {
+            palSetErr(OutErr, Err);
+            return -1;
+        }
+        return 0;
+    }
+    int OpenFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    OpenFlags |= O_CLOEXEC;
+#endif
+    const int RootFd = open(Path, OpenFlags);
+    if (RootFd < 0)
+    {
+        const int Err = errno;
+        palFreeCStrBuf(Path, StackPath);
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    const int32_t ChildRes = posixRemoveDirContentsAt(RootFd, OutErr);
+    close(RootFd);
+    if (ChildRes != 0)
+    {
+        palFreeCStrBuf(Path, StackPath);
+        return -1;
+    }
+    const int RmRes = rmdir(Path);
+    const int RmErr = RmRes != 0 ? errno : 0;
+    palFreeCStrBuf(Path, StackPath);
+    if (RmRes != 0)
+    {
+        palSetErr(OutErr, RmErr);
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+ptrdiff_t __ink_fs_read_at(int64_t Handle, uint64_t Offset, uint8_t* Buf, size_t Len, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (Len == 0U)
+    {
+        return 0;
+    }
+    if (Handle < 0 || Buf == NULL)
+    {
+        palSetErr(OutErr, Handle < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE WinH = palI64ToHandle(Handle);
+    OVERLAPPED Ov;
+    memset(&Ov, 0, sizeof(Ov));
+    Ov.Offset = (DWORD)(Offset & 0xFFFFFFFFULL);
+    Ov.OffsetHigh = (DWORD)(Offset >> 32U);
+    const DWORD Chunk = Len > (size_t)0x7FFFFFFFU ? (DWORD)0x7FFFFFFFU : (DWORD)Len;
+    DWORD ReadBytes = 0U;
+    if (!ReadFile(WinH, Buf, Chunk, &ReadBytes, &Ov))
+    {
+        const DWORD Err = GetLastError();
+        if (Err == ERROR_HANDLE_EOF)
+        {
+            return 0;
+        }
+        palSetErr(OutErr, (int32_t)Err);
+        return -1;
+    }
+    return (ptrdiff_t)ReadBytes;
+#else
+    const int Fd = palI64ToPosixFd(Handle);
+    if (Fd < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+    if (Offset > (uint64_t)INT64_MAX || (uint64_t)(off_t)Offset != Offset)
+    {
+        palSetErr(OutErr, EOVERFLOW);
+        return -1;
+    }
+    const size_t Chunk = Len > (size_t)INT_MAX ? (size_t)INT_MAX : Len;
+    for (;;)
+    {
+        const ssize_t Res = pread(Fd, Buf, Chunk, (off_t)Offset);
+        if (Res < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            palSetErr(OutErr, errno);
+            return -1;
+        }
+        return (ptrdiff_t)Res;
+    }
+#endif
+}
+
+ptrdiff_t __ink_fs_write_at(int64_t Handle, uint64_t Offset, const uint8_t* Buf, size_t Len, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (Len == 0U)
+    {
+        return 0;
+    }
+    if (Handle < 0 || Buf == NULL)
+    {
+        palSetErr(OutErr, Handle < 0 ? INK_OS_EBADF : INK_OS_EINVAL);
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE WinH = palI64ToHandle(Handle);
+    OVERLAPPED Ov;
+    memset(&Ov, 0, sizeof(Ov));
+    Ov.Offset = (DWORD)(Offset & 0xFFFFFFFFULL);
+    Ov.OffsetHigh = (DWORD)(Offset >> 32U);
+    const DWORD Chunk = Len > (size_t)0x7FFFFFFFU ? (DWORD)0x7FFFFFFFU : (DWORD)Len;
+    DWORD Written = 0U;
+    if (!WriteFile(WinH, Buf, Chunk, &Written, &Ov))
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    return (ptrdiff_t)Written;
+#else
+    const int Fd = palI64ToPosixFd(Handle);
+    if (Fd < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+    if (Offset > (uint64_t)INT64_MAX || (uint64_t)(off_t)Offset != Offset)
+    {
+        palSetErr(OutErr, EOVERFLOW);
+        return -1;
+    }
+    palIgnoreSigpipeOnce();
+    const size_t Chunk = Len > (size_t)INT_MAX ? (size_t)INT_MAX : Len;
+    for (;;)
+    {
+        const ssize_t Res = pwrite(Fd, Buf, Chunk, (off_t)Offset);
+        if (Res < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            palSetErr(OutErr, errno);
+            return -1;
+        }
+        return (ptrdiff_t)Res;
+    }
+#endif
+}
+
+int64_t __ink_fs_try_clone(int64_t Handle, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (Handle < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE DupH = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), palI64ToHandle(Handle), GetCurrentProcess(), &DupH, 0U, FALSE, DUPLICATE_SAME_ACCESS))
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    return palHandleToI64(DupH);
+#else
+    const int Fd = palI64ToPosixFd(Handle);
+    if (Fd < 0)
+    {
+        palSetErr(OutErr, INK_OS_EBADF);
+        return -1;
+    }
+#ifdef F_DUPFD_CLOEXEC
+    const int DupFd = fcntl(Fd, F_DUPFD_CLOEXEC, 0);
+#else
+    const int DupFd = dup(Fd);
+    if (DupFd >= 0)
+    {
+        palSetCloexec(DupFd);
+    }
+#endif
+    if (DupFd < 0)
+    {
+        palSetErr(OutErr, errno);
+        return -1;
+    }
+    return (int64_t)DupFd;
+#endif
+}
+
+int32_t __ink_fs_set_readonly(const uint8_t* PathPtr, size_t PathLen, uint8_t Readonly, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (PathPtr == NULL || PathLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+#if defined(_WIN32)
+    wchar_t StackWide[320];
+    int32_t ConvErr = 0;
+    wchar_t* Wide = palUtf8ToWideBuf(PathPtr, PathLen, StackWide, sizeof(StackWide) / sizeof(StackWide[0]), &ConvErr);
+    if (Wide == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
+    const DWORD Attr = GetFileAttributesW(Wide);
+    if (Attr == INVALID_FILE_ATTRIBUTES)
+    {
+        const DWORD Err = GetLastError();
+        palFreeWideBuf(Wide, StackWide);
+        palSetErr(OutErr, (int32_t)Err);
+        return -1;
+    }
+    const DWORD NextAttr = Readonly != 0U ? (Attr | FILE_ATTRIBUTE_READONLY) : (Attr & ~FILE_ATTRIBUTE_READONLY);
+    const BOOL Ok = SetFileAttributesW(Wide, NextAttr);
+    const DWORD Err = Ok ? 0U : GetLastError();
+    palFreeWideBuf(Wide, StackWide);
+    if (!Ok)
+    {
+        palSetErr(OutErr, (int32_t)Err);
+        return -1;
+    }
+    return 0;
+#else
+    char StackPath[512];
+    int32_t ConvErr = 0;
+    char* Path = palUtf8ToCStrBuf(PathPtr, PathLen, StackPath, sizeof(StackPath), &ConvErr);
+    if (Path == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
+    struct stat St;
+    if (stat(Path, &St) != 0)
+    {
+        const int Err = errno;
+        palFreeCStrBuf(Path, StackPath);
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    const mode_t NextMode = Readonly != 0U ? (St.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH)) : (St.st_mode | (mode_t)S_IWUSR);
+    const int Rc = chmod(Path, NextMode);
+    const int Err = Rc != 0 ? errno : 0;
+    palFreeCStrBuf(Path, StackPath);
+    if (Rc != 0)
+    {
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+int32_t __ink_fs_set_mode(const uint8_t* PathPtr, size_t PathLen, uint32_t Mode, int32_t* OutErr)
+{
+    palSetErr(OutErr, 0);
+    if (PathPtr == NULL || PathLen == 0U)
+    {
+        palSetErr(OutErr, INK_OS_EINVAL);
+        return -1;
+    }
+#if defined(_WIN32)
+    return __ink_fs_set_readonly(PathPtr, PathLen, (Mode & 0222U) == 0U ? 1U : 0U, OutErr);
+#else
+    char StackPath[512];
+    int32_t ConvErr = 0;
+    char* Path = palUtf8ToCStrBuf(PathPtr, PathLen, StackPath, sizeof(StackPath), &ConvErr);
+    if (Path == NULL)
+    {
+        palSetErr(OutErr, ConvErr != 0 ? ConvErr : INK_OS_EINVAL);
+        return -1;
+    }
+    const int Rc = chmod(Path, (mode_t)Mode);
+    const int Err = Rc != 0 ? errno : 0;
+    palFreeCStrBuf(Path, StackPath);
+    if (Rc != 0)
+    {
+        palSetErr(OutErr, Err);
+        return -1;
+    }
+    return 0;
+#endif
 }

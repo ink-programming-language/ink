@@ -1,6 +1,6 @@
-// std.io — Reader, Writer, Seeker, Closer, BufReader[R], BufWriter[W], LimitReader[R], ByteBuffer, Cursor, standard streams, PAL helpers, and print helpers.
+// std.io — Reader, Writer, Seeker, Closer, BufReader[R], BufWriter[W], LineWriter[W], LimitReader[R], ByteBuffer, Cursor, standard streams, PAL helpers, and print helpers.
 
-from std.core import Error, Result, TextSink, copyNonOverlapping, copyOverlapping, fromUtf8, fromUtf8Lossy;
+from std.core import Debug, Display, Error, Result, TextSink, copyNonOverlapping, copyOverlapping, fromUtf8, fromUtf8Lossy;
 from std.collections import List;
 from std.fmt import StringBuilder, formatTo;
 
@@ -38,6 +38,8 @@ public enum IoErrorKind {
     case BrokenPipe = 8, AlreadyExists = 9, WouldBlock = 10, InvalidInput = 11;
     case InvalidData = 12, TimedOut = 13, WriteZero = 14, Interrupted = 15;
     case UnexpectedEof = 16, Unsupported = 17, OutOfMemory = 18, Other = 19;
+    case DirectoryNotEmpty = 20, IsADirectory = 21, NotADirectory = 22, StorageFull = 23;
+    case ReadOnlyFilesystem = 24, FileTooLarge = 25, CrossesDevices = 26;
 }
 
 public func ioErrorKindFromCode(code: u32) -> IoErrorKind {
@@ -61,11 +63,50 @@ public func ioErrorKindFromCode(code: u32) -> IoErrorKind {
         case 16: { return IoErrorKind.UnexpectedEof; }
         case 17: { return IoErrorKind.Unsupported; }
         case 18: { return IoErrorKind.OutOfMemory; }
+        case 20: { return IoErrorKind.DirectoryNotEmpty; }
+        case 21: { return IoErrorKind.IsADirectory; }
+        case 22: { return IoErrorKind.NotADirectory; }
+        case 23: { return IoErrorKind.StorageFull; }
+        case 24: { return IoErrorKind.ReadOnlyFilesystem; }
+        case 25: { return IoErrorKind.FileTooLarge; }
+        case 26: { return IoErrorKind.CrossesDevices; }
         default: { return IoErrorKind.Other; }
     }
 }
 
-public struct IoError : Error {
+private func ioErrorKindName(kind: IoErrorKind) -> string {
+    switch (kind) {
+        case IoErrorKind.NotFound: { return "NotFound"; }
+        case IoErrorKind.PermissionDenied: { return "PermissionDenied"; }
+        case IoErrorKind.ConnectionRefused: { return "ConnectionRefused"; }
+        case IoErrorKind.ConnectionReset: { return "ConnectionReset"; }
+        case IoErrorKind.ConnectionAborted: { return "ConnectionAborted"; }
+        case IoErrorKind.NotConnected: { return "NotConnected"; }
+        case IoErrorKind.AddrInUse: { return "AddrInUse"; }
+        case IoErrorKind.AddrNotAvailable: { return "AddrNotAvailable"; }
+        case IoErrorKind.BrokenPipe: { return "BrokenPipe"; }
+        case IoErrorKind.AlreadyExists: { return "AlreadyExists"; }
+        case IoErrorKind.WouldBlock: { return "WouldBlock"; }
+        case IoErrorKind.InvalidInput: { return "InvalidInput"; }
+        case IoErrorKind.InvalidData: { return "InvalidData"; }
+        case IoErrorKind.TimedOut: { return "TimedOut"; }
+        case IoErrorKind.WriteZero: { return "WriteZero"; }
+        case IoErrorKind.Interrupted: { return "Interrupted"; }
+        case IoErrorKind.UnexpectedEof: { return "UnexpectedEof"; }
+        case IoErrorKind.Unsupported: { return "Unsupported"; }
+        case IoErrorKind.OutOfMemory: { return "OutOfMemory"; }
+        case IoErrorKind.Other: { return "Other"; }
+        case IoErrorKind.DirectoryNotEmpty: { return "DirectoryNotEmpty"; }
+        case IoErrorKind.IsADirectory: { return "IsADirectory"; }
+        case IoErrorKind.NotADirectory: { return "NotADirectory"; }
+        case IoErrorKind.StorageFull: { return "StorageFull"; }
+        case IoErrorKind.ReadOnlyFilesystem: { return "ReadOnlyFilesystem"; }
+        case IoErrorKind.FileTooLarge: { return "FileTooLarge"; }
+        case IoErrorKind.CrossesDevices: { return "CrossesDevices"; }
+    }
+}
+
+public struct IoError : Error, Display, Debug {
     public var kind: IoErrorKind;
     public var osCode: i32;
     public var msg: string;
@@ -106,6 +147,22 @@ public struct IoError : Error {
             return self.osCode;
         }
         return -(cast[i32](self.kind) + 1);
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.msg);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("IoError(kind=");
+        out.writeStr(ioErrorKindName(self.kind));
+        if (self.osCode != 0) {
+            out.writeStr(", osCode=");
+            out.writeStr(self.osCode.toString());
+        }
+        out.writeStr(", msg=\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
@@ -711,6 +768,7 @@ public struct BufReader : BufRead {
     private var pos: usize;
     private var filled: usize;
     private var pendingLine: List[u8];
+    private var pendingLinePos: usize;
 
     public func __construct__(&self, inner: R, capacity: usize = 8192) -> void {
         comptime if (!(R is Reader)) ${
@@ -722,10 +780,23 @@ public struct BufReader : BufRead {
         self.pos = 0;
         self.filled = 0;
         self.pendingLine = List[u8]();
+        self.pendingLinePos = 0;
     }
 
     public func getRef(&const self) -> &const R { return self.inner.value(); }
     public func getMut(&self) -> &R { return self.inner.valueMut(); }
+    public func capacity(&const self) -> usize { return self.buf.len(); }
+
+    public func buffer(&const self) -> slice[u8] {
+        if (self.pendingLinePos < self.pendingLine.len()) {
+            return self.pendingLine.asSlice()[self.pendingLinePos..self.pendingLine.len()];
+        }
+        if (self.pos >= self.filled) {
+            return slice[u8].fromRawParts(nullptr, 0);
+        }
+        const view: slice[u8] = self.buf;
+        return view[self.pos..self.filled];
+    }
 
     public func intoInner(self) -> R {
         var owned = move(self);
@@ -736,6 +807,7 @@ public struct BufReader : BufRead {
         owned.pos = 0;
         owned.filled = 0;
         owned.pendingLine.clear();
+        owned.pendingLinePos = 0;
         return owned.inner.take();
     }
 
@@ -760,9 +832,67 @@ public struct BufReader : BufRead {
         return Result[usize, IoError].ok(self.filled);
     }
 
+    private func compactPendingIfNeeded(&self) -> void {
+        if (self.pendingLinePos > 0) {
+            if (self.pendingLinePos >= self.pendingLine.len()) {
+                self.pendingLine.clear();
+                self.pendingLinePos = 0;
+            } else {
+                const rem = self.pendingLine.len() - self.pendingLinePos;
+                const ms = self.pendingLine.asMutSlice();
+                copyOverlapping[u8](ms.asMutPtr(), ms.asPtr().add(cast[isize](self.pendingLinePos)), rem);
+                self.pendingLine.truncate(rem);
+                self.pendingLinePos = 0;
+            }
+        }
+    }
+
+    public func fillBuf(&self) -> Result[slice[u8], IoError] {
+        if (self.pendingLinePos < self.pendingLine.len()) {
+            return Result[slice[u8], IoError].ok(self.pendingLine.asSlice()[self.pendingLinePos..self.pendingLine.len()]);
+        }
+        if (self.pos >= self.filled) {
+            var r = self.refill();
+            if (r.isErr()) {
+                return Result[slice[u8], IoError].err(r.takeError());
+            }
+        }
+        const view: slice[u8] = self.buf;
+        return Result[slice[u8], IoError].ok(view[self.pos..self.filled]);
+    }
+
+    public func consume(&self, amt: usize) -> void {
+        if (self.pendingLinePos < self.pendingLine.len()) {
+            const avail = self.pendingLine.len() - self.pendingLinePos;
+            const take = if (amt < avail) amt else avail;
+            self.pendingLinePos += take;
+            if (self.pendingLinePos >= self.pendingLine.len()) {
+                self.pendingLine.clear();
+                self.pendingLinePos = 0;
+            }
+            return;
+        }
+        const avail = self.filled - self.pos;
+        const take = if (amt < avail) amt else avail;
+        self.pos += take;
+    }
+
     public func read(&self, buf: mut_slice[u8]) -> Result[usize, IoError] {
         if (buf.len() == 0) {
             return Result[usize, IoError].ok(0);
+        }
+        // Drain any partial bytes preserved by a previously interrupted readLine first.
+        if (self.pendingLinePos < self.pendingLine.len()) {
+            const pending = self.pendingLine.asSlice();
+            const avail = pending.len() - self.pendingLinePos;
+            const n = if (buf.len() < avail) buf.len() else avail;
+            copyNonOverlapping[u8](buf.asMutPtr(), pending.asPtr().add(cast[isize](self.pendingLinePos)), n);
+            self.pendingLinePos += n;
+            if (self.pendingLinePos >= self.pendingLine.len()) {
+                self.pendingLine.clear();
+                self.pendingLinePos = 0;
+            }
+            return Result[usize, IoError].ok(n);
         }
         if (self.pos >= self.filled) {
             if (buf.len() >= self.buf.len()) {
@@ -783,7 +913,48 @@ public struct BufReader : BufRead {
         return Result[usize, IoError].ok(n);
     }
 
-    public func readLine(&self) -> Result[optional[string], IoError] {
+    public func readUntilBounded(&self, delim: u8, maxBytes: usize) -> Result[List[u8], IoError] {
+        var out = List[u8]();
+        while (true) {
+            var chunkRes = self.fillBuf();
+            if (chunkRes.isErr()) {
+                return Result[List[u8], IoError].err(chunkRes.takeError());
+            }
+            const chunk = chunkRes.value();
+            if (chunk.len() == 0) {
+                return Result[List[u8], IoError].ok(move(out));
+            }
+            var scan: usize = 0;
+            var found = false;
+            while (scan < chunk.len()) {
+                if (chunk.getUnchecked(scan) == delim) {
+                    found = true;
+                    break;
+                }
+                scan += 1;
+            }
+            const takeLen = if (found) (scan + 1) else chunk.len();
+            const nextLenOpt = out.len().checkedAdd(takeLen);
+            if (!nextLenOpt.hasValue() || nextLenOpt.value() > maxBytes) {
+                return Result[List[u8], IoError].err(IoError(IoErrorKind.InvalidData, "input exceeds maximum byte limit"));
+            }
+            out.extendFromSlice(chunk[0..takeLen]);
+            self.consume(takeLen);
+            if (found) {
+                return Result[List[u8], IoError].ok(move(out));
+            }
+        }
+    }
+
+    public func readUntil(&self, delim: u8) -> Result[List[u8], IoError] {
+        return self.readUntilBounded(delim, usize.MAX);
+    }
+
+    public func readLineBounded(&self, maxBytes: usize) -> Result[optional[string], IoError] {
+        self.compactPendingIfNeeded();
+        if (self.pendingLine.len() > maxBytes) {
+            return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, "line exceeds maximum byte limit"));
+        }
         const bufView: slice[u8] = self.buf;
         while (true) {
             if (self.pos >= self.filled) {
@@ -798,6 +969,7 @@ public struct BufReader : BufRead {
                     }
                     var parsedEof = fromUtf8(self.pendingLine.asSlice());
                     self.pendingLine.clear();
+                    self.pendingLinePos = 0;
                     if (parsedEof.isErr()) {
                         return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, parsedEof.error().message()));
                     }
@@ -813,6 +985,11 @@ public struct BufReader : BufRead {
                     break;
                 }
                 scan += 1;
+            }
+            const segLen = scan - start;
+            const totalOpt = self.pendingLine.len().checkedAdd(segLen);
+            if (!totalOpt.hasValue() || totalOpt.value() > maxBytes) {
+                return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, "line exceeds maximum byte limit"));
             }
             if (foundNl) {
                 self.pos = scan + 1;
@@ -835,6 +1012,7 @@ public struct BufReader : BufRead {
                 }
                 var parsed = fromUtf8(self.pendingLine.asSlice());
                 self.pendingLine.clear();
+                self.pendingLinePos = 0;
                 if (parsed.isErr()) {
                     return Result[optional[string], IoError].err(IoError(IoErrorKind.InvalidData, parsed.error().message()));
                 }
@@ -845,6 +1023,14 @@ public struct BufReader : BufRead {
             }
             self.pos = self.filled;
         }
+    }
+
+    public func readLine(&self) -> Result[optional[string], IoError] {
+        return self.readLineBounded(usize.MAX);
+    }
+
+    public func lines(&self) -> BufReadLines[R] {
+        return BufReadLines[R](self);
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -861,9 +1047,11 @@ public struct BufReader : BufRead {
         self.filled = other.filled;
         self.pendingLine.clear();
         swap(self.pendingLine, other.pendingLine);
+        self.pendingLinePos = other.pendingLinePos;
         other.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         other.pos = 0;
         other.filled = 0;
+        other.pendingLinePos = 0;
     }
 
     public func __deinit__(&self) -> void {
@@ -871,6 +1059,27 @@ public struct BufReader : BufRead {
             freeBuffer[u8](self.buf);
             self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
         }
+    }
+}
+
+template[R: type] where (isMovable(R))
+public struct BufReadLines {
+    private var reader: *BufReader[R];
+
+    func __construct__(&self, reader: &BufReader[R]) -> void {
+        self.reader = &reader;
+    }
+
+    public func __next__(&self) -> optional[Result[string, IoError]] {
+        var r = self.reader->readLine();
+        if (r.isErr()) {
+            return optional[Result[string, IoError]](Result[string, IoError].err(r.takeError()));
+        }
+        var lineOpt = r.take();
+        if (!lineOpt.hasValue()) {
+            return optional[Result[string, IoError]]();
+        }
+        return optional[Result[string, IoError]](Result[string, IoError].ok(lineOpt.take()));
     }
 }
 
@@ -897,19 +1106,38 @@ public struct BufWriter : Writer {
 
     public func getRef(&const self) -> &const W { return self.inner.value(); }
     public func getMut(&self) -> &W { return self.inner.valueMut(); }
+    public func capacity(&const self) -> usize { return self.buf.len(); }
 
-    public func intoInner(self) -> Result[W, IoError] {
+    public func buffer(&const self) -> slice[u8] {
+        if (self.len == 0) {
+            return slice[u8].fromRawParts(nullptr, 0);
+        }
+        const view: slice[u8] = self.buf;
+        return view[0..self.len];
+    }
+
+    public func tryIntoInner(self) -> Result[W, tuple[Self, IoError]] {
         var owned = move(self);
         var fl = owned.flush();
+        if (fl.isErr()) {
+            const err = fl.takeError();
+            return Result[W, tuple[Self, IoError]].err((move(owned), move(err)));
+        }
         if (owned.buf.len() > 0) {
             freeBuffer[u8](owned.buf);
             owned.buf = mut_slice[u8].fromRawParts(nullptr, 0);
             owned.len = 0;
         }
-        if (fl.isErr()) {
-            return Result[W, IoError].err(fl.takeError());
+        return Result[W, tuple[Self, IoError]].ok(owned.inner.take());
+    }
+
+    public func intoInner(self) -> Result[W, IoError] {
+        var res = move(self).tryIntoInner();
+        if (res.isErr()) {
+            var (_, err) = res.takeError();
+            return Result[W, IoError].err(move(err));
         }
-        return Result[W, IoError].ok(owned.inner.take());
+        return Result[W, IoError].ok(res.take());
     }
 
     private func flushBuffer(&self) -> Result[tuple[], IoError] {
@@ -1008,6 +1236,86 @@ public struct BufWriter : Writer {
 
 public func bufWriterRef(inner: &Writer, capacity: usize = 8192) -> BufWriter[BorrowedWriter] {
     return BufWriter[BorrowedWriter](BorrowedWriter(inner), capacity);
+}
+
+// Line-buffered writer: buffers writes and automatically flushes whenever a '\n' byte is written.
+template[W: type] where (isMovable(W))
+#[noncopyable]
+public struct LineWriter : Writer {
+    private var inner: BufWriter[W];
+
+    public func __construct__(&self, inner: W, capacity: usize = 1024) -> void {
+        comptime if (!(W is Writer)) ${
+            compileError("LineWriter[W] requires W to implement std.io.Writer");
+        }
+        self.inner = BufWriter[W](move(inner), capacity);
+    }
+
+    public func getRef(&const self) -> &const W { return self.inner.getRef(); }
+    public func getMut(&self) -> &W { return self.inner.getMut(); }
+
+    public func intoInner(self) -> Result[W, IoError] {
+        return move(self).inner.intoInner();
+    }
+
+    public func tryIntoInner(self) -> Result[W, tuple[Self, IoError]] {
+        var owned = move(self);
+        var res = move(owned.inner).tryIntoInner();
+        if (res.isErr()) {
+            var (bw, err) = res.takeError();
+            var restored = Self.__fromBufWriter(move(bw));
+            return Result[W, tuple[Self, IoError]].err((move(restored), move(err)));
+        }
+        return Result[W, tuple[Self, IoError]].ok(res.take());
+    }
+
+    private static func __fromBufWriter(bw: BufWriter[W]) -> Self {
+        return Self(inner = move(bw));
+    }
+
+    public func write(&self, buf: slice[u8]) -> Result[usize, IoError] {
+        const n = buf.len();
+        if (n == 0) {
+            return Result[usize, IoError].ok(0);
+        }
+        var lastNl: usize = usize.MAX;
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            if (buf.getUnchecked(i) == 10) {
+                lastNl = i;
+                break;
+            }
+        }
+        if (lastNl == usize.MAX) {
+            return self.inner.write(buf);
+        }
+        const splitPos = lastNl + 1;
+        var w1 = writeAll(self.inner, buf[0..splitPos]);
+        if (w1.isErr()) {
+            return Result[usize, IoError].err(w1.takeError());
+        }
+        var fl = self.inner.flush();
+        if (fl.isErr()) {
+            return Result[usize, IoError].err(fl.takeError());
+        }
+        if (splitPos < n) {
+            var w2 = self.inner.write(buf[splitPos..n]);
+            if (w2.isErr()) {
+                return Result[usize, IoError].ok(splitPos);
+            }
+            return Result[usize, IoError].ok(splitPos + w2.value());
+        }
+        return Result[usize, IoError].ok(splitPos);
+    }
+
+    public func flush(&self) -> Result[tuple[], IoError] {
+        return self.inner.flush();
+    }
+}
+
+public func lineWriterRef(inner: &Writer, capacity: usize = 1024) -> LineWriter[BorrowedWriter] {
+    return LineWriter[BorrowedWriter](BorrowedWriter(inner), capacity);
 }
 
 template[R: type] where (isMovable(R))

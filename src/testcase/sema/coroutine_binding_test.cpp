@@ -1048,4 +1048,173 @@ async func fake() -> Task[i32] { return 1; }
 )ink",
                                core::DiagnosticKind::SemaInvalidAsyncReturnType);
     }
+
+    // Verify SemaWarnSuspendWithLock fires for RwLockReadGuard and RwLockWriteGuard across await, while AsyncMutexGuard is allowed across await.
+    TEST(CoroutineBindingTest, WarnsForRwLockAndAsyncMutexGuardsAcrossSuspend)
+    {
+        for (const auto& [Kind, ExpectedWarnings] : std::array<std::pair<WellKnownItemKind, std::size_t>, 3U>{{
+                 {WellKnownItemKind::RwLockReadGuardType, 1U},
+                 {WellKnownItemKind::RwLockWriteGuardType, 1U},
+                 {WellKnownItemKind::AsyncMutexGuardType, 0U},
+             }})
+        {
+            BuiltinSemaTestHarness Harness;
+            const std::string Text = R"ink(
+async func idle() -> Task[void] {}
+async func run() -> Task[void] {
+    const _ = BoundGuard();
+    await idle();
+}
+)ink";
+            const auto Mod = Harness.addSourceModule("app", Text);
+            ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            ASSERT_TRUE(bindCoroutineTemplates(*Harness.Session, *Mod));
+            auto& Session = *Harness.Session;
+            const auto* Source = Session.getSourceModule(*Mod);
+            const auto Root = Source->rootScope();
+            const auto Name = core::NamePool::instance().intern("BoundGuard");
+            const auto Guard = Session.allocateDefId(*Mod, {.OwnerDef = Source->moduleDef(), .LexicalScope = Root, .Kind = SemDeclKind::Struct, .Name = Name, .Visibility = frontend::ast::VisibilityKind::Public, .IsSynthesized = true, .Origin = {.Source = Source->sourceId()}});
+            ASSERT_TRUE(Session.nameResolver().declareSymbol(Root, Name, {.Def = Guard, .IsImported = true}, Source->sourceId(), {}));
+            ASSERT_TRUE(Session.wellKnownItems().bind(Kind, Guard));
+            const auto Type = Session.typeTable().internNominal(Guard, hir::TypeFlags::HasTrivialDrop);
+            Session.storeNominalInfo(Type, {.Type = Type});
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnSuspendWithLock), ExpectedWarnings) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // Verify SemaGuardOutlivesMutex (INK-S0851) and SemaWarnDiscardedLock (INK-S9022) cover RwLock guards and AsyncMutex.tryLock via the real stdlib binders.
+    TEST(CoroutineBindingTest, ChecksRwLockGuardLifetimeAndDiscardedAsyncTryLock)
+    {
+        const std::string ConcurrencyStubs = R"ink(
+template[T: type] public struct optional {
+    public var v: T;
+    public func __construct__(&self, v: T) -> void { self.v = move(v); }
+}
+public struct RawMutexGuard {}
+public struct RawMutex {
+    public func lock(&const self) -> RawMutexGuard { return RawMutexGuard(); }
+    public func tryLock(&const self) -> optional[RawMutexGuard] { return optional[RawMutexGuard](RawMutexGuard()); }
+}
+template[T: type] public struct MutexGuard {}
+template[T: type] public struct Mutex {
+    public func lock(&const self) -> MutexGuard[T] { return MutexGuard[T](); }
+    public func tryLock(&const self) -> optional[MutexGuard[T]] { return optional[MutexGuard[T]](MutexGuard[T]()); }
+}
+template[T: type] public struct RwLockReadGuard {
+    public func __deinit__(&self) -> void {}
+}
+template[T: type] public struct RwLockWriteGuard {
+    public func __deinit__(&self) -> void {}
+}
+template[T: type] public struct RwLock {
+    public func read(&const self) -> RwLockReadGuard[T] { return RwLockReadGuard[T](); }
+    public func tryRead(&const self) -> optional[RwLockReadGuard[T]] { return optional[RwLockReadGuard[T]](RwLockReadGuard[T]()); }
+    public func write(&const self) -> RwLockWriteGuard[T] { return RwLockWriteGuard[T](); }
+    public func tryWrite(&const self) -> optional[RwLockWriteGuard[T]] { return optional[RwLockWriteGuard[T]](RwLockWriteGuard[T]()); }
+    public func __deinit__(&self) -> void {}
+}
+)ink";
+
+        // 1. RwLockReadGuard declared before RwLock triggers INK-S0851 (SemaGuardOutlivesMutex).
+        {
+            SemaSessionOptions Opts;
+            Opts.AuthorizedStdPackage = "std.concurrency";
+            BuiltinSemaTestHarness Harness(Opts);
+            const auto Mod = Harness.addSourceModule("std.concurrency", ConcurrencyStubs + R"ink(
+func badOrder() -> void {
+    var g: RwLockReadGuard[i32];
+    var rw = RwLock[i32]();
+    g = rw.read();
+    _ = &g;
+}
+)ink",
+                                                     "std.concurrency");
+            ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            const auto Res = Harness.compile();
+            ASSERT_FALSE(Res.Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaGuardOutlivesMutex), 1U) << Harness.dumpDiagnostics();
+        }
+
+        // 2. Discarding RwLock.read/write/tryRead/tryWrite triggers INK-S9022 (SemaWarnDiscardedLock).
+        {
+            SemaSessionOptions Opts;
+            Opts.AuthorizedStdPackage = "std.concurrency";
+            BuiltinSemaTestHarness Harness(Opts);
+            const auto Mod = Harness.addSourceModule("std.concurrency", ConcurrencyStubs + R"ink(
+func discardedRwLocks() -> void {
+    var rw = RwLock[i32]();
+    _ = rw.read();
+    _ = rw.write();
+    _ = rw.tryRead();
+    _ = rw.tryWrite();
+}
+)ink",
+                                                     "std.concurrency");
+            ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDiscardedLock), 4U) << Harness.dumpDiagnostics();
+        }
+
+        // 3. Discarding AsyncMutex.tryLock triggers INK-S9022 (SemaWarnDiscardedLock) via bindTaskSyncModuleDeclarations.
+        {
+            SemaSessionOptions Opts;
+            Opts.AuthorizedStdPackage = "std.task";
+            BuiltinSemaTestHarness Harness(Opts);
+            const auto Mod = Harness.addSourceModule("std.task.sync", R"ink(
+template[T: type] public struct optional {
+    public var v: T;
+    public func __construct__(&self, v: T) -> void { self.v = move(v); }
+}
+template[T: type] public struct AsyncMutexGuard {}
+template[T: type] public struct AsyncMutex {
+    public func lock(&const self) -> AsyncMutexGuard[T] { return AsyncMutexGuard[T](); }
+    public func tryLock(&const self) -> optional[AsyncMutexGuard[T]] { return optional[AsyncMutexGuard[T]](AsyncMutexGuard[T]()); }
+}
+func discardedAsyncTryLock() -> void {
+    var am = AsyncMutex[i32]();
+    _ = am.tryLock();
+}
+)ink",
+                                                     "std.task");
+            ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+            EXPECT_EQ(Harness.countDiagnostic(core::DiagnosticKind::SemaWarnDiscardedLock), 1U) << Harness.dumpDiagnostics();
+        }
+    }
+
+    // Verify std.debug.isDebugBuild() folds at the call site to the caller session's CurrentBuildMode (Debug -> true, Release -> false).
+    TEST(CoroutineBindingTest, FoldsIsDebugBuildPerCallerBuildMode)
+    {
+        for (const core::BuildMode Mode : {core::BuildMode::Debug, core::BuildMode::Release})
+        {
+            SemaSessionOptions Opts;
+            Opts.CurrentBuildMode = Mode;
+            Opts.AuthorizedStdPackage = "std.debug";
+            BuiltinSemaTestHarness Harness(Opts);
+            const auto Mod = Harness.addSourceModule("std.debug", R"ink(
+public func isDebugBuild() -> bool { return true; }
+public func queryMode() -> bool { return isDebugBuild(); }
+)ink",
+                                                     "std.debug");
+            ASSERT_TRUE(Mod && Harness.ParsedUnits.back().Succeeded) << Harness.dumpDiagnostics();
+            ASSERT_TRUE(Harness.compile().Succeeded) << Harness.dumpDiagnostics();
+
+            const auto QueryDef = Harness.findDecl(*Mod, "queryMode");
+            ASSERT_TRUE(QueryDef.has_value());
+            const auto* Body = Harness.Session->findLoweredBody(BodyLookupKey{*QueryDef});
+            ASSERT_NE(Body, nullptr);
+            ASSERT_NE(Body->RootBlock, nullptr);
+            ASSERT_FALSE(Body->RootBlock->Statements.empty());
+            const auto* Ret = hir::dynCast<hir::HirReturnStmt>(Body->RootBlock->Statements.front());
+            ASSERT_NE(Ret, nullptr);
+            const auto* ConstExpr = hir::dynCast<hir::HirConstValExpr>(Ret->Value);
+            ASSERT_NE(ConstExpr, nullptr);
+            const auto& Val = Harness.Session->constValPool().get(ConstExpr->Value);
+            ASSERT_EQ(Val.Kind, ComptimeValueKind::Bool);
+            const auto* BoolPtr = std::get_if<bool>(&Val.Payload);
+            ASSERT_NE(BoolPtr, nullptr);
+            EXPECT_EQ(*BoolPtr, Mode == core::BuildMode::Debug);
+        }
+    }
 } // namespace ink::sema::test

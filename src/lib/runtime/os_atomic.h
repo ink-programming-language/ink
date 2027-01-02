@@ -61,6 +61,10 @@ static inline uint32_t inkAtomicLoadU32Acquire(const InkAtomicU32* A)
 {
 #if defined(_M_ARM64)
     return (uint32_t)__ldar32((unsigned __int32 volatile*)&A->Value);
+#elif defined(_M_ARM)
+    const LONG V = A->Value;
+    __dmb(_ARM_BARRIER_ISH);
+    return (uint32_t)V;
 #else
     const LONG V = A->Value;
     _ReadWriteBarrier();
@@ -70,7 +74,19 @@ static inline uint32_t inkAtomicLoadU32Acquire(const InkAtomicU32* A)
 
 static inline uint32_t inkAtomicLoadU32SeqCst(const InkAtomicU32* A)
 {
-    return (uint32_t)InterlockedCompareExchange((volatile LONG*)&A->Value, 0, 0);
+#if defined(_M_ARM64)
+    return (uint32_t)__ldar32((unsigned __int32 volatile*)&A->Value);
+#elif defined(_M_ARM)
+    __dmb(_ARM_BARRIER_ISH);
+    const LONG V = A->Value;
+    __dmb(_ARM_BARRIER_ISH);
+    return (uint32_t)V;
+#else
+    // On x86/x64 TSO, all SeqCst stores use locked RMW/MemoryBarrier, so a plain load with compiler barrier is SeqCst without write-dirtying the cache line.
+    const LONG V = A->Value;
+    _ReadWriteBarrier();
+    return (uint32_t)V;
+#endif
 }
 
 static inline void inkAtomicStoreU32Relaxed(InkAtomicU32* A, uint32_t V)
@@ -82,6 +98,9 @@ static inline void inkAtomicStoreU32Release(InkAtomicU32* A, uint32_t V)
 {
 #if defined(_M_ARM64)
     __stlr32((unsigned __int32 volatile*)&A->Value, V);
+#elif defined(_M_ARM)
+    __dmb(_ARM_BARRIER_ISH);
+    A->Value = (LONG)V;
 #else
     _ReadWriteBarrier();
     A->Value = (LONG)V;
@@ -112,7 +131,7 @@ static inline uint32_t inkAtomicFetchAddU32AcqRel(InkAtomicU32* A, uint32_t Delt
 
 static inline uint32_t inkAtomicFetchSubU32AcqRel(InkAtomicU32* A, uint32_t Delta)
 {
-    return (uint32_t)InterlockedExchangeAdd(&A->Value, -(LONG)Delta);
+    return (uint32_t)InterlockedExchangeAdd(&A->Value, (LONG)(0U - Delta));
 }
 
 static inline void inkAtomicFenceSeqCst(void)
@@ -213,6 +232,10 @@ static inline size_t inkAtomicLoadSizeAcquire(const InkAtomicSize* A)
 {
 #if defined(_M_ARM64)
     return (size_t)__ldar64((unsigned __int64 volatile*)&A->Value);
+#elif defined(_M_ARM)
+    const size_t V = (size_t)A->Value;
+    __dmb(_ARM_BARRIER_ISH);
+    return V;
 #else
     const size_t V = (size_t)A->Value;
     _ReadWriteBarrier();
@@ -224,6 +247,9 @@ static inline void inkAtomicStoreSizeRelease(InkAtomicSize* A, size_t V)
 {
 #if defined(_M_ARM64)
     __stlr64((unsigned __int64 volatile*)&A->Value, (uint64_t)V);
+#elif defined(_M_ARM)
+    __dmb(_ARM_BARRIER_ISH);
+    A->Value = (LONG)V;
 #elif defined(_WIN64)
     _ReadWriteBarrier();
     A->Value = (LONG64)V;
@@ -245,9 +271,9 @@ static inline size_t inkAtomicFetchAddSizeRelaxed(InkAtomicSize* A, size_t Delta
 static inline size_t inkAtomicFetchSubSizeAcqRel(InkAtomicSize* A, size_t Delta)
 {
 #if defined(_WIN64)
-    return (size_t)InterlockedExchangeAdd64(&A->Value, -(LONG64)Delta);
+    return (size_t)InterlockedExchangeAdd64(&A->Value, (LONG64)(0ULL - (uint64_t)Delta));
 #else
-    return (size_t)InterlockedExchangeAdd(&A->Value, -(LONG)Delta);
+    return (size_t)InterlockedExchangeAdd(&A->Value, (LONG)(0U - (uint32_t)Delta));
 #endif
 }
 
@@ -256,10 +282,24 @@ static inline void inkAtomicInitPtr(InkAtomicPtr* A, void* V)
     A->Value = V;
 }
 
+static inline void* inkAtomicLoadPtrRelaxed(const InkAtomicPtr* A)
+{
+    return A->Value;
+}
+
+static inline void inkAtomicStorePtrRelaxed(InkAtomicPtr* A, void* V)
+{
+    A->Value = V;
+}
+
 static inline void* inkAtomicLoadPtrAcquire(const InkAtomicPtr* A)
 {
 #if defined(_M_ARM64)
     return (void*)__ldar64((unsigned __int64 volatile*)&A->Value);
+#elif defined(_M_ARM)
+    void* V = A->Value;
+    __dmb(_ARM_BARRIER_ISH);
+    return V;
 #else
     void* V = A->Value;
     _ReadWriteBarrier();
@@ -271,6 +311,9 @@ static inline void inkAtomicStorePtrRelease(InkAtomicPtr* A, void* V)
 {
 #if defined(_M_ARM64)
     __stlr64((unsigned __int64 volatile*)&A->Value, (uintptr_t)V);
+#elif defined(_M_ARM)
+    __dmb(_ARM_BARRIER_ISH);
+    A->Value = V;
 #else
     _ReadWriteBarrier();
     A->Value = V;
@@ -460,6 +503,16 @@ static inline size_t inkAtomicFetchSubSizeAcqRel(InkAtomicSize* A, size_t Delta)
 static inline void inkAtomicInitPtr(InkAtomicPtr* A, void* V)
 {
     atomic_init(&A->Value, V);
+}
+
+static inline void* inkAtomicLoadPtrRelaxed(const InkAtomicPtr* A)
+{
+    return atomic_load_explicit(&((InkAtomicPtr*)A)->Value, memory_order_relaxed);
+}
+
+static inline void inkAtomicStorePtrRelaxed(InkAtomicPtr* A, void* V)
+{
+    atomic_store_explicit(&A->Value, V, memory_order_relaxed);
 }
 
 static inline void* inkAtomicLoadPtrAcquire(const InkAtomicPtr* A)

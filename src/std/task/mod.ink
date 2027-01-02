@@ -1,7 +1,8 @@
 // std.task — Task handle, LocalExecutor, cooperative M:N MultiThreadExecutor & MtJoinHandle, combinators, nanosecond Duration/Instant timers, OS I/O reactor wait, CompletionSource/fromCallback, and ThreadPool.
 // Async synchronization primitives live in std.task.sync; async channels & oneshot live in std.task.channel.
 
-from std.core import trapContractAssertion;
+from std.core import Result, trapContractAssertion;
+from std.io import IoError, IoErrorKind;
 from std.platform import cpuCount;
 from std.time import Duration, Instant;
 
@@ -370,26 +371,136 @@ public func sleepUntil(deadline: Instant) -> Task[void] {
     return Task[void](f, d);
 }
 
+public enum MissedTickBehavior {
+    case Burst, Delay, Skip;
+}
+
 public struct Interval {
-    private var period: Duration;
+    private var periodVal: Duration;
     private var nextTick: Instant;
+    private var missedBehavior: MissedTickBehavior;
 
     public func __construct__(&self, period: Duration) -> void {
         if (period.isZero()) {
             trapContractAssertion();
         }
-        self.period = period;
+        self.periodVal = period;
         self.nextTick = Instant.now().addDuration(period);
+        self.missedBehavior = MissedTickBehavior.Burst;
     }
 
     public static func every(period: Duration) -> Self {
         return Self(period);
     }
 
-    public func tick(&self) -> Task[void] {
+    public func period(&const self) -> Duration {
+        return self.periodVal;
+    }
+
+    public func missedTickBehavior(&const self) -> MissedTickBehavior {
+        return self.missedBehavior;
+    }
+
+    public func setMissedTickBehavior(&self, behavior: MissedTickBehavior) -> void {
+        self.missedBehavior = behavior;
+    }
+
+    public func reset(&self) -> void {
+        self.nextTick = Instant.now().addDuration(self.periodVal);
+    }
+
+    // Lazily advances nextTick only when polled and completed, so dropping an unpolled tick task never skips ticks.
+    public async func tick(&self) -> Task[void] {
         const target = self.nextTick;
-        self.nextTick = target.addDuration(self.period);
-        return sleepUntil(target);
+        await sleepUntil(target);
+        const now = Instant.now();
+        if (self.missedBehavior == MissedTickBehavior.Burst) {
+            self.nextTick = target.addDuration(self.periodVal);
+        } elif (self.missedBehavior == MissedTickBehavior.Delay) {
+            self.nextTick = now.addDuration(self.periodVal);
+        } else {
+            var next = target.addDuration(self.periodVal);
+            if (next <= now) {
+                const behindNs = now.durationSince(target).asNanos();
+                const periodNs = self.periodVal.asNanos();
+                const steps = (behindNs / periodNs) + 1;
+                const advanceNs = if (steps > u64.MAX / periodNs) u64.MAX else (steps * periodNs);
+                next = target.addDuration(Duration.fromNanos(advanceNs));
+            }
+            self.nextTick = next;
+        }
+    }
+}
+
+// ============================================================================
+// Canonical Async I/O interfaces & generic async I/O helpers
+// ============================================================================
+
+public interface AsyncReader {
+    func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]];
+}
+
+public interface AsyncWriter {
+    func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]];
+    func flush(&self) -> Task[Result[tuple[], IoError]];
+}
+
+template[R: type] where (R is AsyncReader)
+public async func asyncReadExact(reader: &R, buf: mut_slice[u8]) -> Task[Result[tuple[], IoError]] {
+    var offset: usize = 0;
+    const total = buf.len();
+    while (offset < total) {
+        var r = await reader.read(buf[offset..total]);
+        if (r.isErr()) {
+            return Result[tuple[], IoError].err(r.takeError());
+        }
+        const n = r.value();
+        if (n == 0) {
+            return Result[tuple[], IoError].err(IoError(IoErrorKind.UnexpectedEof, "unexpected EOF in asyncReadExact"));
+        }
+        offset += n;
+    }
+    return Result[tuple[], IoError].ok(());
+}
+
+template[W: type] where (W is AsyncWriter)
+public async func asyncWriteAll(writer: &W, buf: slice[u8]) -> Task[Result[tuple[], IoError]] {
+    var offset: usize = 0;
+    const total = buf.len();
+    while (offset < total) {
+        var r = await writer.write(buf[offset..total]);
+        if (r.isErr()) {
+            return Result[tuple[], IoError].err(r.takeError());
+        }
+        const n = r.value();
+        if (n == 0) {
+            return Result[tuple[], IoError].err(IoError(IoErrorKind.WriteZero, "write zero in asyncWriteAll"));
+        }
+        offset += n;
+    }
+    return Result[tuple[], IoError].ok(());
+}
+
+template[R: type, W: type] where (R is AsyncReader && W is AsyncWriter)
+public async func asyncCopy(reader: &R, writer: &W) -> Task[Result[u64, IoError]] {
+    var buf: array[u8, 8192] = [0; 8192];
+    var total: u64 = 0;
+    while (true) {
+        const dst: mut_slice[u8] = buf;
+        var rr = await reader.read(dst);
+        if (rr.isErr()) {
+            return Result[u64, IoError].err(rr.takeError());
+        }
+        const n = rr.value();
+        if (n == 0) {
+            return Result[u64, IoError].ok(total);
+        }
+        const src: slice[u8] = buf;
+        var wr = await asyncWriteAll[W](writer, src[0..n]);
+        if (wr.isErr()) {
+            return Result[u64, IoError].err(wr.takeError());
+        }
+        total += cast[u64](n);
     }
 }
 
@@ -555,6 +666,21 @@ public func wait(handle: JoinHandle[T]) -> Task[T] {
     return move(handle).wait();
 }
 
+// Scoped TaskGroup helper: runs `body` with a live TaskGroup and always awaits `group.finish()` before returning.
+template[R: type] where (R == void || (isMovable(R) && !typeInfo(R).isComptimeOnly))
+public async func withTaskGroup(body: func(&TaskGroup) -> Task[R]) -> Task[R] {
+    var group = TaskGroup();
+    comptime if (R == void) ${
+        await body(group);
+        await group.finish();
+        return;
+    } else ${
+        var res = await body(group);
+        await group.finish();
+        return move(res);
+    }
+}
+
 template[T: type]
 private func consumeResult(state: &*u8) -> T {
     comptime if (T == void) ${
@@ -599,6 +725,93 @@ public func race(first: Task[T], rest: Task[Ts]...) -> Task[RaceResult[T]] {
         addBranch(f, move(rest...[i]));
     }
     return Task[RaceResult[T]](f, d);
+}
+
+template[A: type, B: type] where (isMovable(A) && isMovable(B) && !typeInfo(A).isComptimeOnly && !typeInfo(B).isComptimeOnly)
+public struct Either {
+    private var firstActive: bool;
+    private var firstVal: optional[A];
+    private var secondVal: optional[B];
+
+    private func __construct__(&self, firstActive: bool, firstVal: optional[A], secondVal: optional[B]) -> void {
+        self.firstActive = firstActive;
+        self.firstVal = move(firstVal);
+        self.secondVal = move(secondVal);
+    }
+
+    public static func first(value: A) -> Self {
+        return Self(true, optional[A](move(value)), optional[B]());
+    }
+
+    public static func second(value: B) -> Self {
+        return Self(false, optional[A](), optional[B](move(value)));
+    }
+
+    public func isFirst(&const self) -> bool {
+        return self.firstActive;
+    }
+
+    public func isSecond(&const self) -> bool {
+        return !self.firstActive;
+    }
+
+    public func first(&const self) -> &const A {
+        return self.firstVal.value();
+    }
+
+    public func second(&const self) -> &const B {
+        return self.secondVal.value();
+    }
+
+    public func takeFirst(self) -> A {
+        var owned = move(self);
+        return owned.firstVal.take();
+    }
+
+    public func takeSecond(self) -> B {
+        var owned = move(self);
+        return owned.secondVal.take();
+    }
+
+    public func intoFirst(self) -> optional[A] {
+        var owned = move(self);
+        return move(owned.firstVal);
+    }
+
+    public func intoSecond(self) -> optional[B] {
+        var owned = move(self);
+        return move(owned.secondVal);
+    }
+}
+
+template[A: type, B: type]
+private async func mapSelectFirst(task: Task[A]) -> Task[Either[(comptime if (A == void) tuple[] else A), (comptime if (B == void) tuple[] else B)]] {
+    comptime if (A == void) ${
+        await move(task);
+        return Either[tuple[], (comptime if (B == void) tuple[] else B)].first(());
+    } else ${
+        var val = await move(task);
+        return Either[A, (comptime if (B == void) tuple[] else B)].first(move(val));
+    }
+}
+
+template[A: type, B: type]
+private async func mapSelectSecond(task: Task[B]) -> Task[Either[(comptime if (A == void) tuple[] else A), (comptime if (B == void) tuple[] else B)]] {
+    comptime if (B == void) ${
+        await move(task);
+        return Either[(comptime if (A == void) tuple[] else A), tuple[]].second(());
+    } else ${
+        var val = await move(task);
+        return Either[(comptime if (A == void) tuple[] else A), B].second(move(val));
+    }
+}
+
+// Heterogeneous 2-way race: awaits whichever task completes first and cancels the loser.
+// Void branches are normalized to `tuple[]` in the resulting `Either`.
+template[A: type, B: type] where ((A == void || (isMovable(A) && !typeInfo(A).isComptimeOnly)) && (B == void || (isMovable(B) && !typeInfo(B).isComptimeOnly)))
+public async func select2(first: Task[A], second: Task[B]) -> Task[Either[(comptime if (A == void) tuple[] else A), (comptime if (B == void) tuple[] else B)]] {
+    var winner = await race(mapSelectFirst[A, B](move(first)), mapSelectSecond[A, B](move(second)));
+    return move(winner).take();
 }
 
 template[T: type]
@@ -820,8 +1033,8 @@ public struct ThreadPool {
     }
 
     template[A: type, R: type] where (isMovable(A))
-    public func submit(&self, entry: func_ptr(A) -> R, input: A) -> Task[R] {
-        if (entry == nullptr) {
+    public func submit(&const self, entry: func_ptr(A) -> R, input: A) -> Task[R] {
+        if (self.state == nullptr || entry == nullptr) {
             trapContractAssertion();
         }
         var payload = ResultSlot[JobPayload[A, R]](value = (entry, move(input)));
@@ -834,7 +1047,10 @@ public struct ThreadPool {
     }
 
     template[R: type] where (!typeInfo(R).isComptimeOnly)
-    public func submitClosure(&self, job: func() -> R) -> Task[R] {
+    public func submitClosure(&const self, job: func() -> R) -> Task[R] {
+        if (self.state == nullptr) {
+            trapContractAssertion();
+        }
         var payload = ResultSlot[func() -> R](value = move(job));
         const inputLayout = slotLayout[func() -> R]();
         const resultLayout = slotLayout[R]();
@@ -842,6 +1058,13 @@ public struct ThreadPool {
         var d: *const u8 = nullptr;
         rtThreadPoolSubmit(self.state, ptrCast[*u8](addrOf(payload.value)), inputLayout.size, inputLayout.align, inputLayout.drop, resultLayout.size, resultLayout.align, resultLayout.drop, invokeClosureJob[R], addrOf(f), addrOf(d));
         return Task[R](f, d);
+    }
+
+    public func shutdown(&self) -> void {
+        if (self.state != nullptr) {
+            rtThreadPoolDestroy(self.state);
+            self.state = nullptr;
+        }
     }
 
     public func __move_assign__(&self, other: &Self) -> void {

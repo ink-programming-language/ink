@@ -1,6 +1,6 @@
 // std.rand — Rng interface, Xoshiro256**, true 128-bit Pcg64, fail-closed OS CSPRNG (OsRng), unbiased ranges, floats, and shuffling.
 
-from std.core import Error, Result;
+from std.core import Debug, Display, Error, Result, TextSink;
 from std.core.util import splitMix64Mix;
 from std.atomic import Atomic, MemoryOrder;
 from std.debug import panic;
@@ -11,7 +11,7 @@ private func rtRandOsBytes(buf: *u8, len: usize) -> bool;
 #[abi("C"), linkImport("__ink_time_monotonic_ns")]
 private func rtTimeMonotonicNs() -> u64;
 
-public struct RandError : Error {
+public struct RandError : Error, Display, Debug {
     private var msg: string;
 
     public func __construct__(&self, msg: string) -> void {
@@ -24,6 +24,20 @@ public struct RandError : Error {
 
     public func code(&const self) -> i32 {
         return 1;
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.msg);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("RandError(\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.msg == other.msg;
     }
 }
 
@@ -82,6 +96,9 @@ public interface Rng {
     func fillBytes(&self, dst: mut_slice[u8]) -> void;
 }
 
+// Marker interface for cryptographically secure random number generators.
+public interface CryptoRng : Rng {}
+
 template[R: type]
 private func defaultFillBytes(rng: &R, dst: mut_slice[u8]) -> void {
     const n = dst.len();
@@ -131,20 +148,71 @@ public struct Xoshiro256 : Rng {
         return Self(seed);
     }
 
-    public static func fromEntropy() -> Self {
+    public static func tryFromEntropy() -> Result[Self, RandError] {
         var raw: array[u8, 32] = [0; 32];
         const dst: mut_slice[u8] = raw;
-        if (rtRandOsBytes(dst.asMutPtr(), 32)) {
-            const view: slice[u8] = raw;
-            var out = Self(0);
-            for (var i: usize = 0; i < 4; i += 1) {
-                out.s[i] = leBytesToU64(view, i * 8);
-            }
-            if ((out.s[0] | out.s[1] | out.s[2] | out.s[3]) != 0) {
-                return out;
-            }
+        if (!rtRandOsBytes(dst.asMutPtr(), 32)) {
+            return Result[Self, RandError].err(RandError("OS cryptographic RNG failed"));
+        }
+        const view: slice[u8] = raw;
+        var out = Self(0);
+        for (var i: usize = 0; i < 4; i += 1) {
+            out.s[i] = leBytesToU64(view, i * 8);
+        }
+        if ((out.s[0] | out.s[1] | out.s[2] | out.s[3]) == 0) {
+            out.s[0] = 0x9E3779B97F4A7C15;
+        }
+        return Result[Self, RandError].ok(out);
+    }
+
+    public static func fromEntropy() -> Self {
+        var res = Self.tryFromEntropy();
+        if (res.isOk()) {
+            return res.value();
         }
         return Self(fallbackEntropyU64());
+    }
+
+    // Advances the generator by 2^128 calls for independent parallel streams.
+    public func jump(&self) -> void {
+        const jumpPoly: array[u64, 4] = [0x180EC6D33CFD0ABA, 0xD5A61266F0C9392C, 0xA9582618E03FC9AA, 0x39ABDC4529B1661C];
+        var s0: u64 = 0;
+        var s1: u64 = 0;
+        var s2: u64 = 0;
+        var s3: u64 = 0;
+        for (var i: usize = 0; i < 4; i += 1) {
+            for (var b: u32 = 0; b < 64; b += 1) {
+                if ((jumpPoly[i] & (cast[u64](1) << b)) != 0) {
+                    s0 = s0 ^ self.s[0];
+                    s1 = s1 ^ self.s[1];
+                    s2 = s2 ^ self.s[2];
+                    s3 = s3 ^ self.s[3];
+                }
+                _ = self.nextU64();
+            }
+        }
+        self.s = [s0, s1, s2, s3];
+    }
+
+    // Advances the generator by 2^192 calls for independent multi-node streams.
+    public func longJump(&self) -> void {
+        const jumpPoly: array[u64, 4] = [0x76E15D3EFEFDCBBF, 0xC5004E441C522FB3, 0x77710069854EE241, 0x39109BB02ACBE635];
+        var s0: u64 = 0;
+        var s1: u64 = 0;
+        var s2: u64 = 0;
+        var s3: u64 = 0;
+        for (var i: usize = 0; i < 4; i += 1) {
+            for (var b: u32 = 0; b < 64; b += 1) {
+                if ((jumpPoly[i] & (cast[u64](1) << b)) != 0) {
+                    s0 = s0 ^ self.s[0];
+                    s1 = s1 ^ self.s[1];
+                    s2 = s2 ^ self.s[2];
+                    s3 = s3 ^ self.s[3];
+                }
+                _ = self.nextU64();
+            }
+        }
+        self.s = [s0, s1, s2, s3];
     }
 
     #[inline("always")]
@@ -213,12 +281,20 @@ public struct Pcg64 : Rng {
         return Self(seedHi, seedLo, streamHi, streamLo);
     }
 
-    public static func fromEntropy() -> Self {
+    public static func tryFromEntropy() -> Result[Self, RandError] {
         var raw: array[u8, 32] = [0; 32];
         const dst: mut_slice[u8] = raw;
-        if (rtRandOsBytes(dst.asMutPtr(), 32)) {
-            const view: slice[u8] = raw;
-            return Self.fromSeed128(leBytesToU64(view, 0), leBytesToU64(view, 8), leBytesToU64(view, 16), leBytesToU64(view, 24));
+        if (!rtRandOsBytes(dst.asMutPtr(), 32)) {
+            return Result[Self, RandError].err(RandError("OS cryptographic RNG failed"));
+        }
+        const view: slice[u8] = raw;
+        return Result[Self, RandError].ok(Self.fromSeed128(leBytesToU64(view, 0), leBytesToU64(view, 8), leBytesToU64(view, 16), leBytesToU64(view, 24)));
+    }
+
+    public static func fromEntropy() -> Self {
+        var res = Self.tryFromEntropy();
+        if (res.isOk()) {
+            return res.value();
         }
         return Self.fromSeed128(fallbackEntropyU64(), fallbackEntropyU64(), fallbackEntropyU64(), fallbackEntropyU64());
     }
@@ -247,7 +323,7 @@ public struct Pcg64 : Rng {
 // OsRng — Fail-closed cryptographically secure OS entropy source
 // ============================================================================
 
-public struct OsRng : Rng {
+public struct OsRng : CryptoRng {
     public func __construct__(&self) -> void {}
 
     public func tryFillBytes(&const self, dst: mut_slice[u8]) -> Result[tuple[], RandError] {
@@ -358,6 +434,40 @@ template[R: type]
 #[inline("always")]
 public func rangeUsize(rng: &R, low: usize, high: usize) -> usize {
     return cast[usize](rangeU64[R](rng, cast[u64](low), cast[u64](high)));
+}
+
+// Unbiased uniform integer in closed range [low, high] (supports full u64.MIN..=u64.MAX).
+template[R: type]
+#[inline("always")]
+public func rangeU64Inclusive(rng: &R, low: u64, high: u64) -> u64 {
+    if (high <= low) {
+        return low;
+    }
+    const diff = high - low;
+    if (diff == u64.MAX) {
+        return rng.nextU64();
+    }
+    return low + rangeU64[R](rng, 0, diff + 1);
+}
+
+// Unbiased uniform integer in closed range [low, high] (supports full i64.MIN..=i64.MAX).
+template[R: type]
+#[inline("always")]
+public func rangeI64Inclusive(rng: &R, low: i64, high: i64) -> i64 {
+    if (high <= low) {
+        return low;
+    }
+    const diff = cast[u64](high).wrappingSub(cast[u64](low));
+    if (diff == u64.MAX) {
+        return cast[i64](rng.nextU64());
+    }
+    return cast[i64](cast[u64](low).wrappingAdd(rangeU64[R](rng, 0, diff + 1)));
+}
+
+template[R: type]
+#[inline("always")]
+public func rangeUsizeInclusive(rng: &R, low: usize, high: usize) -> usize {
+    return cast[usize](rangeU64Inclusive[R](rng, cast[u64](low), cast[u64](high)));
 }
 
 template[R: type]

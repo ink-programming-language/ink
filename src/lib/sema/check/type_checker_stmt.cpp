@@ -62,8 +62,8 @@ namespace ink::sema
             const auto* Call = hir::dynCast<hir::HirCallExpr>(Value);
             INK_RETURN_IF(!Call || !Call->directTarget());
             const auto Kind = Session.wellKnownItems().identify(Call->directTarget()->Callee);
-            const bool IsTryLock = Kind == WellKnownItemKind::RawMutexTryLock || Kind == WellKnownItemKind::MutexTryLock;
-            const bool IsLock = Kind == WellKnownItemKind::RawMutexLock || Kind == WellKnownItemKind::MutexLock;
+            const bool IsTryLock = Kind == WellKnownItemKind::RawMutexTryLock || Kind == WellKnownItemKind::MutexTryLock || Kind == WellKnownItemKind::RwLockTryRead || Kind == WellKnownItemKind::RwLockTryWrite || Kind == WellKnownItemKind::AsyncMutexTryLock;
+            const bool IsLock = Kind == WellKnownItemKind::RawMutexLock || Kind == WellKnownItemKind::MutexLock || Kind == WellKnownItemKind::RwLockRead || Kind == WellKnownItemKind::RwLockWrite;
             if (IsTryLock || (!Condition && IsLock))
             {
                 Session.diagEmitter().reportWarning<core::DiagnosticKind::SemaWarnDiscardedLock>(Value->source(), Value->span(), Condition ? "before entering the controlled block" : "at the end of the statement");

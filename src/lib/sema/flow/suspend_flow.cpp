@@ -503,6 +503,8 @@ namespace ink::sema
         }
         const auto RawGuard = Session.wellKnownItems().tryGet(WellKnownItemKind::RawMutexGuardType);
         const auto Guard = Session.wellKnownItems().tryGet(WellKnownItemKind::MutexGuardType);
+        const auto RwReadGuard = Session.wellKnownItems().tryGet(WellKnownItemKind::RwLockReadGuardType);
+        const auto RwWriteGuard = Session.wellKnownItems().tryGet(WellKnownItemKind::RwLockWriteGuardType);
         std::vector<core::DiagnosticRelatedInformation> Related;
         for (std::uint32_t I = 0; I < State.LocalSlotStates.size(); ++I)
         {
@@ -520,7 +522,7 @@ namespace ink::sema
             {
                 Snapshot.Initialized.push_back(IdOfSlot);
             }
-            const bool IsMutexGuard = (RawGuard && Type.NominalDef == *RawGuard) || (Guard && Type.NominalDef == *Guard);
+            const bool IsMutexGuard = (RawGuard && Type.NominalDef == *RawGuard) || (Guard && Type.NominalDef == *Guard) || (RwReadGuard && Type.NominalDef == *RwReadGuard) || (RwWriteGuard && Type.NominalDef == *RwWriteGuard);
             if (IsMutexGuard && Initialized && !Slot.IsReferenceBinding)
             {
                 Related.push_back({core::DiagnosticRelatedKind::PreviousDeclaration, Slot.Source, Slot.Span, {}});

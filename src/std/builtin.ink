@@ -133,6 +133,16 @@ public struct optional {
     }
 
     #[inline]
+    public func isSome(&const self) -> bool {
+        return self.engaged;
+    }
+
+    #[inline]
+    public func isNone(&const self) -> bool {
+        return !self.engaged;
+    }
+
+    #[inline]
     public func isEmpty(&const self) -> bool {
         return !self.engaged;
     }
@@ -171,10 +181,37 @@ public struct optional {
             }
             return move(fallback);
         }
+
+        public func or(self, fallback: optional[T]) -> optional[T] {
+            if (self.engaged) {
+                return move(self);
+            }
+            return move(fallback);
+        }
+
+        public func replace(&self, value: T) -> optional[T] {
+            if (self.engaged) {
+                var old = self.take();
+                _ = new[std.builtin.addrOf(self.storage.item)] T(move(value));
+                self.engaged = true;
+                return optional[T](move(old));
+            }
+            _ = new[std.builtin.addrOf(self.storage.item)] T(move(value));
+            self.engaged = true;
+            return optional[T]();
+        }
+
+        public func getOrInsert(&self, value: T) -> &T {
+            if (!self.engaged) {
+                _ = new[std.builtin.addrOf(self.storage.item)] T(move(value));
+                self.engaged = true;
+            }
+            return self.storage.item;
+        }
     }
 
     comptime if (isCopyConstructible(T)) ${
-        public func copiedOr(&const self, fallback: T) -> T {
+        public func copiedOr(&const self, fallback: &const T) -> T {
             if (self.engaged) {
                 return self.storage.item;
             }
@@ -183,6 +220,10 @@ public struct optional {
     }
 
     comptime if (hasEq(T)) ${
+        public func contains(&const self, target: &const T) -> bool {
+            return self.engaged && self.storage.item == target;
+        }
+
         public func __eq__(&const self, other: &const Self) -> bool {
             if (self.engaged != other.engaged) {
                 return false;

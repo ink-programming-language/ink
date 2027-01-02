@@ -32,15 +32,22 @@ public struct optional {
         }
     }
 
-    // 返回当前是否有值。
+    // 返回当前是否有值（isSome / isNone 为语义别名）。
     public func hasValue(&const self) -> bool { /* ... */ }
+    public func isSome(&const self) -> bool { /* ... */ }
+    public func isNone(&const self) -> bool { /* ... */ }
 
     // 返回载荷的只读或可写地址，无值时均返回 nullptr。
     public func asPtr(&const self) -> *const T { /* ... */ }
     public func asMutPtr(&self) -> *T { /* ... */ }
 
-    // 只读借用载荷。
+    // 只读或可写借用载荷。
     public func value(&const self) -> &const T { /* ... */ }
+    public func valueMut(&self) -> &T { /* ... */ }
+
+    // 写入/按需初始化及函数式组合辅助（当 isMovable(T)）：
+    // insert, getOrInsert, getOrInsertWith, valueOr, valueOrElse, map, andThen, orElse, filter
+    // 当 hasEq(T) 时提供 __eq__。
 
     public func reset(&self) -> void {
         if (self.engaged) {

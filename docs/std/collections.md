@@ -146,7 +146,7 @@ public struct Map {
 }
 ```
 
-若 `V` 为指针类型且键对应的值是 `nullptr`，`get` 仍返回存放该指针的槽位地址，`remove` 返回[含空指针的可选值](optional.md#可选值)。默认构造与 `withCapacity` 使用确定性 SipHash 密钥以便支持编译期求值；对不可信运行期输入可使用 `withRandomState` 或 `withHashKeys` 启用随机化或自定义密钥。
+若 `V` 为指针类型且键对应的值是 `nullptr`，`get` 仍返回存放该指针的槽位地址，`remove` 返回[含空指针的可选值](optional.md#可选值)。默认构造与 `withCapacity` 使用确定性 SipHash-1-3 密钥以便支持编译期求值；对不可信运行期输入可使用 `withRandomState`（基于 128 位 OS 熵）或 `withHashKeys` 启用随机化或自定义密钥。
 
 ## 元素集合
 
@@ -256,14 +256,25 @@ public struct SetIterator {
 
 ## 扩展集合
 
-除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`stableSort`/`sortBy`/`stableSortBy`/`dedup`、`extendFromSlice`、`retain`、`clone`）、`Map`（`getOrInsert`/`getOrInsertWith`、`keys`/`values`、`retain`、`clone`）、`Set`（`contains`、`isSubsetOf`/`isDisjoint`/`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`retain`、`clone`）补充了常用操作，并提供以下数据结构（`BitSet.clear()` 清零全部位而保留 `len()`）：
+除上述三种核心容器外，`std.collections` 还为 `List`（`first`/`last`、`swapRemove`、`swapAt`、`reverse`、`sort`/`stableSort`/`sortBy`/`stableSortBy`/`dedup`、`extendFromSlice`、`extendFromIter`、`retain`、`clone`）、`Map`（`entry` 与 `MapEntryHandle[K, V]`、`getOrInsert`/`getOrInsertWith`、`keys`/`values`、`extendFromIter`、`retain`、`clone`）、`Set`（`contains`、`isSubsetOf`/`isSupersetOf`/`isDisjoint`/`unionWith`/`intersectionWith`/`differenceWith`/`symmetricDifferenceWith`、`extendFromIter`、`retain`、`clone`）补充了常用操作（各容器 `clone` 对支持拷贝或 `.clone()` 的元素执行深拷贝），并提供以下数据结构与适配器（`BitSet.clear()` 清零全部位而保留 `len()`）：
 
 ```ink
+// 反转比较序适配器与最小堆别名
+template[T: type] where (hasLt(T))
+public struct Reverse {
+    public var value: T;
+    public func intoInner(self) -> T { /* ... */ }
+}
+
+template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
+public struct MinHeap { /* withCapacity, len, isEmpty, capacity, reserve, shrinkToFit, clear, peek, push, pop */ }
+
 // 双端环形队列
 template[T: type] where (isMovable(T)) #[noncopyable]
 public struct Deque {
-    /* withCapacity, len, isEmpty, capacity, reserve, clear,
-       pushFront, pushBack, popFront, popBack, get, getMut, front, back, __getitem__, clone,
+    /* withCapacity, len, isEmpty, capacity, reserve, shrinkToFit, truncate, clear,
+       pushFront, pushBack, popFront, popBack, get, getMut, front, back, __getitem__,
+       __contains__, retain, extendFromIter, clone,
        __iter__, __iter_ref__, __iter_mut__, iter, iterRef, iterMut, intoIter,
        __list_builder__, __list_push__, __list_finish__ */
 }
@@ -271,33 +282,47 @@ public struct Deque {
 // 最大二叉堆优先队列
 template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
 public struct BinaryHeap {
-    /* withCapacity, fromList, len, isEmpty, capacity, reserve, clear,
-       peek, push, pop, intoSortedList, clone,
+    /* withCapacity, fromList, len, isEmpty, capacity, reserve, shrinkToFit, clear,
+       peek, push, pop, intoSortedList, extendFromIter, clone,
        __iter__, __iter_ref__, iter, iterRef, intoIter,
        __list_builder__, __list_push__, __list_finish__ */
 }
 
-// 有序 B-Tree 映射与集合
+// 有序 B-Tree 映射条目、条目句柄与映射/集合
+template[K: type, V: type]
+public struct BTreeEntry {
+    public func key(&const self) -> &const K { /* ... */ }
+    public func value(&const self) -> &const V { /* ... */ }
+    public func valueMut(&self) -> &V { /* ... */ }
+}
+
 template[K: type, V: type] where (isMovable(K) && isMovable(V) && hasLt(K)) #[noncopyable]
 public struct BTreeMap {
     /* len, isEmpty, clear, get, getMut, insert, remove, contains, __contains__,
-       firstKey, lastKey, keys, values,
-       __iter__, __iter_ref__, iter, iterRef, keysIter, valuesIter, keysIterRef, valuesIterRef,
+       getOrInsert, getOrInsertWith, entry -> BTreeEntryHandle[K, V],
+       firstKey, lastKey, firstEntry, lastEntry, popFirst, popLast,
+       lowerBound, upperBound, range, rangeRef, keys, values, retain, extendFromIter, clone,
+       __iter__, __iter_ref__ (*const BTreeEntry[K, V]), __iter_mut__ (*BTreeEntry[K, V]),
+       iter, iterRef, iterMut, keysIter, valuesIter, keysIterRef, valuesIterRef, intoIter,
        __map_builder__, __map_insert__, __map_finish__ */
 }
 
 template[T: type] where (isMovable(T) && hasLt(T)) #[noncopyable]
 public struct BTreeSet {
-    /* len, isEmpty, clear, insert, remove, contains, __contains__, first, last, toSortedList,
-       __iter__, __iter_ref__, iter, iterRef,
+    /* len, isEmpty, clear, insert, remove, contains, __contains__,
+       first, last, popFirst, popLast, lowerBound, upperBound, range,
+       isSubsetOf, isSupersetOf, isDisjoint, unionWith, intersectionWith, differenceWith, symmetricDifferenceWith,
+       toSortedList, retain, extendFromIter, clone,
+       __iter__, __iter_ref__, iter, iterRef, intoIter,
        __list_builder__, __list_push__, __list_finish__ */
 }
 
-// 动态紧凑位向量
+// 动态紧凑位向量（实现 Display, Debug）
 #[noncopyable]
-public struct BitSet {
-    /* withBits, len, isEmpty, clear, set, clearBit, toggle, test, countOnes,
-       firstSet, nextSet, unionAssign, intersectAssign, differenceAssign, xorAssign, clone,
+public struct BitSet : Display, Debug {
+    /* withBits, len, isEmpty, isAllZero, any, none, clear, shrinkToFit,
+       set, clearBit, toggle, test, countOnes, firstSet, nextSet,
+       unionAssign, intersectAssign, differenceAssign, xorAssign, clone,
        __iter__, iter */
 }
 ```

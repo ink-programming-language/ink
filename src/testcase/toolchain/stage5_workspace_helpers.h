@@ -233,7 +233,7 @@ namespace ink::toolchain::workspace::test
         {
             return Snaps;
         }
-        Snaps.Task = CheckStdPkg("std.task", repoStdPath("task"), {PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true}, PackageSourceFile{.PhysicalPath = repoStdPath("task/sync.ink"), .CanonicalModulePath = "std.task.sync", .IsDirectoryMod = false}, PackageSourceFile{.PhysicalPath = repoStdPath("task/channel.ink"), .CanonicalModulePath = "std.task.channel", .IsDirectoryMod = false}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap}, {"std.builtin", "std.core", "std.atomic", "std.platform", "std.collections", "std.memory", "std.time", "std.concurrency"});
+        Snaps.Task = CheckStdPkg("std.task", repoStdPath("task"), {PackageSourceFile{.PhysicalPath = repoStdPath("task/mod.ink"), .CanonicalModulePath = "std.task", .IsDirectoryMod = true}, PackageSourceFile{.PhysicalPath = repoStdPath("task/sync.ink"), .CanonicalModulePath = "std.task.sync", .IsDirectoryMod = false}, PackageSourceFile{.PhysicalPath = repoStdPath("task/channel.ink"), .CanonicalModulePath = "std.task.channel", .IsDirectoryMod = false}}, {Snaps.Builtin, Snaps.Core, AtomicSnap, PlatformSnap, DebugSnap, HashSnap, AlgoSnap, CollectionsSnap, MemorySnap, UnicodeSnap, FmtSnap, IoSnap, TimeSnap, ConcurrencySnap}, {"std.builtin", "std.core", "std.atomic", "std.platform", "std.collections", "std.memory", "std.io", "std.time", "std.concurrency"});
         if (!Snaps.Task)
         {
             return Snaps;

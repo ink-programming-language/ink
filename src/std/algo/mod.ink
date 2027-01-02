@@ -126,6 +126,36 @@ public func maxElement(s: slice[T]) -> optional[usize] {
     return optional[usize](best);
 }
 
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func minElementBy(s: slice[T], cmp: func(&const T, &const T) -> Ordering) -> optional[usize] {
+    const n = s.len();
+    if (n == 0) {
+        return optional[usize]();
+    }
+    var best: usize = 0;
+    for (var i: usize = 1; i < n; i += 1) {
+        if (cmp(s.getUnchecked(i), s.getUnchecked(best)) == Ordering.Less) {
+            best = i;
+        }
+    }
+    return optional[usize](best);
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func maxElementBy(s: slice[T], cmp: func(&const T, &const T) -> Ordering) -> optional[usize] {
+    const n = s.len();
+    if (n == 0) {
+        return optional[usize]();
+    }
+    var best: usize = 0;
+    for (var i: usize = 1; i < n; i += 1) {
+        if (cmp(s.getUnchecked(best), s.getUnchecked(i)) == Ordering.Less) {
+            best = i;
+        }
+    }
+    return optional[usize](best);
+}
+
 // ============================================================================
 // Binary search bounds (aligned with slice.binarySearch -> Result[usize, usize])
 // ============================================================================
@@ -161,22 +191,51 @@ public func upperBound(s: slice[T], value: &const T) -> usize {
 }
 
 template[T: type] where (hasLt(T))
-public func binarySearch(s: slice[T], value: &const T) -> Result[usize, usize] {
-    const idx = lowerBound[T](s, value);
-    const n = s.len();
-    if (idx < n && !(value < s.getUnchecked(idx))) {
-        comptime if (hasEq(T)) ${
-            var scan = idx;
-            while (scan < n && !(value < s.getUnchecked(scan))) {
-                if (s.getUnchecked(scan) == value) {
-                    return Result[usize, usize].ok(scan);
-                }
-                scan += 1;
-            }
-            return Result[usize, usize].err(idx);
-        } else ${
-            return Result[usize, usize].ok(idx);
+public func equalRange(s: slice[T], value: &const T) -> tuple[usize, usize] {
+    return (lowerBound[T](s, value), upperBound[T](s, value));
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func lowerBoundBy(s: slice[T], probe: func(&const T) -> Ordering) -> usize {
+    var lo: usize = 0;
+    var hi = s.len();
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        if (probe(s.getUnchecked(mid)) == Ordering.Less) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
+    }
+    return lo;
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func upperBoundBy(s: slice[T], probe: func(&const T) -> Ordering) -> usize {
+    var lo: usize = 0;
+    var hi = s.len();
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        if (probe(s.getUnchecked(mid)) == Ordering.Greater) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+template[T: type] where (hasLt(T))
+public func binarySearch(s: slice[T], value: &const T) -> Result[usize, usize] {
+    const n = s.len();
+    comptime if (T == f32 || T == f64) ${
+        if (value != value) {
+            return Result[usize, usize].err(n);
+        }
+    }
+    const idx = lowerBound[T](s, value);
+    if (idx < n && !(value < s.getUnchecked(idx))) {
+        return Result[usize, usize].ok(idx);
     }
     return Result[usize, usize].err(idx);
 }
@@ -199,9 +258,89 @@ public func binarySearchBy(s: slice[T], probe: func(&const T) -> Ordering) -> Re
     return Result[usize, usize].err(lo);
 }
 
+template[T: type, K: type] where (hasLt(K) && !typeInfo(T).isComptimeOnly && !typeInfo(K).isComptimeOnly)
+public func binarySearchByKey(s: slice[T], target: &const K, keyFn: func(&const T) -> K) -> Result[usize, usize] {
+    var lo: usize = 0;
+    var hi = s.len();
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        const k = keyFn(s.getUnchecked(mid));
+        if (k < target) {
+            lo = mid + 1;
+        } elif (target < k) {
+            hi = mid;
+        } else {
+            return Result[usize, usize].ok(mid);
+        }
+    }
+    return Result[usize, usize].err(lo);
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func partitionPoint(s: slice[T], pred: func(&const T) -> bool) -> usize {
+    var lo: usize = 0;
+    var hi = s.len();
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        if (pred(s.getUnchecked(mid))) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+template[T: type] where (!typeInfo(T).isComptimeOnly)
+public func isPartitioned(s: slice[T], pred: func(&const T) -> bool) -> bool {
+    var seenFalse = false;
+    const n = s.len();
+    for (var i: usize = 0; i < n; i += 1) {
+        if (pred(s.getUnchecked(i))) {
+            if (seenFalse) {
+                return false;
+            }
+        } else {
+            seenFalse = true;
+        }
+    }
+    return true;
+}
+
 // ============================================================================
-// Mutation algorithms: reverse, rotate, partition, 3-way nthElement
+// Mutation algorithms: reverse, rotate, partition, unique, 3-way nthElement
 // ============================================================================
+
+template[T: type] where (isMovable(T))
+#[allow(manual_move)]
+#[inline("always")]
+private func moveElem(src: *T, dst: *T) -> void {
+    var val = move(*src);
+    _ = new[dst] T(move(val));
+}
+
+template[T: type] where (isMovable(T))
+#[allow(manual_move)]
+#[inline("always")]
+private func takeElem(src: *T) -> T {
+    return move(*src);
+}
+
+template[T: type] where (isMovable(T))
+#[allow(manual_move)]
+#[inline("always")]
+private func swapElems(a: *T, b: *T) -> void {
+    if (a == b) {
+        return;
+    }
+    comptime if (isMoveAssignable(T)) ${
+        swap(*a, *b);
+    } else ${
+        var tmp = takeElem[T](a);
+        moveElem[T](b, a);
+        _ = new[b] T(move(tmp));
+    }
+}
 
 template[T: type] where (isMovable(T))
 public func reverse(s: mut_slice[T]) -> void {
@@ -209,10 +348,11 @@ public func reverse(s: mut_slice[T]) -> void {
     if (n <= 1) {
         return;
     }
+    const base = s.asMutPtr();
     var lo: usize = 0;
     var hi: usize = n - 1;
     while (lo < hi) {
-        swap(s.getUnchecked(lo), s.getUnchecked(hi));
+        swapElems[T](base.add(cast[isize](lo)), base.add(cast[isize](hi)));
         lo += 1;
         hi -= 1;
     }
@@ -249,11 +389,32 @@ public func rotateRight(s: mut_slice[T], k: usize) -> void {
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 public func partition(s: mut_slice[T], pred: func(&const T) -> bool) -> usize {
     const n = s.len();
+    const base = s.asMutPtr();
     var w: usize = 0;
     for (var i: usize = 0; i < n; i += 1) {
         if (pred(s.getUnchecked(i))) {
             if (i != w) {
-                swap(s.getUnchecked(i), s.getUnchecked(w));
+                swapElems[T](base.add(cast[isize](i)), base.add(cast[isize](w)));
+            }
+            w += 1;
+        }
+    }
+    return w;
+}
+
+// Moves consecutive duplicate elements to the tail and returns the length of the unique prefix.
+template[T: type] where (isMovable(T) && hasEq(T))
+public func unique(s: mut_slice[T]) -> usize {
+    const n = s.len();
+    if (n <= 1) {
+        return n;
+    }
+    const base = s.asMutPtr();
+    var w: usize = 1;
+    for (var r: usize = 1; r < n; r += 1) {
+        if (!(s.getUnchecked(r) == s.getUnchecked(w - 1))) {
+            if (w != r) {
+                swapElems[T](base.add(cast[isize](r)), base.add(cast[isize](w)));
             }
             w += 1;
         }
@@ -268,25 +429,26 @@ public func partition(s: mut_slice[T], pred: func(&const T) -> bool) -> usize {
 //   s[gtStart..hi)  > pivot
 template[T: type, C: type] where (isMovable(T))
 private func partition3Way(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C) -> tuple[usize, usize] {
+    const base = s.asMutPtr();
     const mid = lo + ((hi - lo) >> 1);
     const last = hi - 1;
-    if (cmp.isLess(s.getUnchecked(mid), s.getUnchecked(lo))) { swap(s.getUnchecked(mid), s.getUnchecked(lo)); }
-    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(lo))) { swap(s.getUnchecked(last), s.getUnchecked(lo)); }
-    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(mid))) { swap(s.getUnchecked(last), s.getUnchecked(mid)); }
+    if (cmp.isLess(s.getUnchecked(mid), s.getUnchecked(lo))) { swapElems[T](base.add(cast[isize](mid)), base.add(cast[isize](lo))); }
+    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(lo))) { swapElems[T](base.add(cast[isize](last)), base.add(cast[isize](lo))); }
+    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(mid))) { swapElems[T](base.add(cast[isize](last)), base.add(cast[isize](mid))); }
     // Pivot now sits at `mid`; move it to `lo` as the reference equal element.
-    swap(s.getUnchecked(lo), s.getUnchecked(mid));
+    swapElems[T](base.add(cast[isize](lo)), base.add(cast[isize](mid)));
     var lt = lo;
     var i = lo + 1;
     var gt = hi;
     while (i < gt) {
         const ord = cmp.compare(s.getUnchecked(i), s.getUnchecked(lt));
         if (ord == Ordering.Less) {
-            swap(s.getUnchecked(lt), s.getUnchecked(i));
+            swapElems[T](base.add(cast[isize](lt)), base.add(cast[isize](i)));
             lt += 1;
             i += 1;
         } elif (ord == Ordering.Greater) {
             gt -= 1;
-            swap(s.getUnchecked(i), s.getUnchecked(gt));
+            swapElems[T](base.add(cast[isize](i)), base.add(cast[isize](gt)));
         } else {
             i += 1;
         }
@@ -294,33 +456,18 @@ private func partition3Way(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C)
     return (lt, gt);
 }
 
-template[T: type] where (isMovable(T))
-#[allow(manual_move)]
-#[inline("always")]
-private func moveElem(src: *T, dst: *T) -> void {
-    var val = move(*src);
-    _ = new[dst] T(move(val));
-}
-
-template[T: type] where (isMovable(T))
-#[allow(manual_move)]
-#[inline("always")]
-private func takeElem(src: *T) -> T {
-    return move(*src);
-}
-
 // 2-way Hoare partition with median-of-3 pivot (pdqsort-style: 1 comparison per step).
 // Returns (pivotPos, alreadyPartitioned).
 template[T: type, C: type] where (isMovable(T))
 private func partition2Way(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C) -> tuple[usize, bool] {
+    const base = s.asMutPtr();
     const mid = lo + ((hi - lo) >> 1);
     const last = hi - 1;
-    if (cmp.isLess(s.getUnchecked(mid), s.getUnchecked(lo))) { swap(s.getUnchecked(mid), s.getUnchecked(lo)); }
-    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(lo))) { swap(s.getUnchecked(last), s.getUnchecked(lo)); }
-    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(mid))) { swap(s.getUnchecked(last), s.getUnchecked(mid)); }
-    swap(s.getUnchecked(lo), s.getUnchecked(mid));
+    if (cmp.isLess(s.getUnchecked(mid), s.getUnchecked(lo))) { swapElems[T](base.add(cast[isize](mid)), base.add(cast[isize](lo))); }
+    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(lo))) { swapElems[T](base.add(cast[isize](last)), base.add(cast[isize](lo))); }
+    if (cmp.isLess(s.getUnchecked(last), s.getUnchecked(mid))) { swapElems[T](base.add(cast[isize](last)), base.add(cast[isize](mid))); }
+    swapElems[T](base.add(cast[isize](lo)), base.add(cast[isize](mid)));
 
-    const base = s.asMutPtr();
     var pivot = takeElem[T](base.add(cast[isize](lo)));
     var i = lo + 1;
     var j = hi;
@@ -333,7 +480,7 @@ private func partition2Way(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C)
     const alreadyPartitioned = i >= j;
     while (i < j) {
         j -= 1;
-        swap(s.getUnchecked(i), s.getUnchecked(j));
+        swapElems[T](base.add(cast[isize](i)), base.add(cast[isize](j)));
         i += 1;
         while (i < j && cmp.isLess(s.getUnchecked(i), pivot)) {
             i += 1;
@@ -474,10 +621,11 @@ private func heapSortRange(s: mut_slice[T], lo: usize, hi: usize, cmp: &const C)
         i -= 1;
         siftDownRange[T, C](s, lo, lo + i, hi, cmp);
     }
+    const base = s.asMutPtr();
     var end = hi;
     while (end > lo + 1) {
         end -= 1;
-        swap(s.getUnchecked(lo), s.getUnchecked(end));
+        swapElems[T](base.add(cast[isize](lo)), base.add(cast[isize](end)));
         siftDownRange[T, C](s, lo, lo, end, cmp);
     }
 }
@@ -504,17 +652,41 @@ private func introSortLoop(s: mut_slice[T], lo: usize, hi: usize, depthLimit: u3
         // Detect highly unbalanced split (e.g. many equal keys or adversarial pivot).
         if (leftLen < (total >> 3) || rightLen < (total >> 3)) {
             depth -= 1;
-            const (lt, gt) = partition3Way[T, C](s, left, right, cmp);
-            if (lt - left < right - gt) {
-                if (lt - left > 1) {
-                    introSortLoop[T, C](s, left, lt, depth, cmp);
+            // Recurse on the smaller half and 3-way partition only the larger half to avoid discarding partition2Way work.
+            if (leftLen < rightLen) {
+                if (leftLen > 1) {
+                    introSortLoop[T, C](s, left, pivotPos, depth, cmp);
                 }
-                left = gt;
+                const (lt, gt) = partition3Way[T, C](s, pivotPos + 1, right, cmp);
+                if (lt - (pivotPos + 1) < right - gt) {
+                    if (lt - (pivotPos + 1) > 1) {
+                        introSortLoop[T, C](s, pivotPos + 1, lt, depth, cmp);
+                    }
+                    left = gt;
+                } else {
+                    if (right - gt > 1) {
+                        introSortLoop[T, C](s, gt, right, depth, cmp);
+                    }
+                    left = pivotPos + 1;
+                    right = lt;
+                }
             } else {
-                if (right - gt > 1) {
-                    introSortLoop[T, C](s, gt, right, depth, cmp);
+                if (rightLen > 1) {
+                    introSortLoop[T, C](s, pivotPos + 1, right, depth, cmp);
                 }
-                right = lt;
+                const (lt, gt) = partition3Way[T, C](s, left, pivotPos, cmp);
+                if (lt - left < pivotPos - gt) {
+                    if (lt - left > 1) {
+                        introSortLoop[T, C](s, left, lt, depth, cmp);
+                    }
+                    left = gt;
+                    right = pivotPos;
+                } else {
+                    if (pivotPos - gt > 1) {
+                        introSortLoop[T, C](s, gt, pivotPos, depth, cmp);
+                    }
+                    right = lt;
+                }
             }
             continue;
         }
@@ -646,4 +818,26 @@ public func stableSortBy(s: mut_slice[T], cmp: func(&const T, &const T) -> Order
     const scratch = allocBuffer[T](n >> 1);
     mergeSortRange[T, FnComparator[T]](s, 0, n, scratch.asMutPtr(), adapter);
     freeBuffer[T](scratch);
+}
+
+template[T: type, K: type] where (isMovable(T) && hasLt(K) && !typeInfo(T).isComptimeOnly && !typeInfo(K).isComptimeOnly)
+public func sortByKey(s: mut_slice[T], keyFn: func(&const T) -> K) -> void {
+    sortBy[T](s, lambda[keyFn = move(keyFn)](a: &const T, b: &const T) -> Ordering {
+        const ka = keyFn(a);
+        const kb = keyFn(b);
+        if (ka < kb) { return Ordering.Less; }
+        if (kb < ka) { return Ordering.Greater; }
+        return Ordering.Equal;
+    });
+}
+
+template[T: type, K: type] where (isMovable(T) && hasLt(K) && !typeInfo(T).isComptimeOnly && !typeInfo(K).isComptimeOnly)
+public func stableSortByKey(s: mut_slice[T], keyFn: func(&const T) -> K) -> void {
+    stableSortBy[T](s, lambda[keyFn = move(keyFn)](a: &const T, b: &const T) -> Ordering {
+        const ka = keyFn(a);
+        const kb = keyFn(b);
+        if (ka < kb) { return Ordering.Less; }
+        if (kb < ka) { return Ordering.Greater; }
+        return Ordering.Equal;
+    });
 }

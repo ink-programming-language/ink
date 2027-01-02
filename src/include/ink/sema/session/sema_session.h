@@ -96,6 +96,7 @@ namespace ink::sema
             std::optional<std::string> SingleFileRootSource;
             std::unordered_map<std::string, std::string> PackageResourceRoots;
             BootstrapMode Mode = BootstrapMode::Normal;
+            core::BuildMode CurrentBuildMode = core::BuildMode::Debug;
             std::optional<std::string> AuthorizedStdPackage;
             PackageFilePermission ComptimeFileRequest;
             std::unordered_map<std::string, PackageFilePermission> PackageFileAccess;

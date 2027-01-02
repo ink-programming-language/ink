@@ -1,4 +1,4 @@
-from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, findInvalidUtf8Byte, formatSignedDecimalBytes, formatUnsignedDecimalBytes, isUtf8Boundary, nextUnicodeScalarCode, utf8MaximalSubpartLen, utf8ScalarByteLen;
+from std.core.util import StringMaxLen, decodeUtf8Scalar, encodeUtf8Scalar, findInvalidUtf8Byte, formatSignedDecimalBytes, formatUnsignedDecimalBytes, isUtf8Boundary, nextUnicodeScalarCode, utf8MaximalSubpartLen, utf8ScalarByteLen;
 
 // ============================================================================
 // Private compiler intrinsics bound during BuildingCore (arch-sema-core-items)
@@ -75,6 +75,15 @@ public func isComptime() -> bool {
 #[abi("C"), linkImport("__ink_trap"), noreturn]
 private func rtCoreTrap(code: u32) -> void;
 
+#[abi("C"), linkImport("__ink_panic"), noreturn]
+private func rtCorePanic(msgPtr: *const u8, msgLen: usize, filePtr: *const u8, fileLen: usize, line: u32) -> void;
+
+#[noreturn]
+private func corePanic(msg: &const string) -> void {
+    const b = msg.bytes();
+    rtCorePanic(b.asPtr(), b.len(), nullptr, 0, 0);
+}
+
 #[abi("C"), linkImport("__ink_mem_copy")]
 private func rtCoreMemCopy(dst: *u8, src: *const u8, len: usize) -> void;
 
@@ -134,7 +143,7 @@ public comptime func alignOf() -> usize {
     return typeInfo(T).align.value();
 }
 
-template[T: type]
+template[T: type] where (isUnmanaged(T))
 public func copyNonOverlapping(dst: *T, src: *const T, count: usize) -> void {
     if (count == 0) {
         return;
@@ -144,19 +153,23 @@ public func copyNonOverlapping(dst: *T, src: *const T, count: usize) -> void {
         return;
     }
     if (__ink_is_comptime()) {
-        for (var i: usize = 0; i < count; i += 1) {
-            _ = new[dst.add(cast[isize](i))] T(*src.add(cast[isize](i)));
+        comptime if (isCopyConstructible(T)) ${
+            for (var i: usize = 0; i < count; i += 1) {
+                _ = new[dst.add(cast[isize](i))] T(*src.add(cast[isize](i)));
+            }
+            return;
+        } else ${
+            trapContractAssertion();
         }
-        return;
     }
     const bytesOpt = count.checkedMul(elemSize);
-    if (!bytesOpt.hasValue()) {
+    if (!bytesOpt.hasValue() || bytesOpt.value() > cast[usize](isize.MAX)) {
         trapCapacityOverflow();
     }
     rtCoreMemCopy(ptrCast[*u8](dst), ptrCast[*const u8](src), bytesOpt.value());
 }
 
-template[T: type]
+template[T: type] where (isUnmanaged(T))
 public func copyOverlapping(dst: *T, src: *const T, count: usize) -> void {
     if (count == 0) {
         return;
@@ -166,21 +179,23 @@ public func copyOverlapping(dst: *T, src: *const T, count: usize) -> void {
         return;
     }
     if (__ink_is_comptime()) {
-        if (ptrAddr(dst) <= ptrAddr(src)) {
+        comptime if (isCopyConstructible(T)) ${
+            const tmp = allocBuffer[T](count);
+            const tmpBase = tmp.asMutPtr();
             for (var i: usize = 0; i < count; i += 1) {
-                _ = new[dst.add(cast[isize](i))] T(*src.add(cast[isize](i)));
+                _ = new[tmpBase.add(cast[isize](i))] T(*src.add(cast[isize](i)));
             }
-        } else {
-            var i = count;
-            while (i > 0) {
-                i -= 1;
-                _ = new[dst.add(cast[isize](i))] T(*src.add(cast[isize](i)));
+            for (var i: usize = 0; i < count; i += 1) {
+                _ = new[dst.add(cast[isize](i))] T(*tmpBase.add(cast[isize](i)));
             }
+            freeBuffer[T](tmp);
+            return;
+        } else ${
+            trapContractAssertion();
         }
-        return;
     }
     const bytesOpt = count.checkedMul(elemSize);
-    if (!bytesOpt.hasValue()) {
+    if (!bytesOpt.hasValue() || bytesOpt.value() > cast[usize](isize.MAX)) {
         trapCapacityOverflow();
     }
     rtCoreMemMove(ptrCast[*u8](dst), ptrCast[*const u8](src), bytesOpt.value());
@@ -224,6 +239,20 @@ public enum Ordering {
     case Less = -1, Equal = 0, Greater = 1;
 }
 
+extend Ordering {
+    public func reverse(&const self) -> Ordering {
+        switch (self) {
+            case Ordering.Less: { return Ordering.Greater; }
+            case Ordering.Equal: { return Ordering.Equal; }
+            case Ordering.Greater: { return Ordering.Less; }
+        }
+    }
+
+    public func isLt(&const self) -> bool { return self == Ordering.Less; }
+    public func isEq(&const self) -> bool { return self == Ordering.Equal; }
+    public func isGt(&const self) -> bool { return self == Ordering.Greater; }
+}
+
 template[T: type] where (hasLt(T))
 public func min(a: T, b: T) -> T {
     if (b < a) {
@@ -242,6 +271,7 @@ public func max(a: T, b: T) -> T {
 
 template[T: type] where (hasLt(T))
 public func clamp(v: T, lo: T, hi: T) -> T {
+    coreAssert(!(hi < lo));
     if (v < lo) {
         return move(lo);
     }
@@ -251,12 +281,25 @@ public func clamp(v: T, lo: T, hi: T) -> T {
     return move(v);
 }
 
+public interface TextSink {
+    func writeBytes(&self, bytes: slice[u8]) -> void;
+    func writeStr(&self, s: &const string) -> void;
+}
+
+public interface Display {
+    func formatTo(&const self, out: &TextSink) -> void;
+}
+
+public interface Debug {
+    func debugTo(&const self, out: &TextSink) -> void;
+}
+
 public interface Error {
     func message(&const self) -> string;
     func code(&const self) -> i32;
 }
 
-public struct SimpleError : Error {
+public struct SimpleError : Error, Display, Debug {
     public var msg: string;
     public var errCode: i32;
 
@@ -273,12 +316,24 @@ public struct SimpleError : Error {
         return self.errCode;
     }
 
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.msg);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("SimpleError(code=");
+        out.writeStr(self.errCode.toString());
+        out.writeStr(", msg=\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
+    }
+
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.errCode == other.errCode && self.msg == other.msg;
     }
 }
 
-public struct Utf8Error : Error {
+public struct Utf8Error : Error, Display, Debug {
     public const validUpTo: usize;
 
     public func __construct__(&self, validUpTo: usize) -> void {
@@ -291,6 +346,16 @@ public struct Utf8Error : Error {
 
     public func code(&const self) -> i32 {
         return 1;
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Utf8Error(validUpTo=");
+        out.writeStr(self.validUpTo.toString());
+        out.writeStr(")");
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
@@ -306,19 +371,6 @@ public interface Hasher {
 
 public interface Hashable {
     func hash(&const self, hasher: &Hasher) -> void;
-}
-
-public interface TextSink {
-    func writeBytes(&self, bytes: slice[u8]) -> void;
-    func writeStr(&self, s: &const string) -> void;
-}
-
-public interface Display {
-    func formatTo(&const self, out: &TextSink) -> void;
-}
-
-public interface Debug {
-    func debugTo(&const self, out: &TextSink) -> void;
 }
 
 template[T: type]
@@ -453,25 +505,53 @@ public struct ManuallyDrop {
     }
 }
 
-template[T: type] where (isUnmanaged(T))
-public func zeroed() -> T {
-    comptime const info = typeInfo(T);
-    comptime if (info.kind == TypeKind.Enum) ${
-        comptime var hasZeroDisc = false;
-        comptime for (var i: usize = 0; i < info.variants.len(); i += 1) {
-            comptime const v = info.variants[i];
-            comptime if ((v.discriminant.isSigned && v.discriminant.signedVal == 0) || (!v.discriminant.isSigned && v.discriminant.unsignedVal == 0)) {
+private comptime func validateZeroable(T: type) -> void {
+    const info = typeInfo(T);
+    if (T == RuntimeTypeInfo || T == RuntimeFieldInfo || T == RuntimeMethodInfo || T == RuntimeVariantInfo || T == RuntimeTagInfo) {
+        compileError("zeroed() cannot construct a non-null runtime reflection handle");
+    }
+    if (info.kind == TypeKind.Ref || info.kind == TypeKind.ConstRef || info.kind == TypeKind.Interface || info.kind == TypeKind.Void || info.kind == TypeKind.Opaque || info.kind == TypeKind.MetaType || info.kind == TypeKind.Code) {
+        compileError("zeroed() cannot construct a reference, interface, or non-value type");
+    }
+    if (info.kind == TypeKind.Enum) {
+        var hasZeroDisc = false;
+        for (var i: usize = 0; i < info.variants.len(); i += 1) {
+            const v = info.variants[i];
+            if ((v.discriminant.isSigned && v.discriminant.signedVal == 0) || (!v.discriminant.isSigned && v.discriminant.unsignedVal == 0)) {
                 hasZeroDisc = true;
             }
         }
-        comptime if (!hasZeroDisc) ${
+        if (!hasZeroDisc) {
             compileError("zeroed() cannot construct an enum type without a 0 discriminant");
         }
+        return;
+    }
+    if (info.kind == TypeKind.Array) {
+        validateZeroable(info.elemType.value());
+        return;
+    }
+    if (info.kind == TypeKind.Tuple) {
+        for (var i: usize = 0; i < info.tupleElems.len(); i += 1) {
+            validateZeroable(info.tupleElems[i]);
+        }
+        return;
+    }
+    if (info.kind == TypeKind.Struct || info.kind == TypeKind.Class) {
+        for (var i: usize = 0; i < info.fields.len(); i += 1) {
+            validateZeroable(info.fields[i].fieldType);
+        }
+    }
+}
+
+template[T: type] where (isUnmanaged(T))
+public func zeroed() -> T {
+    comptime {
+        validateZeroable(T);
     }
     var slot = MaybeUninit[T].uninit();
-    comptime const elemSize: usize = info.size.value();
+    comptime const elemSize: usize = typeInfo(T).size.value();
     if (elemSize > 0) {
-        rtCoreMemSet(ptrCast[*u8](slot.asMutPtr()), 0, elemSize);
+        writeBytes(ptrCast[*u8](slot.asMutPtr()), 0, elemSize);
     }
     return move(slot).assumeInit();
 }
@@ -505,15 +585,32 @@ public struct Cell {
         }
     }
 
+    #[allow(manual_move)]
     public func set(&const self, value: T) -> void {
-        var next = move(value);
-        swap(self.value, next);
+        comptime if (isMoveAssignable(T)) ${
+            var next = move(value);
+            swap(self.value, next);
+        } else ${
+            const p = std.builtin.addrOf(self.value);
+            comptime if (!isUnmanaged(T)) ${
+                p->__deinit__();
+            }
+            _ = new[p] T(move(value));
+        }
     }
 
+    #[allow(manual_move)]
     public func replace(&const self, value: T) -> T {
-        var old = move(value);
-        swap(self.value, old);
-        return old;
+        comptime if (isMoveAssignable(T)) ${
+            var old = move(value);
+            swap(self.value, old);
+            return old;
+        } else ${
+            const p = std.builtin.addrOf(self.value);
+            var old = move(*p);
+            _ = new[p] T(move(value));
+            return move(old);
+        }
     }
 
     public func getMut(&self) -> &T {
@@ -522,6 +619,19 @@ public struct Cell {
 
     public func asPtr(&const self) -> *T {
         return std.builtin.addrOf(self.value);
+    }
+
+    public func swap(&const self, other: &const Self) -> void {
+        if (std.builtin.addrOf(self) == std.builtin.addrOf(other)) {
+            return;
+        }
+        swap(self.value, other.value);
+    }
+
+    comptime if (isCopyConstructible(T) && !typeInfo(T).isComptimeOnly) ${
+        public func update(&const self, f: func(T) -> T) -> void {
+            self.set(f(self.get()));
+        }
     }
 
     public func intoInner(self) -> T {
@@ -597,10 +707,23 @@ public struct Result {
             }
             return optional[T]();
         }
+
+        public func intoOk(self) -> T {
+            var owned = move(self);
+            return owned.take();
+        }
+
+        public func expect(self, msg: &const string) -> T {
+            var owned = move(self);
+            if (owned.state != 1) {
+                corePanic(msg);
+            }
+            return owned.take();
+        }
     }
 
     comptime if (isCopyConstructible(T)) ${
-        public func copiedOr(&const self, fallback: T) -> T {
+        public func copiedOr(&const self, fallback: &const T) -> T {
             if (self.state == 1) {
                 return self.storage.okVal;
             }
@@ -640,6 +763,56 @@ public struct Result {
                 return optional[E](owned.takeError());
             }
             return optional[E]();
+        }
+
+        public func intoErr(self) -> E {
+            var owned = move(self);
+            return owned.takeError();
+        }
+
+        public func expectErr(self, msg: &const string) -> E {
+            var owned = move(self);
+            if (owned.state != 2) {
+                corePanic(msg);
+            }
+            return owned.takeError();
+        }
+    }
+
+    comptime if (isMovable(T) && isMovable(E)) ${
+        public func or(self, fallback: Self) -> Self {
+            if (self.state == 1) {
+                return move(self);
+            }
+            return move(fallback);
+        }
+
+        comptime if (!typeInfo(T).isComptimeOnly && !typeInfo(E).isComptimeOnly) ${
+            public func inspect(self, f: func(&const T) -> void) -> Self {
+                if (self.state == 1) {
+                    f(self.storage.okVal);
+                }
+                return move(self);
+            }
+
+            public func inspectErr(self, f: func(&const E) -> void) -> Self {
+                if (self.state == 2) {
+                    f(self.storage.errVal);
+                }
+                return move(self);
+            }
+        }
+    }
+
+    comptime if (hasEq(T)) ${
+        public func contains(&const self, target: &const T) -> bool {
+            return self.state == 1 && self.storage.okVal == target;
+        }
+    }
+
+    comptime if (hasEq(E)) ${
+        public func containsErr(&const self, target: &const E) -> bool {
+            return self.state == 2 && self.storage.errVal == target;
         }
     }
 
@@ -748,6 +921,33 @@ public struct Result {
         return Result[T, F].err(f(owned.takeError()));
     }
 
+    template[F: type] where (isMovable(T) && isMovable(E) && isMovable(F) && !typeInfo(T).isComptimeOnly && !typeInfo(E).isComptimeOnly && !typeInfo(F).isComptimeOnly)
+    public func orElse(self, f: func(E) -> Result[T, F]) -> Result[T, F] {
+        var owned = move(self);
+        if (owned.state == 1) {
+            return Result[T, F].ok(owned.take());
+        }
+        return f(owned.takeError());
+    }
+
+    template[U: type] where (isMovable(T) && isMovable(U) && !typeInfo(T).isComptimeOnly && !typeInfo(U).isComptimeOnly)
+    public func mapOr(self, fallback: U, f: func(T) -> U) -> U {
+        var owned = move(self);
+        if (owned.state == 1) {
+            return f(owned.take());
+        }
+        return move(fallback);
+    }
+
+    template[U: type] where (isMovable(T) && isMovable(E) && isMovable(U) && !typeInfo(T).isComptimeOnly && !typeInfo(E).isComptimeOnly && !typeInfo(U).isComptimeOnly)
+    public func mapOrElse(self, fallbackFn: func(E) -> U, f: func(T) -> U) -> U {
+        var owned = move(self);
+        if (owned.state == 1) {
+            return f(owned.take());
+        }
+        return fallbackFn(owned.takeError());
+    }
+
     comptime if (!(isUnmanaged(ResultStorage[T, E]) && isCopyAssignable(T) && isCopyAssignable(E) && isMoveAssignable(T) && isMoveAssignable(E))) ${
         comptime if (isCopyConstructible(T) && isCopyConstructible(E)) ${
             public func __copy__(&const self) -> Self {
@@ -838,6 +1038,20 @@ public struct Result {
 
 template[T: type] where (!typeInfo(T).isComptimeOnly)
 extend optional[T] {
+    public func expect(&const self, msg: &const string) -> &const T {
+        if (!self.hasValue()) {
+            corePanic(msg);
+        }
+        return self.value();
+    }
+
+    public func expectMut(&self, msg: &const string) -> &T {
+        if (!self.hasValue()) {
+            corePanic(msg);
+        }
+        return self.valueMut();
+    }
+
     comptime if (isMovable(T)) ${
         public func valueOrElse(self, f: func() -> T) -> T {
             var owned = move(self);
@@ -845,6 +1059,73 @@ extend optional[T] {
                 return owned.take();
             }
             return f();
+        }
+
+        public func orElse(self, f: func() -> optional[T]) -> optional[T] {
+            if (self.hasValue()) {
+                return move(self);
+            }
+            return f();
+        }
+
+        public func getOrInsertWith(&self, f: func() -> T) -> &T {
+            if (!self.hasValue()) {
+                return self.insert(f());
+            }
+            return self.valueMut();
+        }
+
+        public func inspect(self, f: func(&const T) -> void) -> Self {
+            if (self.hasValue()) {
+                f(self.value());
+            }
+            return move(self);
+        }
+
+        template[E: type] where (isMovable(E) && !typeInfo(E).isComptimeOnly)
+        public func okOr(self, err: E) -> Result[T, E] {
+            var owned = move(self);
+            if (owned.hasValue()) {
+                return Result[T, E].ok(owned.take());
+            }
+            return Result[T, E].err(move(err));
+        }
+
+        template[E: type] where (isMovable(E) && !typeInfo(E).isComptimeOnly)
+        public func okOrElse(self, errFn: func() -> E) -> Result[T, E] {
+            var owned = move(self);
+            if (owned.hasValue()) {
+                return Result[T, E].ok(owned.take());
+            }
+            return Result[T, E].err(errFn());
+        }
+
+        template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+        public func zip(self, other: optional[U]) -> optional[tuple[T, U]] {
+            var lhs = move(self);
+            var rhs = move(other);
+            if (lhs.hasValue() && rhs.hasValue()) {
+                return optional[tuple[T, U]]((lhs.take(), rhs.take()));
+            }
+            return optional[tuple[T, U]]();
+        }
+
+        template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+        public func mapOwned(self, f: func(T) -> U) -> optional[U] {
+            var owned = move(self);
+            if (owned.hasValue()) {
+                return optional[U](f(owned.take()));
+            }
+            return optional[U]();
+        }
+
+        template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+        public func andThenOwned(self, f: func(T) -> optional[U]) -> optional[U] {
+            var owned = move(self);
+            if (owned.hasValue()) {
+                return f(owned.take());
+            }
+            return optional[U]();
         }
     }
 
@@ -854,6 +1135,22 @@ extend optional[T] {
             return optional[U](f(self.value()));
         }
         return optional[U]();
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func mapOr(&const self, fallback: U, f: func(&const T) -> U) -> U {
+        if (self.hasValue()) {
+            return f(self.value());
+        }
+        return move(fallback);
+    }
+
+    template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
+    public func mapOrElse(&const self, fallbackFn: func() -> U, f: func(&const T) -> U) -> U {
+        if (self.hasValue()) {
+            return f(self.value());
+        }
+        return fallbackFn();
     }
 
     template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
@@ -974,6 +1271,53 @@ comptime for (T in (i8, i16, i32, i64, isize)) ${
         }
 
         #[inline("always")]
+        public func checkedRem(&const self, rhs: T) -> optional[T] {
+            if (rhs == 0 || (self == T.MIN && rhs == -1)) {
+                return optional[T]();
+            }
+            return optional[T](self % rhs);
+        }
+
+        #[inline("always")]
+        public func checkedNeg(&const self) -> optional[T] {
+            if (self == T.MIN) {
+                return optional[T]();
+            }
+            return optional[T](-self);
+        }
+
+        #[inline("always")]
+        public func checkedShl(&const self, rhs: u32) -> optional[T] {
+            if (rhs >= T.BITS) {
+                return optional[T]();
+            }
+            return optional[T](self << rhs);
+        }
+
+        #[inline("always")]
+        public func checkedShr(&const self, rhs: u32) -> optional[T] {
+            if (rhs >= T.BITS) {
+                return optional[T]();
+            }
+            return optional[T](self >> rhs);
+        }
+
+        #[inline("always")]
+        public func overflowingAdd(&const self, rhs: T) -> tuple[T, bool] {
+            return __ink_overflow_add[T](self, rhs);
+        }
+
+        #[inline("always")]
+        public func overflowingSub(&const self, rhs: T) -> tuple[T, bool] {
+            return __ink_overflow_sub[T](self, rhs);
+        }
+
+        #[inline("always")]
+        public func overflowingMul(&const self, rhs: T) -> tuple[T, bool] {
+            return __ink_overflow_mul[T](self, rhs);
+        }
+
+        #[inline("always")]
         public func saturatingAdd(&const self, rhs: T) -> T {
             const (res, overflow) = __ink_overflow_add[T](self, rhs);
             if (overflow) {
@@ -989,6 +1333,60 @@ comptime for (T in (i8, i16, i32, i64, isize)) ${
                 return if (rhs > 0) T.MIN else T.MAX;
             }
             return res;
+        }
+
+        #[inline("always")]
+        public func saturatingMul(&const self, rhs: T) -> T {
+            const (res, overflow) = __ink_overflow_mul[T](self, rhs);
+            if (overflow) {
+                return if ((self < 0) != (rhs < 0)) T.MIN else T.MAX;
+            }
+            return res;
+        }
+
+        #[inline("always")]
+        public func leadingOnes(&const self) -> u32 {
+            return (~self).leadingZeros();
+        }
+
+        #[inline("always")]
+        public func trailingOnes(&const self) -> u32 {
+            return (~self).trailingZeros();
+        }
+
+        public func reverseBits(&const self) -> T {
+            var x: u64 = cast[u64](self);
+            var out: u64 = 0;
+            for (var i: u32 = 0; i < T.BITS; i += 1) {
+                out = (out << 1) | (x & 1);
+                x = x >> 1;
+            }
+            return cast[T](out);
+        }
+
+        public func divEuclid(&const self, rhs: T) -> T {
+            const q = self / rhs;
+            const r = self % rhs;
+            if (r < 0) {
+                return if (rhs > 0) (q - 1) else (q + 1);
+            }
+            return q;
+        }
+
+        public func remEuclid(&const self, rhs: T) -> T {
+            const r = self % rhs;
+            if (r < 0) {
+                return if (rhs > 0) (r + rhs) else (r - rhs);
+            }
+            return r;
+        }
+
+        public func absDiff(&const self, other: T) -> (comptime if (T == i8) u8 elif (T == i16) u16 elif (T == i32) u32 elif (T == i64) u64 else usize) {
+            comptime const U: type = (comptime if (T == i8) u8 elif (T == i16) u16 elif (T == i32) u32 elif (T == i64) u64 else usize);
+            if (self >= other) {
+                return cast[$(U)](self).wrappingSub(cast[$(U)](other));
+            }
+            return cast[$(U)](other).wrappingSub(cast[$(U)](self));
         }
 
         #[inline("always")]
@@ -1072,6 +1470,39 @@ comptime for (T in (u8, u16, u32, u64, usize)) ${
         }
 
         #[inline("always")]
+        public func checkedRem(&const self, rhs: T) -> optional[T] {
+            if (rhs == 0) { return optional[T](); }
+            return optional[T](self % rhs);
+        }
+
+        #[inline("always")]
+        public func checkedShl(&const self, rhs: u32) -> optional[T] {
+            if (rhs >= T.BITS) { return optional[T](); }
+            return optional[T](self << rhs);
+        }
+
+        #[inline("always")]
+        public func checkedShr(&const self, rhs: u32) -> optional[T] {
+            if (rhs >= T.BITS) { return optional[T](); }
+            return optional[T](self >> rhs);
+        }
+
+        #[inline("always")]
+        public func overflowingAdd(&const self, rhs: T) -> tuple[T, bool] {
+            return __ink_overflow_add[T](self, rhs);
+        }
+
+        #[inline("always")]
+        public func overflowingSub(&const self, rhs: T) -> tuple[T, bool] {
+            return __ink_overflow_sub[T](self, rhs);
+        }
+
+        #[inline("always")]
+        public func overflowingMul(&const self, rhs: T) -> tuple[T, bool] {
+            return __ink_overflow_mul[T](self, rhs);
+        }
+
+        #[inline("always")]
         public func saturatingAdd(&const self, rhs: T) -> T {
             const (res, overflow) = __ink_overflow_add[T](self, rhs);
             if (overflow) { return T.MAX; }
@@ -1083,6 +1514,45 @@ comptime for (T in (u8, u16, u32, u64, usize)) ${
             const (res, overflow) = __ink_overflow_sub[T](self, rhs);
             if (overflow) { return 0; }
             return res;
+        }
+
+        #[inline("always")]
+        public func saturatingMul(&const self, rhs: T) -> T {
+            const (res, overflow) = __ink_overflow_mul[T](self, rhs);
+            if (overflow) { return T.MAX; }
+            return res;
+        }
+
+        #[inline("always")]
+        public func leadingOnes(&const self) -> u32 {
+            return (~self).leadingZeros();
+        }
+
+        #[inline("always")]
+        public func trailingOnes(&const self) -> u32 {
+            return (~self).trailingZeros();
+        }
+
+        public func reverseBits(&const self) -> T {
+            var x: u64 = cast[u64](self);
+            var out: u64 = 0;
+            for (var i: u32 = 0; i < T.BITS; i += 1) {
+                out = (out << 1) | (x & 1);
+                x = x >> 1;
+            }
+            return cast[T](out);
+        }
+
+        #[inline("always")]
+        public func absDiff(&const self, other: T) -> T {
+            return if (self >= other) (self - other) else (other - self);
+        }
+
+        #[inline("always")]
+        public func divCeil(&const self, rhs: T) -> T {
+            const q = self / rhs;
+            const r = self % rhs;
+            return if (r > 0) (q + 1) else q;
         }
 
         #[inline("always")]
@@ -1156,6 +1626,21 @@ comptime for (F in (f32, f64)) ${
                 return exp != 0 && exp != 0x7F800000;
             }
 
+            public func isSubnormal(&const self) -> bool {
+                const bits = self.toBits();
+                return (bits & 0x7F800000) == 0 && (bits & 0x007FFFFF) != 0;
+            }
+
+            public func totalCmp(&const self, other: f32) -> Ordering {
+                var a = cast[i32](self.toBits());
+                var b = cast[i32](other.toBits());
+                a ^= cast[i32](cast[u32](a >> 31) >> 1);
+                b ^= cast[i32](cast[u32](b >> 31) >> 1);
+                if (a < b) { return Ordering.Less; }
+                if (a > b) { return Ordering.Greater; }
+                return Ordering.Equal;
+            }
+
             public func isSignNegative(&const self) -> bool {
                 return (self.toBits() & 0x80000000) != 0;
             }
@@ -1183,6 +1668,21 @@ comptime for (F in (f32, f64)) ${
             public func isNormal(&const self) -> bool {
                 const exp = self.toBits() & 0x7FF0000000000000;
                 return exp != 0 && exp != 0x7FF0000000000000;
+            }
+
+            public func isSubnormal(&const self) -> bool {
+                const bits = self.toBits();
+                return (bits & 0x7FF0000000000000) == 0 && (bits & 0x000FFFFFFFFFFFFF) != 0;
+            }
+
+            public func totalCmp(&const self, other: f64) -> Ordering {
+                var a = cast[i64](self.toBits());
+                var b = cast[i64](other.toBits());
+                a ^= cast[i64](cast[u64](a >> 63) >> 1);
+                b ^= cast[i64](cast[u64](b >> 63) >> 1);
+                if (a < b) { return Ordering.Less; }
+                if (a > b) { return Ordering.Greater; }
+                return Ordering.Equal;
             }
 
             public func isSignNegative(&const self) -> bool {
@@ -1228,7 +1728,12 @@ comptime for (F in (f32, f64)) ${
             return if (self.isSignPositive()) self else other;
         }
 
+        public func recip(&const self) -> F {
+            return cast[F](1.0) / self;
+        }
+
         public func clamp(&const self, lo: F, hi: F) -> F {
+            coreAssert(!(lo > hi) && !lo.isNan() && !hi.isNan());
             if (self.isNan()) { return F.NAN; }
             if (self < lo) { return lo; }
             if (self > hi) { return hi; }
@@ -1299,6 +1804,53 @@ extend char {
     public func isAsciiControl(&const self) -> bool {
         const c = cast[u32](self);
         return c <= 0x1F || c == 0x7F;
+    }
+
+    public func isAsciiGraphic(&const self) -> bool {
+        const c = cast[u32](self);
+        return c >= 0x21 && c <= 0x7E;
+    }
+
+    public func isAsciiPunctuation(&const self) -> bool {
+        const c = cast[u32](self);
+        return (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E);
+    }
+
+    public func toDigit(&const self, radix: u32) -> optional[u32] {
+        if (radix < 2 || radix > 36) {
+            return optional[u32]();
+        }
+        const c = cast[u32](self);
+        var d: u32 = 99;
+        if (c >= 48 && c <= 57) {
+            d = c - 48;
+        } elif (c >= 65 && c <= 90) {
+            d = c - 55;
+        } elif (c >= 97 && c <= 122) {
+            d = c - 87;
+        }
+        if (d < radix) {
+            return optional[u32](d);
+        }
+        return optional[u32]();
+    }
+
+    public static func fromDigit(num: u32, radix: u32) -> optional[char] {
+        if (radix < 2 || radix > 36 || num >= radix) {
+            return optional[char]();
+        }
+        if (num < 10) {
+            return char.fromU32(48 + num);
+        }
+        return char.fromU32(87 + num);
+    }
+
+    public func encodeUtf8(&const self, dst: mut_slice[u8]) -> usize {
+        const needed = utf8ScalarByteLen(self);
+        if (dst.len() < needed) {
+            trapBoundsCheck();
+        }
+        return encodeUtf8Scalar(self, dst);
     }
 
     public func toAsciiLowercase(&const self) -> char {
@@ -1546,6 +2098,29 @@ extend slice[T] {
         return &self.getUnchecked(n - 1);
     }
 
+    public func splitAt(&const self, mid: usize) -> tuple[slice[T], slice[T]] {
+        if (mid > self.len()) {
+            trapBoundsCheck();
+        }
+        return (self[0..mid], self[mid..self.len()]);
+    }
+
+    public func splitFirst(&const self) -> optional[tuple[*const T, slice[T]]] {
+        const n = self.len();
+        if (n == 0) {
+            return optional[tuple[*const T, slice[T]]]();
+        }
+        return optional[tuple[*const T, slice[T]]]((&self.getUnchecked(0), self[1..n]));
+    }
+
+    public func splitLast(&const self) -> optional[tuple[*const T, slice[T]]] {
+        const n = self.len();
+        if (n == 0) {
+            return optional[tuple[*const T, slice[T]]]();
+        }
+        return optional[tuple[*const T, slice[T]]]((&self.getUnchecked(n - 1), self[0..(n - 1)]));
+    }
+
     public func getUnchecked(&const self, i: usize) -> &const T {
         return __ink_index_unchecked[slice[T], &const T](self, i);
     }
@@ -1614,6 +2189,29 @@ extend mut_slice[T] {
         return &self.getUnchecked(n - 1);
     }
 
+    public func splitAt(&const self, mid: usize) -> tuple[slice[T], slice[T]] {
+        if (mid > self.len()) {
+            trapBoundsCheck();
+        }
+        return (self[0..mid], self[mid..self.len()]);
+    }
+
+    public func splitFirst(&const self) -> optional[tuple[*const T, slice[T]]] {
+        const n = self.len();
+        if (n == 0) {
+            return optional[tuple[*const T, slice[T]]]();
+        }
+        return optional[tuple[*const T, slice[T]]]((&self.getUnchecked(0), self[1..n]));
+    }
+
+    public func splitLast(&const self) -> optional[tuple[*const T, slice[T]]] {
+        const n = self.len();
+        if (n == 0) {
+            return optional[tuple[*const T, slice[T]]]();
+        }
+        return optional[tuple[*const T, slice[T]]]((&self.getUnchecked(n - 1), self[0..(n - 1)]));
+    }
+
     public func lastMut(&const self) -> *T {
         const n = self.len();
         if (n == 0) {
@@ -1626,8 +2224,20 @@ extend mut_slice[T] {
         return __ink_index_unchecked[mut_slice[T], &T](self, i);
     }
 
+    public func splitAt(&const self, mid: usize) -> tuple[slice[T], slice[T]] {
+        const s: slice[T] = self;
+        return s.splitAt(mid);
+    }
+
+    public func splitAtMut(&const self, mid: usize) -> tuple[mut_slice[T], mut_slice[T]] {
+        if (mid > self.len()) {
+            trapBoundsCheck();
+        }
+        return (self[0..mid], self[mid..self.len()]);
+    }
+
     comptime if (isCopyAssignable(T)) ${
-        public func fill(&self, value: &const T) -> void {
+        public func fill(&const self, value: &const T) -> void {
             const n = self.len();
             if (n == 0) {
                 return;
@@ -1648,11 +2258,33 @@ extend mut_slice[T] {
             }
         }
 
-        public func copyFrom(&self, src: slice[T]) -> void {
+        public func copyFrom(&const self, src: slice[T]) -> void {
             coreAssert(self.len() == src.len());
             const n = self.len();
             if (n == 0) {
                 return;
+            }
+            if (__ink_is_comptime()) {
+                comptime if (isCopyConstructible(T)) ${
+                    const tmp = allocBuffer[T](n);
+                    const tmpBase = tmp.asMutPtr();
+                    for (var i: usize = 0; i < n; i += 1) {
+                        _ = new[tmpBase.add(cast[isize](i))] T(src.getUnchecked(i));
+                    }
+                    for (var i: usize = 0; i < n; i += 1) {
+                        self.getUnchecked(i) = *tmpBase.add(cast[isize](i));
+                        comptime if (!isUnmanaged(T)) ${
+                            tmpBase.add(cast[isize](i))->__deinit__();
+                        }
+                    }
+                    freeBuffer[T](tmp);
+                    return;
+                } else ${
+                    for (var i: usize = 0; i < n; i += 1) {
+                        self.getUnchecked(i) = src.getUnchecked(i);
+                    }
+                    return;
+                }
             }
             const dstAddr = ptrAddr(self.asPtr());
             const srcAddr = ptrAddr(src.asPtr());
@@ -1661,10 +2293,8 @@ extend mut_slice[T] {
             }
             comptime const elemSize: usize = typeInfo(T).size.value();
             comptime if (isUnmanaged(T)) ${
-                if (!__ink_is_comptime()) {
-                    rtCoreMemMove(ptrCast[*u8](self.asMutPtr()), ptrCast[*const u8](src.asPtr()), n * elemSize);
-                    return;
-                }
+                rtCoreMemMove(ptrCast[*u8](self.asMutPtr()), ptrCast[*const u8](src.asPtr()), n * elemSize);
+                return;
             }
             const spanBytes = n * elemSize;
             if (dstAddr > srcAddr && dstAddr - srcAddr < spanBytes) {
@@ -1679,17 +2309,46 @@ extend mut_slice[T] {
                 }
             }
         }
+
+        public func copyWithin(&const self, srcStart: usize, srcEnd: usize, dstStart: usize) -> void {
+            const n = self.len();
+            if (srcStart > srcEnd || srcEnd > n) {
+                trapBoundsCheck();
+            }
+            const count = srcEnd - srcStart;
+            if (count > n || dstStart > n - count) {
+                trapBoundsCheck();
+            }
+            if (count == 0 || srcStart == dstStart) {
+                return;
+            }
+            comptime if (isUnmanaged(T)) ${
+                copyOverlapping[T](self.asMutPtr().add(cast[isize](dstStart)), self.asPtr().add(cast[isize](srcStart)), count);
+            } else ${
+                if (dstStart > srcStart) {
+                    var i = count;
+                    while (i > 0) {
+                        i -= 1;
+                        self.getUnchecked(dstStart + i) = self.getUnchecked(srcStart + i);
+                    }
+                } else {
+                    for (var i: usize = 0; i < count; i += 1) {
+                        self.getUnchecked(dstStart + i) = self.getUnchecked(srcStart + i);
+                    }
+                }
+            }
+        }
     }
 
     comptime if (isMovable(T)) ${
-        public func swapAt(&self, a: usize, b: usize) -> void {
+        public func swapAt(&const self, a: usize, b: usize) -> void {
             coreAssert(a < self.len() && b < self.len());
             if (a != b) {
                 swap(self.getUnchecked(a), self.getUnchecked(b));
             }
         }
 
-        public func reverse(&self) -> void {
+        public func reverse(&const self) -> void {
             var lo: usize = 0;
             var hi: usize = self.len();
             while (lo + 1 < hi) {
@@ -1887,6 +2546,20 @@ extend slice[T] {
         }
         return c;
     }
+
+    public func stripPrefix(&const self, prefix: slice[T]) -> optional[slice[T]] {
+        if (!self.startsWith(prefix)) {
+            return optional[slice[T]]();
+        }
+        return optional[slice[T]](self[prefix.len()..self.len()]);
+    }
+
+    public func stripSuffix(&const self, suffix: slice[T]) -> optional[slice[T]] {
+        if (!self.endsWith(suffix)) {
+            return optional[slice[T]]();
+        }
+        return optional[slice[T]](self[0..(self.len() - suffix.len())]);
+    }
 }
 
 template[T: type] where (hasEq(T))
@@ -1929,9 +2602,25 @@ extend mut_slice[T] {
 
 template[T: type] where (hasLt(T))
 extend slice[T] {
+    public func isSorted(&const self) -> bool {
+        const n = self.len();
+        for (var i: usize = 1; i < n; i += 1) {
+            if (self.getUnchecked(i) < self.getUnchecked(i - 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public func binarySearch(&const self, target: &const T) -> Result[usize, usize] {
+        const n = self.len();
+        comptime if (T == f32 || T == f64) ${
+            if (target != target) {
+                return Result[usize, usize].err(n);
+            }
+        }
         var lo: usize = 0;
-        var hi: usize = self.len();
+        var hi: usize = n;
         while (lo < hi) {
             const mid = lo + ((hi - lo) >> 1);
             if (self.getUnchecked(mid) < target) {
@@ -1940,20 +2629,8 @@ extend slice[T] {
                 hi = mid;
             }
         }
-        const n = self.len();
         if (lo < n && !(target < self.getUnchecked(lo))) {
-            comptime if (hasEq(T)) ${
-                var scan = lo;
-                while (scan < n && !(target < self.getUnchecked(scan))) {
-                    if (self.getUnchecked(scan) == target) {
-                        return Result[usize, usize].ok(scan);
-                    }
-                    scan += 1;
-                }
-                return Result[usize, usize].err(lo);
-            } else ${
-                return Result[usize, usize].ok(lo);
-            }
+            return Result[usize, usize].ok(lo);
         }
         return Result[usize, usize].err(lo);
     }
@@ -1961,6 +2638,11 @@ extend slice[T] {
 
 template[T: type] where (hasLt(T))
 extend mut_slice[T] {
+    public func isSorted(&const self) -> bool {
+        const s: slice[T] = self;
+        return s.isSorted();
+    }
+
     public func binarySearch(&const self, target: &const T) -> Result[usize, usize] {
         const s: slice[T] = self;
         return s.binarySearch(target);
@@ -1969,6 +2651,11 @@ extend mut_slice[T] {
 
 template[T: type, N: usize] where (hasLt(T))
 extend array[T, N] {
+    public func isSorted(&const self) -> bool {
+        const s: slice[T] = self;
+        return s.isSorted();
+    }
+
     public func binarySearch(&const self, target: &const T) -> Result[usize, usize] {
         const s: slice[T] = self;
         return s.binarySearch(target);
@@ -2094,6 +2781,10 @@ public struct RangeFull {
 
 template[T: type] where (hasLe(T) && hasLt(T))
 extend Range[T] {
+    public func isEmpty(&const self) -> bool {
+        return !(self.start < self.end);
+    }
+
     public func __contains__(&const self, x: &const T) -> bool {
         return self.start <= x && x < self.end;
     }
@@ -2101,8 +2792,53 @@ extend Range[T] {
 
 template[T: type] where (hasLe(T))
 extend RangeInclusive[T] {
+    public func isEmpty(&const self) -> bool {
+        return !(self.start <= self.end);
+    }
+
     public func __contains__(&const self, x: &const T) -> bool {
         return self.start <= x && x <= self.end;
+    }
+}
+
+template[T: type] where (hasEq(T))
+extend Range[T] {
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.start == other.start && self.end == other.end;
+    }
+}
+
+template[T: type] where (hasEq(T))
+extend RangeInclusive[T] {
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.start == other.start && self.end == other.end;
+    }
+}
+
+template[T: type] where (hasEq(T))
+extend RangeFrom[T] {
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.start == other.start;
+    }
+}
+
+template[T: type] where (hasEq(T))
+extend RangeTo[T] {
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.end == other.end;
+    }
+}
+
+template[T: type] where (hasEq(T))
+extend RangeToInclusive[T] {
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.end == other.end;
+    }
+}
+
+extend RangeFull {
+    public func __eq__(&const self, _: &const Self) -> bool {
+        return true;
     }
 }
 
@@ -2196,7 +2932,7 @@ public struct CharIndicesIterator {
 
 private func ensureU8Cap(buf: &mut_slice[u8], len: usize, extra: usize) -> void {
     const needOpt = len.checkedAdd(extra);
-    if (!needOpt.hasValue()) {
+    if (!needOpt.hasValue() || needOpt.value() > StringMaxLen) {
         trapCapacityOverflow();
     }
     const need = needOpt.value();
@@ -2208,7 +2944,7 @@ private func ensureU8Cap(buf: &mut_slice[u8], len: usize, extra: usize) -> void 
         newCap = 32;
     }
     while (newCap < need) {
-        if (newCap > (cast[usize](isize.MAX) >> 1)) {
+        if (newCap > (StringMaxLen >> 1)) {
             newCap = need;
             break;
         }
@@ -2467,6 +3203,111 @@ extend string {
         return optional[usize]();
     }
 
+    public func rfindChar(&const self, target: char) -> optional[usize] {
+        const hay = self.bytes();
+        const hLen = hay.len();
+        const cp = cast[u32](target);
+        if (cp <= 0x7F) {
+            const b = cast[u8](cp);
+            var i = hLen;
+            while (i > 0) {
+                i -= 1;
+                if (hay.getUnchecked(i) == b) {
+                    return optional[usize](i);
+                }
+            }
+            return optional[usize]();
+        }
+        var pat: array[u8, 4] = [0; 4];
+        const patMut: mut_slice[u8] = pat;
+        const pLen = encodeUtf8Scalar(target, patMut);
+        if (pLen > hLen) {
+            return optional[usize]();
+        }
+        const firstByte = pat[0];
+        const lastByte = pat[pLen - 1];
+        var i: usize = hLen - pLen + 1;
+        while (i > 0) {
+            i -= 1;
+            if (hay.getUnchecked(i) == firstByte && hay.getUnchecked(i + pLen - 1) == lastByte) {
+                var ok = true;
+                for (var j: usize = 1; j + 1 < pLen; j += 1) {
+                    if (hay.getUnchecked(i + j) != pat[j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    return optional[usize](i);
+                }
+            }
+        }
+        return optional[usize]();
+    }
+
+    public func isAscii(&const self) -> bool {
+        const b = self.bytes();
+        const n = b.len();
+        for (var i: usize = 0; i < n; i += 1) {
+            if (b.getUnchecked(i) >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public func stripPrefix(&const self, prefix: &const string) -> optional[string] {
+        if (!self.startsWith(prefix)) {
+            return optional[string]();
+        }
+        const b = self.bytes();
+        return optional[string](__ink_string_from_utf8(b[prefix.len()..b.len()]));
+    }
+
+    public func stripSuffix(&const self, suffix: &const string) -> optional[string] {
+        if (!self.endsWith(suffix)) {
+            return optional[string]();
+        }
+        const b = self.bytes();
+        return optional[string](__ink_string_from_utf8(b[0..(b.len() - suffix.len())]));
+    }
+
+    public func splitOnce(&const self, delim: &const string) -> optional[tuple[string, string]] {
+        const idxOpt = self.find(delim);
+        if (!idxOpt.hasValue()) {
+            return optional[tuple[string, string]]();
+        }
+        const idx = idxOpt.value();
+        const b = self.bytes();
+        const lhs = __ink_string_from_utf8(b[0..idx]);
+        const rhs = __ink_string_from_utf8(b[(idx + delim.len())..b.len()]);
+        return optional[tuple[string, string]]((move(lhs), move(rhs)));
+    }
+
+    public func rsplitOnce(&const self, delim: &const string) -> optional[tuple[string, string]] {
+        const idxOpt = self.rfind(delim);
+        if (!idxOpt.hasValue()) {
+            return optional[tuple[string, string]]();
+        }
+        const idx = idxOpt.value();
+        const b = self.bytes();
+        const lhs = __ink_string_from_utf8(b[0..idx]);
+        const rhs = __ink_string_from_utf8(b[(idx + delim.len())..b.len()]);
+        return optional[tuple[string, string]]((move(lhs), move(rhs)));
+    }
+
+    public func trimAsciiStart(&const self) -> string {
+        return self.trimStart();
+    }
+
+    public func trimAsciiEnd(&const self) -> string {
+        return self.trimEnd();
+    }
+
+    public func trimAscii(&const self) -> string {
+        return self.trim();
+    }
+
     public func trimStart(&const self) -> string {
         const b = self.bytes();
         const n = b.len();
@@ -2515,6 +3356,17 @@ extend string {
         if (n == 0) {
             return "";
         }
+        var firstUpper = n;
+        for (var i: usize = 0; i < n; i += 1) {
+            const c = b.getUnchecked(i);
+            if (c >= 65 && c <= 90) {
+                firstUpper = i;
+                break;
+            }
+        }
+        if (firstUpper == n) {
+            return self;
+        }
         if (n <= 256) {
             var stackBuf: array[u8, 256] = [0; 256];
             for (var i: usize = 0; i < n; i += 1) {
@@ -2545,6 +3397,17 @@ extend string {
         const n = b.len();
         if (n == 0) {
             return "";
+        }
+        var firstLower = n;
+        for (var i: usize = 0; i < n; i += 1) {
+            const c = b.getUnchecked(i);
+            if (c >= 97 && c <= 122) {
+                firstLower = i;
+                break;
+            }
+        }
+        if (firstLower == n) {
+            return self;
         }
         if (n <= 256) {
             var stackBuf: array[u8, 256] = [0; 256];
@@ -2600,7 +3463,7 @@ extend string {
             return self;
         }
         const totalOpt = n.checkedMul(times);
-        if (!totalOpt.hasValue() || totalOpt.value() > cast[usize](isize.MAX)) {
+        if (!totalOpt.hasValue() || totalOpt.value() > StringMaxLen) {
             trapCapacityOverflow();
         }
         const total = totalOpt.value();
@@ -2889,6 +3752,19 @@ public struct Iter {
         });
     }
 
+    public func fuse(self) -> Iter[T] {
+        return Iter[T](lambda[src = move(self).stepFn, done = Cell[bool](false)]() -> optional[T] {
+            if (done.get()) {
+                return optional[T]();
+            }
+            var item = src();
+            if (!item.hasValue()) {
+                done.set(true);
+            }
+            return item;
+        });
+    }
+
     template[U: type] where (isMovable(U) && !typeInfo(U).isComptimeOnly)
     public func flatMap(self, f: func(T) -> Iter[U]) -> Iter[U] {
         return Iter[U](lambda[src = move(self).stepFn, f = move(f), inner = Cell[optional[Iter[U]]](optional[Iter[U]]())]() -> optional[U] {
@@ -2933,6 +3809,22 @@ public struct Iter {
             acc = f(move(acc), item.take());
         }
         return acc;
+    }
+
+    template[Acc: type, E: type] where (isMovable(Acc) && isMovable(E) && !typeInfo(Acc).isComptimeOnly && !typeInfo(E).isComptimeOnly)
+    public func tryFold(self, init: Acc, f: func(Acc, T) -> Result[Acc, E]) -> Result[Acc, E] {
+        var acc = move(init);
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return Result[Acc, E].ok(move(acc));
+            }
+            var step = f(move(acc), item.take());
+            if (step.isErr()) {
+                return Result[Acc, E].err(step.takeError());
+            }
+            acc = step.take();
+        }
     }
 
     public func reduce(self, f: func(T, T) -> T) -> optional[T] {
@@ -3091,6 +3983,46 @@ public struct Iter {
             }
             if (cmp(best.value(), item.value()) == Ordering.Less) {
                 best = move(item);
+            }
+        }
+    }
+
+    template[K: type] where (isMovable(K) && hasLt(K) && !typeInfo(K).isComptimeOnly)
+    public func minByKey(self, keyFn: func(&const T) -> K) -> optional[T] {
+        var best = (self.stepFn)();
+        if (!best.hasValue()) {
+            return best;
+        }
+        var bestKey = optional[K](keyFn(best.value()));
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return best;
+            }
+            var k = keyFn(item.value());
+            if (k < bestKey.value()) {
+                best = move(item);
+                bestKey = optional[K](move(k));
+            }
+        }
+    }
+
+    template[K: type] where (isMovable(K) && hasLt(K) && !typeInfo(K).isComptimeOnly)
+    public func maxByKey(self, keyFn: func(&const T) -> K) -> optional[T] {
+        var best = (self.stepFn)();
+        if (!best.hasValue()) {
+            return best;
+        }
+        var bestKey = optional[K](keyFn(best.value()));
+        while (true) {
+            var item = (self.stepFn)();
+            if (!item.hasValue()) {
+                return best;
+            }
+            var k = keyFn(item.value());
+            if (bestKey.value() < k) {
+                best = move(item);
+                bestKey = optional[K](move(k));
             }
         }
     }

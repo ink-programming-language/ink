@@ -12,24 +12,84 @@ public enum Arch {
     case Unknown = 0, X86_64 = 1, AArch64 = 2, X86 = 3, Arm = 4, RiscV32 = 5, RiscV64 = 6;
 }
 
+#if (target.os == TargetOS.Windows)
+public comptime const CURRENT_PLATFORM: Platform = Platform.Windows;
+public comptime const IS_WINDOWS: bool = true;
+public comptime const LINE_ENDING: string = "\r\n";
+public comptime const PATH_SEPARATOR: char = ';';
+public comptime const EXE_SUFFIX: string = ".exe";
+public comptime const DLL_PREFIX: string = "";
+public comptime const DLL_SUFFIX: string = ".dll";
+#elif (target.os == TargetOS.Linux)
+public comptime const CURRENT_PLATFORM: Platform = Platform.Linux;
+public comptime const IS_WINDOWS: bool = false;
+public comptime const LINE_ENDING: string = "\n";
+public comptime const PATH_SEPARATOR: char = ':';
+public comptime const EXE_SUFFIX: string = "";
+public comptime const DLL_PREFIX: string = "lib";
+public comptime const DLL_SUFFIX: string = ".so";
+#elif (target.os == TargetOS.MacOS)
+public comptime const CURRENT_PLATFORM: Platform = Platform.MacOS;
+public comptime const IS_WINDOWS: bool = false;
+public comptime const LINE_ENDING: string = "\n";
+public comptime const PATH_SEPARATOR: char = ':';
+public comptime const EXE_SUFFIX: string = "";
+public comptime const DLL_PREFIX: string = "lib";
+public comptime const DLL_SUFFIX: string = ".dylib";
+#else
+public comptime const CURRENT_PLATFORM: Platform = Platform.Unknown;
+public comptime const IS_WINDOWS: bool = false;
+public comptime const LINE_ENDING: string = "\n";
+public comptime const PATH_SEPARATOR: char = ':';
+public comptime const EXE_SUFFIX: string = "";
+public comptime const DLL_PREFIX: string = "lib";
+public comptime const DLL_SUFFIX: string = ".so";
+#endif
+
+#if (target.arch == TargetArch.X86_64)
+public comptime const CURRENT_ARCH: Arch = Arch.X86_64;
+#elif (target.arch == TargetArch.AArch64)
+public comptime const CURRENT_ARCH: Arch = Arch.AArch64;
+#elif (target.arch == TargetArch.X86)
+public comptime const CURRENT_ARCH: Arch = Arch.X86;
+#elif (target.arch == TargetArch.RiscV32)
+public comptime const CURRENT_ARCH: Arch = Arch.RiscV32;
+#elif (target.arch == TargetArch.RiscV64)
+public comptime const CURRENT_ARCH: Arch = Arch.RiscV64;
+#else
+public comptime const CURRENT_ARCH: Arch = Arch.Unknown;
+#endif
+
+#if (target.pointerWidth == 64)
+public comptime const POINTER_BITS: usize = 64;
+#else
+public comptime const POINTER_BITS: usize = 32;
+#endif
+
+public comptime const IS_LITTLE_ENDIAN: bool = true;
+
 public func osPlatform() -> Platform {
-    #if (target.os == TargetOS.Windows)
-    return Platform.Windows;
-    #elif (target.os == TargetOS.Linux)
-    return Platform.Linux;
-    #elif (target.os == TargetOS.MacOS)
-    return Platform.MacOS;
-    #else
-    return Platform.Unknown;
-    #endif
+    return CURRENT_PLATFORM;
 }
 
 public func isWindowsHost() -> bool {
-    #if (target.os == TargetOS.Windows)
-    return true;
-    #else
-    return false;
-    #endif
+    return IS_WINDOWS;
+}
+
+public func isLittleEndian() -> bool {
+    return IS_LITTLE_ENDIAN;
+}
+
+public func pointerBits() -> usize {
+    return POINTER_BITS;
+}
+
+public func lineEnding() -> string {
+    return LINE_ENDING;
+}
+
+public func pathSeparator() -> char {
+    return PATH_SEPARATOR;
 }
 
 public func osName() -> string {
@@ -50,19 +110,7 @@ public func osFamily() -> string {
 }
 
 public func arch() -> Arch {
-    #if (target.arch == TargetArch.X86_64)
-    return Arch.X86_64;
-    #elif (target.arch == TargetArch.AArch64)
-    return Arch.AArch64;
-    #elif (target.arch == TargetArch.X86)
-    return Arch.X86;
-    #elif (target.arch == TargetArch.RiscV32)
-    return Arch.RiscV32;
-    #elif (target.arch == TargetArch.RiscV64)
-    return Arch.RiscV64;
-    #else
-    return Arch.Unknown;
-    #endif
+    return CURRENT_ARCH;
 }
 
 public func archName() -> string {
@@ -78,19 +126,15 @@ public func archName() -> string {
 }
 
 public func exeSuffix() -> string {
-    return if (osPlatform() == Platform.Windows) ".exe" else "";
+    return EXE_SUFFIX;
 }
 
 public func dllPrefix() -> string {
-    return if (osPlatform() == Platform.Windows) "" else "lib";
+    return DLL_PREFIX;
 }
 
 public func dllSuffix() -> string {
-    switch (osPlatform()) {
-        case Platform.Windows: { return ".dll"; }
-        case Platform.MacOS: { return ".dylib"; }
-        default: { return ".so"; }
-    }
+    return DLL_SUFFIX;
 }
 
 public func cpuCount() -> usize {

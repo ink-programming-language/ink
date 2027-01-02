@@ -42,9 +42,17 @@ private func __ink_atomic_fetch_min(ptr: *u8, val: T, order: MemoryOrder) -> T {
 
 private func __ink_atomic_fence(order: MemoryOrder) -> void {}
 
+#[abi("C"), linkImport("__ink_thread_yield")]
+private func rtAtomicThreadYield() -> void;
+
 #[inline("always")]
 public func atomicThreadFence(order: MemoryOrder) -> void {
     __ink_atomic_fence(order);
+}
+
+// Signals to the runtime/CPU that the current thread is inside a spin-wait loop.
+public func spinLoopHint() -> void {
+    rtAtomicThreadYield();
 }
 
 #[inline("always")]
@@ -139,6 +147,60 @@ public struct Atomic {
                 return optional[T](cur);
             }
             cur = observed;
+        }
+    }
+
+    comptime if (T == bool) ${
+        public func fetchAnd(&const self, val: bool, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
+            const failOrder = defaultFailureOrder(order);
+            var cur = self.load(failOrder);
+            while (true) {
+                const next = cur && val;
+                const (ok, observed) = self.compareExchangeWeakObserved(cur, next, order, failOrder);
+                if (ok) {
+                    return cur;
+                }
+                cur = observed;
+            }
+        }
+
+        public func fetchOr(&const self, val: bool, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
+            const failOrder = defaultFailureOrder(order);
+            var cur = self.load(failOrder);
+            while (true) {
+                const next = cur || val;
+                const (ok, observed) = self.compareExchangeWeakObserved(cur, next, order, failOrder);
+                if (ok) {
+                    return cur;
+                }
+                cur = observed;
+            }
+        }
+
+        public func fetchXor(&const self, val: bool, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
+            const failOrder = defaultFailureOrder(order);
+            var cur = self.load(failOrder);
+            while (true) {
+                const next = cur != val;
+                const (ok, observed) = self.compareExchangeWeakObserved(cur, next, order, failOrder);
+                if (ok) {
+                    return cur;
+                }
+                cur = observed;
+            }
+        }
+
+        public func fetchNand(&const self, val: bool, order: MemoryOrder = MemoryOrder.SeqCst) -> bool {
+            const failOrder = defaultFailureOrder(order);
+            var cur = self.load(failOrder);
+            while (true) {
+                const next = !(cur && val);
+                const (ok, observed) = self.compareExchangeWeakObserved(cur, next, order, failOrder);
+                if (ok) {
+                    return cur;
+                }
+                cur = observed;
+            }
         }
     }
 
@@ -246,5 +308,20 @@ public struct AtomicPtr {
     public func compareExchangeWeakObserved(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, *T] {
         const (ok, observed) = self.bits.compareExchangeWeakObserved(ptrAddr(expected), ptrAddr(desired), success, failure);
         return (ok, (*T).fromAddr(observed));
+    }
+
+    public func fetchUpdate(&const self, setOrder: MemoryOrder, fetchOrder: MemoryOrder, f: func(*T) -> optional[*T]) -> optional[*T] {
+        var cur = self.load(fetchOrder);
+        while (true) {
+            const nextOpt = f(cur);
+            if (!nextOpt.hasValue()) {
+                return optional[*T]();
+            }
+            const (ok, observed) = self.compareExchangeWeakObserved(cur, nextOpt.value(), setOrder, fetchOrder);
+            if (ok) {
+                return optional[*T](cur);
+            }
+            cur = observed;
+        }
     }
 }

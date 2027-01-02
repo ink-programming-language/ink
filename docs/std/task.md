@@ -61,9 +61,17 @@ public func sleepMillis(milliseconds: u64) -> Task[void] { /* ... */ }
 public func sleepDuration(duration: Duration) -> Task[void] { /* ... */ }
 public func sleepUntil(deadline: Instant) -> Task[void] { /* ... */ }
 
+public enum MissedTickBehavior {
+    case Burst, Delay, Skip;
+}
+
 public struct Interval {
     public static func every(period: Duration) -> Self { /* ... */ }
-    public func tick(&self) -> Task[void] { /* ... */ }
+    public func period(&const self) -> Duration { /* ... */ }
+    public func missedTickBehavior(&const self) -> MissedTickBehavior { /* ... */ }
+    public func setMissedTickBehavior(&self, behavior: MissedTickBehavior) -> void { /* ... */ }
+    public func reset(&self) -> void { /* ... */ }
+    public async func tick(&self) -> Task[void] { /* ... */ }
 }
 
 #[repr("C")]
@@ -76,7 +84,31 @@ public struct IoReadyResult {
 public func waitIoReady(sock: i64, events: u32) -> Task[IoReadyResult] { /* ... */ }
 ```
 
-`yieldNow()` 的首次驱动让出当前轮，下一轮才可正常完成。它不保证某个特定任务在此期间运行。`sleep`、`sleepUntil` 与 `Interval.tick` 按纳秒精度单调时钟计时（支持 `Duration` 与毫秒重载），计时到期只使任务就绪，实际恢复取决于[执行器](#本地执行器)的下一次驱动。零时长允许立即完成。`waitIoReady` 将套接字就绪关注注册到执行器关联的 OS I/O Reactor，在无阻塞轮询的前提下唤醒任务。
+`yieldNow()` 的首次驱动让出当前轮，下一轮才可正常完成。它不保证某个特定任务在此期间运行。`sleep`、`sleepUntil` 与 `Interval.tick` 按纳秒精度单调时钟计时（支持 `Duration` 与毫秒重载），计时到期只使任务就绪，实际恢复取决于[执行器](#本地执行器)的下一次驱动。零时长允许立即完成。`Interval.every` 传入零周期触发契约陷阱；`Interval.tick` 仅在实际驱动完成后才推进下一次触发时刻（销毁未启动的冷任务不推进周期），支持 `Burst`/`Delay`/`Skip` 错拍策略。`waitIoReady` 将套接字就绪关注注册到执行器关联的 OS I/O Reactor，在无阻塞轮询的前提下唤醒任务。
+
+## 异步 I/O 协议与辅助函数
+
+`std.task` 定义标准库唯一的规范异步流接口 `AsyncReader`/`AsyncWriter`（[`std.net`](net_rand_encoding.md#网络通信stdnet) 直接重导出）以及基于它们的通用读写复制函数：
+
+```ink
+public interface AsyncReader {
+    func read(&self, buf: mut_slice[u8]) -> Task[Result[usize, IoError]];
+}
+
+public interface AsyncWriter {
+    func write(&self, buf: slice[u8]) -> Task[Result[usize, IoError]];
+    func flush(&self) -> Task[Result[tuple[], IoError]];
+}
+
+template[R: type] where (R is AsyncReader)
+public async func asyncReadExact(reader: &R, buf: mut_slice[u8]) -> Task[Result[tuple[], IoError]] { /* ... */ }
+
+template[W: type] where (W is AsyncWriter)
+public async func asyncWriteAll(writer: &W, buf: slice[u8]) -> Task[Result[tuple[], IoError]] { /* ... */ }
+
+template[R: type, W: type] where (R is AsyncReader && W is AsyncWriter)
+public async func asyncCopy(reader: &R, writer: &W) -> Task[Result[u64, IoError]] { /* ... */ }
+```
 
 ## 并发等待
 
@@ -130,6 +162,10 @@ public struct JoinHandle {
 
 template[T: type]
 public func wait(handle: JoinHandle[T]) -> Task[T] { /* ... */ }
+
+// 作用域化任务组辅助：运行 body 后自动 await group.finish()
+template[R: type] where (R == void || (isMovable(R) && !typeInfo(R).isComptimeOnly))
+public async func withTaskGroup(body: func(&TaskGroup) -> Task[R]) -> Task[R] { /* ... */ }
 ```
 
 `TaskGroup` 属于创建它的[异步体](../semantic/11-coroutines-and-async.md#async-execution)本次执行，在该体受驱动时创建和操作，可经同步辅助函数调用。组内工作仍由同一执行器调度。[异步生成器](generator.md#异步生成器)每次取项分别划分这个边界。组不跨执行器，也没有脱离任务树的启动入口。
@@ -185,6 +221,13 @@ public struct RaceResult {
     public func take(self) -> T { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 }
+
+// 异构二路竞争等待（void 分支归一化为 tuple[]）
+template[A: type, B: type]
+public struct Either { /* first, second, isFirst, isSecond, first(&const), second(&const), takeFirst, takeSecond, intoFirst, intoSecond */ }
+
+template[A: type, B: type]
+public async func select2(first: Task[A], second: Task[B]) -> Task[Either[(comptime if (A == void) tuple[] else A), (comptime if (B == void) tuple[] else B)]] { /* ... */ }
 ```
 
 `race` 接管至少一个任务，全部[结果类型](../semantic/11-coroutines-and-async.md#async-task)相同，按 [`where` 的包展开](../semantic/07-generics.md#gen-packs-and-value-params)检查。首次驱动和每轮推进时按实参位置依次尝试就绪项，第一个被观察到正常完成的分支胜出，同轮并列时位置靠前者优先。业务错误值同样可以胜出。只结束于取消的成员退出竞争，全部取消时组合也取消。
@@ -287,16 +330,17 @@ public struct ThreadPool {
     public func __construct__(&self, workers: usize = 0) -> void { /* ... */ }
 
     template[A: type, R: type] where (isMovable(A))
-    public func submit(&self, entry: func_ptr(A) -> R, input: A) -> Task[R] { /* ... */ }
+    public func submit(&const self, entry: func_ptr(A) -> R, input: A) -> Task[R] { /* ... */ }
 
     template[R: type] where (!typeInfo(R).isComptimeOnly)
-    public func submitClosure(&self, job: func() -> R) -> Task[R] { /* ... */ }
+    public func submitClosure(&const self, job: func() -> R) -> Task[R] { /* ... */ }
 
+    public func shutdown(&self) -> void { /* ... */ }
     public func __deinit__(&self) -> void { /* ... */ }
 }
 ```
 
-`ThreadPool` 使用指定数量的工作线程（`workers == 0` 时按 `std.platform.cpuCount()` 自动取值，至少 1）。`submit` 校验 `entry != nullptr`（传入空函数指针立即触发运行期陷阱），接管输入并保留池的使用权，首次驱动才排队；`submitClosure` 支持直接提交闭包任务。池句柄释放不使已交付的任务失效。工作线程取出输入，按值调用同步入口一次，将结果交回[所属执行器](../semantic/11-coroutines-and-async.md#async-execution)。多项输入可用元组。等待期间所属执行器仍可推进其他任务。
+`ThreadPool` 使用指定数量的工作线程（`workers == 0` 时按 `std.platform.cpuCount()` 自动取值，至少 1）。`submit` 与 `submitClosure` 接受 `&const self` 以便经由 `Arc[ThreadPool]` 跨任务共享，对已关闭池或 `entry == nullptr` 立即触发运行期陷阱，接管输入并保留池的使用权，首次驱动才排队；`shutdown()` 释放池句柄。池句柄释放不使已交付的任务失效。工作线程取出输入，按值调用同步入口一次，将结果交回[所属执行器](../semantic/11-coroutines-and-async.md#async-execution)。多项输入可用元组。等待期间所属执行器仍可推进其他任务。
 
 - **取消**。尚未开始调用时可撤回，已经进入同步入口则等待它返回，按[取消清理](../semantic/11-coroutines-and-async.md#async-cleanup)处理未交付结果。没有强制中断线程的操作。
 - **跨线程交付**。调用者负责保证入口、输入、结果及其间接依赖允许在相应线程访问、转移和清理。跨线程通知端同样适用。移出成功不能证明线程安全。违反[线程归属](../semantic/11-coroutines-and-async.md#async-execution)、[借用寿命](../semantic/03-memory-and-ownership.md#escape-ub-contract)和[并发内存模型](../semantic/01-basic-concepts.md#basic-memory-model)的行为由对应规则判定。不对普通类型递归推导跨线程能力。
@@ -362,12 +406,25 @@ template[T: type] where (isMovable(T)) #[noncopyable]
 public struct AsyncMutexGuard { /* get, getMut, __deref__ */ }
 template[T: type] where (isMovable(T))
 public struct AsyncMutex { /* lock() -> Task[AsyncMutexGuard[T]], tryLock, clone */ }
+template[T: type] where (isMovable(T)) #[noncopyable]
+public struct AsyncRwLockReadGuard { /* get, __deref__ */ }
+template[T: type] where (isMovable(T)) #[noncopyable]
+public struct AsyncRwLockWriteGuard { /* get, getMut, __deref__ */ }
+template[T: type] where (isMovable(T))
+public struct AsyncRwLock { /* read() -> Task[AsyncRwLockReadGuard[T]], tryRead, write() -> Task[AsyncRwLockWriteGuard[T]], tryWrite, clone */ }
+public struct AsyncBarrier { /* wait() -> Task[bool], clone */ }
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public struct AsyncOnceCell { /* isInitialized, get, set, getOrInit(func() -> Task[T]) -> Task[*const T], clone */ }
 
 // std.task.channel — 取消安全 MPMC 异步通道与一次性单次消费异步通道
 template[T: type] where (isMovable(T))
 public func asyncChannel(capacity: usize = 0) -> tuple[AsyncSender[T], AsyncReceiver[T]] { /* ... */ }
 template[T: type] where (isMovable(T))
+public func unboundedAsyncChannel() -> tuple[AsyncSender[T], AsyncReceiver[T]] { /* ... */ }
+template[T: type] where (isMovable(T))
+public func boundedAsyncChannel(capacity: usize) -> tuple[AsyncSender[T], AsyncReceiver[T]] { /* ... */ } // capacity == 0 触发契约陷阱
+template[T: type] where (isMovable(T))
 public func asyncOneshot() -> tuple[AsyncOneshotSender[T], AsyncOneshotReceiver[T]] { /* ... */ }
 ```
 
-`AsyncNotify`、`AsyncSemaphore`、`AsyncMutex[T]` 与 `asyncChannel` 通过 `DeferAction` 与 `CompletionSource.tryComplete` 保证取消安全：在取消与唤醒并发交错时，未交付的许可或唤醒令牌会自动接力给下一个等待者或归还池中，不丢失唤醒也不泄露许可。`AsyncOneshotSender[T]` 与 `AsyncOneshotReceiver[T]` 不可拷贝，`send(self, value: T) -> bool` 与 `recv(self) -> Task[optional[T]]` 按值消费句柄以保证单次消费契约。
+`AsyncNotify`、`AsyncSemaphore`、`AsyncMutex[T]`、`AsyncRwLock[T]`、`AsyncBarrier`、`AsyncOnceCell[T]` 与 `asyncChannel` 均为取消安全实现：`AsyncNotify.notified()` 仅在任务首次受驱动时消费存储许可（销毁冷任务不丢失许可），`notifyAll()` 通过 `SeqCst` 栅栏防止广播唤醒丢失；在取消与唤醒并发交错时，`DeferAction` 与 `CompletionSource.tryComplete` 会将未交付的许可或唤醒令牌接力给下一个等待者或归还状态中，不丢失唤醒也不泄露许可。`AsyncMutex.tryLock` 返回的守卫同样参与静态[守卫丢弃与跨挂起检查](../semantic/04-calls-and-lifecycle.md#drop-guard-checks)。`AsyncOneshotSender[T]` 与 `AsyncOneshotReceiver[T]` 不可拷贝，`send(self, value: T) -> bool` 与 `recv(self) -> Task[optional[T]]` 按值消费句柄以保证单次消费契约。

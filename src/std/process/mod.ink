@@ -1,8 +1,10 @@
 // std.process — Process lifecycle, child process spawning with dedicated piped stdio handles, deadlock-free output draining, exit status, and Ctrl-C hook.
 
-from std.core import Result, fromUtf8Lossy;
+from std.core import Debug, Display, Result, TextSink, fromUtf8Lossy;
 from std.collections import List;
 from std.io import Closer, IoError, IoErrorKind, Reader, Writer, checkOsSize, checkOsUnit;
+from std.path import Path, PathBuf;
+from std.platform import isWindowsHost;
 
 #[abi("C"), linkImport("__ink_proc_pid")]
 private func rtProcPid() -> u32;
@@ -197,12 +199,38 @@ public enum Stdio {
     case Inherit = 0, Null = 1, Piped = 2;
 }
 
-public struct ExitStatus {
+public struct ExitStatus : Display, Debug {
     public var exitCode: i32;
 
     public func __construct__(&self, exitCode: i32 = 0) -> void { self.exitCode = exitCode; }
     public func code(&const self) -> i32 { return self.exitCode; }
     public func success(&const self) -> bool { return self.exitCode == 0; }
+
+    // On POSIX, returns the terminating signal number when the child was killed by a signal (encoded as 128 + sig).
+    public func signal(&const self) -> optional[i32] {
+        if (!isWindowsHost() && self.exitCode > 128 && self.exitCode <= 255) {
+            return optional[i32](self.exitCode - 128);
+        }
+        return optional[i32]();
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        const sig = self.signal();
+        if (sig.hasValue()) {
+            out.writeStr("signal: ");
+            out.writeStr(sig.value().toString());
+        } else {
+            out.writeStr("exit status: ");
+            out.writeStr(self.exitCode.toString());
+        }
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("ExitStatus(");
+        out.writeStr(self.exitCode.toString());
+        out.writeStr(")");
+    }
+
     public func __eq__(&const self, other: &const Self) -> bool { return self.exitCode == other.exitCode; }
 }
 
@@ -340,6 +368,8 @@ public struct Child {
             if (outFd >= 0) { _ = rtPipeClose(outFd, addrOf(closeErr)); }
             if (errFd >= 0) { _ = rtPipeClose(errFd, addrOf(closeErr)); }
             if (rc != 0) {
+                // Still reap the child handle to avoid leaving a POSIX zombie process.
+                _ = owned.wait();
                 return Result[Output, IoError].err(IoError.fromOsError(drainErr));
             }
         }
@@ -395,6 +425,7 @@ public struct Command {
     private var envVals: List[optional[string]]; // empty optional marks explicit env removal
     private var clearEnvFlag: bool;
     private var stdinCfg: Stdio;
+    private var stdinExplicit: bool;
     private var stdoutCfg: Stdio;
     private var stderrCfg: Stdio;
 
@@ -406,6 +437,7 @@ public struct Command {
         self.envVals = List[optional[string]]();
         self.clearEnvFlag = false;
         self.stdinCfg = Stdio.Inherit;
+        self.stdinExplicit = false;
         self.stdoutCfg = Stdio.Inherit;
         self.stderrCfg = Stdio.Inherit;
     }
@@ -424,6 +456,16 @@ public struct Command {
 
     public func currentDir(&self, dir: string) -> &Self {
         self.cwd = move(dir);
+        return self;
+    }
+
+    public func currentDir(&self, dir: &const PathBuf) -> &Self {
+        self.cwd = dir.toString();
+        return self;
+    }
+
+    public func currentDir(&self, dir: &const Path) -> &Self {
+        self.cwd = dir.toString();
         return self;
     }
 
@@ -446,7 +488,7 @@ public struct Command {
         return self;
     }
 
-    public func stdin(&self, cfg: Stdio) -> &Self { self.stdinCfg = cfg; return self; }
+    public func stdin(&self, cfg: Stdio) -> &Self { self.stdinCfg = cfg; self.stdinExplicit = true; return self; }
     public func stdout(&self, cfg: Stdio) -> &Self { self.stdoutCfg = cfg; return self; }
     public func stderr(&self, cfg: Stdio) -> &Self { self.stderrCfg = cfg; return self; }
 
@@ -515,7 +557,8 @@ public struct Command {
     }
 
     public func output(&const self) -> Result[Output, IoError] {
-        var cRes = self.spawnWithStdio(self.stdinCfg, Stdio.Piped, Stdio.Piped);
+        const effectiveStdin = if (self.stdinExplicit) self.stdinCfg else Stdio.Null;
+        var cRes = self.spawnWithStdio(effectiveStdin, Stdio.Piped, Stdio.Piped);
         if (cRes.isErr()) {
             return Result[Output, IoError].err(cRes.takeError());
         }

@@ -1,6 +1,6 @@
 // std.fmt.strconv — Strict integer, floating-point, and boolean parsing and radix formatting.
 
-from std.core import Error, Result, fromUtf8Unchecked;
+from std.core import Debug, Display, Error, Result, TextSink, fromUtf8Unchecked;
 from std.core.util import formatSignedRadixBytes, formatUnsignedRadixBytes;
 
 #[abi("C"), linkImport("__ink_parse_f32")]
@@ -13,7 +13,7 @@ public enum ParseIntErrorKind {
     case Empty, InvalidDigit, PosOverflow, NegOverflow, InvalidRadix;
 }
 
-public struct ParseIntError : Error {
+public struct ParseIntError : Error, Display, Debug {
     public var kind: ParseIntErrorKind;
 
     public func __construct__(&self, kind: ParseIntErrorKind) -> void {
@@ -34,15 +34,31 @@ public struct ParseIntError : Error {
         return cast[i32](self.kind) + 1;
     }
 
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("ParseIntError(");
+        out.writeStr(self.message());
+        out.writeStr(")");
+    }
+
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.kind == other.kind;
     }
 }
 
-public struct ParseFloatError : Error {
+public enum ParseFloatErrorKind {
+    case Empty, InvalidSyntax, Overflow;
+}
+
+public struct ParseFloatError : Error, Display, Debug {
+    public var kind: ParseFloatErrorKind;
     public var msg: string;
 
-    public func __construct__(&self, msg: string = "invalid floating-point literal") -> void {
+    public func __construct__(&self, msg: string = "invalid floating-point literal", kind: ParseFloatErrorKind = ParseFloatErrorKind.InvalidSyntax) -> void {
+        self.kind = kind;
         self.msg = move(msg);
     }
 
@@ -51,15 +67,25 @@ public struct ParseFloatError : Error {
     }
 
     public func code(&const self) -> i32 {
-        return 1;
+        return cast[i32](self.kind) + 1;
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.msg);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("ParseFloatError(");
+        out.writeStr(self.msg);
+        out.writeStr(")");
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
-        return self.msg == other.msg;
+        return self.kind == other.kind && self.msg == other.msg;
     }
 }
 
-public struct ParseBoolError : Error {
+public struct ParseBoolError : Error, Display, Debug {
     public func __construct__(&self) -> void {}
 
     public func message(&const self) -> string {
@@ -70,9 +96,34 @@ public struct ParseBoolError : Error {
         return 1;
     }
 
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("ParseBoolError(expected 'true' or 'false')");
+    }
+
     public func __eq__(&const self, _: &const Self) -> bool {
         return true;
     }
+}
+
+private func truncateFloatSnippet(s: &const string) -> string {
+    const b = s.bytes();
+    const n = b.len();
+    if (n <= 64) {
+        return s;
+    }
+    var cut: usize = 64;
+    while (cut > 0 && (b.getUnchecked(cut) & 0xC0) == 0x80) {
+        cut -= 1;
+    }
+    var sub = s.sliceUtf8(0, cut);
+    if (sub.isOk()) {
+        return sub.take() + "...";
+    }
+    return "...";
 }
 
 private func decodeDigit(b: u8, radix: u32) -> optional[u32] {
@@ -225,37 +276,49 @@ public func parseU32(s: &const string, radix: u32 = 10) -> Result[u32, ParseIntE
 public func parseUsize(s: &const string, radix: u32 = 10) -> Result[usize, ParseIntError] { return parseInt[usize](s, radix); }
 
 public func parseF64Bytes(bytes: slice[u8]) -> Result[f64, ParseFloatError] {
+    if (bytes.len() == 0) {
+        return Result[f64, ParseFloatError].err(ParseFloatError("cannot parse f64 from empty input", ParseFloatErrorKind.Empty));
+    }
     var out: f64 = 0.0;
     if (rtParseF64(bytes.asPtr(), bytes.len(), addrOf(out))) {
         return Result[f64, ParseFloatError].ok(out);
     }
-    return Result[f64, ParseFloatError].err(ParseFloatError("invalid f64 literal"));
+    return Result[f64, ParseFloatError].err(ParseFloatError("invalid f64 literal", ParseFloatErrorKind.InvalidSyntax));
 }
 
 public func parseF64(s: &const string) -> Result[f64, ParseFloatError] {
     const b = s.bytes();
+    if (b.len() == 0) {
+        return Result[f64, ParseFloatError].err(ParseFloatError("cannot parse f64 from empty string", ParseFloatErrorKind.Empty));
+    }
     var out: f64 = 0.0;
     if (rtParseF64(b.asPtr(), b.len(), addrOf(out))) {
         return Result[f64, ParseFloatError].ok(out);
     }
-    return Result[f64, ParseFloatError].err(ParseFloatError("invalid f64 literal: " + s));
+    return Result[f64, ParseFloatError].err(ParseFloatError("invalid f64 literal: " + truncateFloatSnippet(s), ParseFloatErrorKind.InvalidSyntax));
 }
 
 public func parseF32Bytes(bytes: slice[u8]) -> Result[f32, ParseFloatError] {
+    if (bytes.len() == 0) {
+        return Result[f32, ParseFloatError].err(ParseFloatError("cannot parse f32 from empty input", ParseFloatErrorKind.Empty));
+    }
     var out: f32 = 0.0;
     if (rtParseF32(bytes.asPtr(), bytes.len(), addrOf(out))) {
         return Result[f32, ParseFloatError].ok(out);
     }
-    return Result[f32, ParseFloatError].err(ParseFloatError("invalid f32 literal"));
+    return Result[f32, ParseFloatError].err(ParseFloatError("invalid f32 literal", ParseFloatErrorKind.InvalidSyntax));
 }
 
 public func parseF32(s: &const string) -> Result[f32, ParseFloatError] {
     const b = s.bytes();
+    if (b.len() == 0) {
+        return Result[f32, ParseFloatError].err(ParseFloatError("cannot parse f32 from empty string", ParseFloatErrorKind.Empty));
+    }
     var out: f32 = 0.0;
     if (rtParseF32(b.asPtr(), b.len(), addrOf(out))) {
         return Result[f32, ParseFloatError].ok(out);
     }
-    return Result[f32, ParseFloatError].err(ParseFloatError("invalid f32 literal: " + s));
+    return Result[f32, ParseFloatError].err(ParseFloatError("invalid f32 literal: " + truncateFloatSnippet(s), ParseFloatErrorKind.InvalidSyntax));
 }
 
 public func parseBool(s: &const string) -> Result[bool, ParseBoolError] {

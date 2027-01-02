@@ -1,10 +1,9 @@
 // std.fs — Cross-platform filesystem operations, RAII File, Metadata, OpenOptions, and directory traversal.
 
-from std.core import Result, fromUtf8, fromUtf8Lossy, zeroed;
-from std.platform import isWindowsHost;
+from std.core import Debug, Result, TextSink, fromUtf8, fromUtf8Lossy, zeroed;
 from std.collections import List;
 from std.io import Closer, IoError, IoErrorKind, Reader, SeekFrom, SeekOrigin, Seeker, Writer, checkOsSize, checkOsUnit, queryPalString, writeAll;
-from std.path import PathBuf;
+from std.path import Path, PathBuf;
 from std.time import SystemTime;
 
 private comptime const OpenFlagRead: u32 = 1;
@@ -72,6 +71,24 @@ private func rtFsRemoveFile(pathPtr: *const u8, pathLen: usize, outErr: *i32) ->
 #[abi("C"), linkImport("__ink_fs_remove_dir")]
 private func rtFsRemoveDir(pathPtr: *const u8, pathLen: usize, outErr: *i32) -> i32;
 
+#[abi("C"), linkImport("__ink_fs_remove_dir_all")]
+private func rtFsRemoveDirAll(pathPtr: *const u8, pathLen: usize, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_fs_read_at")]
+private func rtFsReadAt(handle: i64, offset: u64, buf: *u8, len: usize, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_fs_write_at")]
+private func rtFsWriteAt(handle: i64, offset: u64, buf: *const u8, len: usize, outErr: *i32) -> isize;
+
+#[abi("C"), linkImport("__ink_fs_try_clone")]
+private func rtFsTryClone(handle: i64, outErr: *i32) -> i64;
+
+#[abi("C"), linkImport("__ink_fs_set_readonly")]
+private func rtFsSetReadonly(pathPtr: *const u8, pathLen: usize, readonly: u8, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_fs_set_mode")]
+private func rtFsSetMode(pathPtr: *const u8, pathLen: usize, mode: u32, outErr: *i32) -> i32;
+
 #[abi("C"), linkImport("__ink_fs_rename")]
 private func rtFsRename(oldPtr: *const u8, oldLen: usize, newPtr: *const u8, newLen: usize, outErr: *i32) -> i32;
 
@@ -116,7 +133,16 @@ private func fileTypeFromCode(code: u32) -> FileType {
     }
 }
 
-public struct Metadata {
+private func fileTypeName(ft: FileType) -> string {
+    switch (ft) {
+        case FileType.File: { return "File"; }
+        case FileType.Directory: { return "Directory"; }
+        case FileType.Symlink: { return "Symlink"; }
+        case FileType.Other: { return "Other"; }
+    }
+}
+
+public struct Metadata : Debug {
     public var size: u64;
     public var fileType: FileType;
     public var readonly: bool;
@@ -138,6 +164,24 @@ public struct Metadata {
     public func isFile(&const self) -> bool { return self.fileType == FileType.File; }
     public func isDir(&const self) -> bool { return self.fileType == FileType.Directory; }
     public func isSymlink(&const self) -> bool { return self.fileType == FileType.Symlink; }
+
+    // Returns None when the host filesystem does not report file creation/birthtime timestamps.
+    public func createdOpt(&const self) -> optional[SystemTime] {
+        if (self.created.unixSeconds() == 0 && self.created.subsecNanos() == 0) {
+            return optional[SystemTime]();
+        }
+        return optional[SystemTime](self.created);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Metadata(fileType=");
+        out.writeStr(fileTypeName(self.fileType));
+        out.writeStr(", size=");
+        out.writeStr(self.size.toString());
+        out.writeStr(", readonly=");
+        out.writeStr(if (self.readonly) "true" else "false");
+        out.writeStr(")");
+    }
 }
 
 // ============================================================================
@@ -197,6 +241,14 @@ public struct OpenOptions {
         }
         return Result[File, IoError].ok(File.fromRawHandle(h));
     }
+
+    public func open(&const self, path: &const PathBuf) -> Result[File, IoError] {
+        return self.open(path.asString());
+    }
+
+    public func open(&const self, path: &const Path) -> Result[File, IoError] {
+        return self.open(path.asString());
+    }
 }
 
 private func closedFileError() -> IoError {
@@ -221,17 +273,26 @@ public struct File : Reader, Writer, Seeker, Closer {
         return opts.open(path);
     }
 
+    public static func open(path: &const PathBuf) -> Result[File, IoError] { return Self.open(path.asString()); }
+    public static func open(path: &const Path) -> Result[File, IoError] { return Self.open(path.asString()); }
+
     public static func create(path: &const string) -> Result[File, IoError] {
         var opts = OpenOptions();
         _ = opts.write(true).create(true).truncate(true);
         return opts.open(path);
     }
 
+    public static func create(path: &const PathBuf) -> Result[File, IoError] { return Self.create(path.asString()); }
+    public static func create(path: &const Path) -> Result[File, IoError] { return Self.create(path.asString()); }
+
     public static func createNew(path: &const string) -> Result[File, IoError] {
         var opts = OpenOptions();
         _ = opts.read(true).write(true).createNew(true);
         return opts.open(path);
     }
+
+    public static func createNew(path: &const PathBuf) -> Result[File, IoError] { return Self.createNew(path.asString()); }
+    public static func createNew(path: &const Path) -> Result[File, IoError] { return Self.createNew(path.asString()); }
 
     public func isOpen(&const self) -> bool { return self.handle >= 0; }
     public func rawHandle(&const self) -> i64 { return self.handle; }
@@ -255,6 +316,30 @@ public struct File : Reader, Writer, Seeker, Closer {
         if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
         var err: i32 = 0;
         return checkOsSize(rtFsWrite(self.handle, buf.asPtr(), buf.len(), addrOf(err)), err);
+    }
+
+    public func readAt(&const self, offset: u64, buf: mut_slice[u8]) -> Result[usize, IoError] {
+        if (self.handle < 0) { return Result[usize, IoError].err(closedFileError()); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        return checkOsSize(rtFsReadAt(self.handle, offset, buf.asMutPtr(), buf.len(), addrOf(err)), err);
+    }
+
+    public func writeAt(&const self, offset: u64, buf: slice[u8]) -> Result[usize, IoError] {
+        if (self.handle < 0) { return Result[usize, IoError].err(closedFileError()); }
+        if (buf.len() == 0) { return Result[usize, IoError].ok(0); }
+        var err: i32 = 0;
+        return checkOsSize(rtFsWriteAt(self.handle, offset, buf.asPtr(), buf.len(), addrOf(err)), err);
+    }
+
+    public func tryClone(&const self) -> Result[File, IoError] {
+        if (self.handle < 0) { return Result[File, IoError].err(closedFileError()); }
+        var err: i32 = 0;
+        const dup = rtFsTryClone(self.handle, addrOf(err));
+        if (dup < 0) {
+            return Result[File, IoError].err(IoError.fromOsError(err));
+        }
+        return Result[File, IoError].ok(File.fromRawHandle(dup));
     }
 
     public func seek(&self, pos: SeekFrom) -> Result[u64, IoError] {
@@ -335,7 +420,7 @@ public struct File : Reader, Writer, Seeker, Closer {
 // Directory traversal: DirEntry & ReadDir
 // ============================================================================
 
-public struct DirEntry {
+public struct DirEntry : Debug {
     public var fileName: string;
     public var path: PathBuf;
     public var fileType: FileType;
@@ -343,6 +428,14 @@ public struct DirEntry {
     public func isFile(&const self) -> bool { return self.fileType == FileType.File; }
     public func isDir(&const self) -> bool { return self.fileType == FileType.Directory; }
     public func isSymlink(&const self) -> bool { return self.fileType == FileType.Symlink; }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("DirEntry(path=\"");
+        out.writeStr(self.path.asString());
+        out.writeStr("\", fileType=");
+        out.writeStr(fileTypeName(self.fileType));
+        out.writeStr(")");
+    }
 }
 
 #[noncopyable]
@@ -381,6 +474,8 @@ public struct ReadDir {
                 return optional[Result[DirEntry, IoError]]();
             }
             if (status < 0) {
+                rtFsDirClose(self.iter);
+                self.iter = nullptr;
                 return optional[Result[DirEntry, IoError]](Result[DirEntry, IoError].err(IoError.fromOsError(err)));
             }
             const view: slice[u8] = self.buf;
@@ -475,7 +570,12 @@ public func writeFile(path: &const string, data: slice[u8]) -> Result[tuple[], I
         return Result[tuple[], IoError].err(fRes.takeError());
     }
     var file = fRes.take();
-    return writeAll(file, data);
+    var w = writeAll(file, data);
+    if (w.isErr()) {
+        _ = file.close();
+        return w;
+    }
+    return file.close();
 }
 
 public func writeString(path: &const string, text: &const string) -> Result[tuple[], IoError] {
@@ -490,7 +590,12 @@ public func appendFile(path: &const string, data: slice[u8]) -> Result[tuple[], 
         return Result[tuple[], IoError].err(fRes.takeError());
     }
     var file = fRes.take();
-    return writeAll(file, data);
+    var w = writeAll(file, data);
+    if (w.isErr()) {
+        _ = file.close();
+        return w;
+    }
+    return file.close();
 }
 
 private func statPath(path: &const string, followLinks: u8) -> Result[Metadata, IoError] {
@@ -507,6 +612,17 @@ public func metadata(path: &const string) -> Result[Metadata, IoError] { return 
 public func symlinkMetadata(path: &const string) -> Result[Metadata, IoError] { return statPath(path, 0); }
 public func exists(path: &const string) -> bool { return metadata(path).isOk(); }
 
+public func tryExists(path: &const string) -> Result[bool, IoError] {
+    var m = metadata(path);
+    if (m.isOk()) {
+        return Result[bool, IoError].ok(true);
+    }
+    if (m.error().kind == IoErrorKind.NotFound) {
+        return Result[bool, IoError].ok(false);
+    }
+    return Result[bool, IoError].err(m.takeError());
+}
+
 public func isFile(path: &const string) -> bool {
     const m = metadata(path);
     return m.isOk() && m.value().isFile();
@@ -515,6 +631,18 @@ public func isFile(path: &const string) -> bool {
 public func isDir(path: &const string) -> bool {
     const m = metadata(path);
     return m.isOk() && m.value().isDir();
+}
+
+public func setReadonly(path: &const string, readonly: bool) -> Result[tuple[], IoError] {
+    const pb = path.bytes();
+    var err: i32 = 0;
+    return checkOsUnit(rtFsSetReadonly(pb.asPtr(), pb.len(), if (readonly) cast[u8](1) else cast[u8](0), addrOf(err)), err);
+}
+
+public func setPermissions(path: &const string, mode: u32) -> Result[tuple[], IoError] {
+    const pb = path.bytes();
+    var err: i32 = 0;
+    return checkOsUnit(rtFsSetMode(pb.asPtr(), pb.len(), mode, addrOf(err)), err);
 }
 
 public func createDir(path: &const string) -> Result[tuple[], IoError] {
@@ -527,31 +655,32 @@ public func createDirAll(path: &const string) -> Result[tuple[], IoError] {
     if (path.isEmpty()) {
         return Result[tuple[], IoError].err(IoError(IoErrorKind.InvalidInput, "failed to create directory with empty path"));
     }
-    if (isDir(path)) {
+    const normalized = PathBuf(path).normalize().toString();
+    if (isDir(normalized)) {
         return Result[tuple[], IoError].ok(());
     }
-    var firstTry = createDir(path);
+    var firstTry = createDir(normalized);
     if (firstTry.isOk()) {
         return firstTry;
     }
-    if (firstTry.error().kind == IoErrorKind.AlreadyExists && isDir(path)) {
+    if (firstTry.error().kind == IoErrorKind.AlreadyExists && isDir(normalized)) {
         return Result[tuple[], IoError].ok(());
     }
     if (firstTry.error().kind != IoErrorKind.NotFound) {
         return firstTry;
     }
-    const parentOpt = PathBuf(path).parent();
+    const parentOpt = PathBuf(normalized).parent();
     if (parentOpt.hasValue() && !parentOpt.value().isEmpty()) {
         const parentStr = parentOpt.value().toString();
-        if (parentStr != path) {
+        if (parentStr != normalized) {
             var pRes = createDirAll(parentStr);
             if (pRes.isErr()) {
                 return pRes;
             }
         }
     }
-    var retry = createDir(path);
-    if (retry.isErr() && retry.error().kind == IoErrorKind.AlreadyExists && isDir(path)) {
+    var retry = createDir(normalized);
+    if (retry.isErr() && retry.error().kind == IoErrorKind.AlreadyExists && isDir(normalized)) {
         return Result[tuple[], IoError].ok(());
     }
     return retry;
@@ -569,19 +698,6 @@ public func removeDir(path: &const string) -> Result[tuple[], IoError] {
     return checkOsUnit(rtFsRemoveDir(pb.asPtr(), pb.len(), addrOf(err)), err);
 }
 
-private func removeSymlinkEntry(path: &const string) -> Result[tuple[], IoError] {
-    var rf = removeFile(path);
-    if (rf.isOk() || !isWindowsHost()) {
-        return rf;
-    }
-    // Windows directory symlinks and junctions require RemoveDirectoryW rather than DeleteFileW.
-    var rd = removeDir(path);
-    if (rd.isOk()) {
-        return rd;
-    }
-    return rf;
-}
-
 public func readDir(path: &const string) -> Result[ReadDir, IoError] {
     const pb = path.bytes();
     var err: i32 = 0;
@@ -592,73 +708,11 @@ public func readDir(path: &const string) -> Result[ReadDir, IoError] {
     return Result[ReadDir, IoError].ok(ReadDir(iter, PathBuf(path)));
 }
 
-private func stripTrailingSepsForStat(path: &const string) -> string {
-    const b = path.bytes();
-    const n = b.len();
-    if (n == 0) {
-        return path;
-    }
-    var rootMin: usize = 1;
-    if (isWindowsHost()) {
-        if (n >= 3 && ((b.getUnchecked(0) >= 65 && b.getUnchecked(0) <= 90) || (b.getUnchecked(0) >= 97 && b.getUnchecked(0) <= 122)) && b.getUnchecked(1) == 58 && (b.getUnchecked(2) == 47 || b.getUnchecked(2) == 92)) {
-            rootMin = 3;
-        }
-    }
-    var end = n;
-    while (end > rootMin && (b.getUnchecked(end - 1) == 47 || (isWindowsHost() && b.getUnchecked(end - 1) == 92))) {
-        end -= 1;
-    }
-    if (end == n) {
-        return path;
-    }
-    var sliced = path.sliceUtf8(0, end);
-    return if (sliced.isOk()) sliced.take() else fromUtf8Lossy(b[0..end]);
-}
-
+// TOCTOU-hardened recursive directory removal backed by fd-relative openat/unlinkat on POSIX and reparse-safe handles on Windows.
 public func removeDirAll(path: &const string) -> Result[tuple[], IoError] {
-    // Strip trailing separators first so "link_to_dir/" inspects the symlink itself instead of following it.
-    const target = stripTrailingSepsForStat(path);
-    var rootMeta = symlinkMetadata(target);
-    if (rootMeta.isErr()) {
-        return Result[tuple[], IoError].err(rootMeta.takeError());
-    }
-    if (rootMeta.value().isSymlink()) {
-        return removeSymlinkEntry(target);
-    }
-    var iterRes = readDir(target);
-    if (iterRes.isErr()) {
-        return Result[tuple[], IoError].err(iterRes.takeError());
-    }
-    var iter = iterRes.take();
-    while (true) {
-        var nextOpt = iter.next();
-        if (!nextOpt.hasValue()) {
-            break;
-        }
-        var entryRes = nextOpt.take();
-        if (entryRes.isErr()) {
-            return Result[tuple[], IoError].err(entryRes.takeError());
-        }
-        const entry = entryRes.take();
-        const childPath = entry.path.toString();
-        if (entry.isSymlink()) {
-            var rl = removeSymlinkEntry(childPath);
-            if (rl.isErr()) {
-                return rl;
-            }
-        } elif (entry.isDir()) {
-            var sub = removeDirAll(childPath);
-            if (sub.isErr()) {
-                return sub;
-            }
-        } else {
-            var rf = removeFile(childPath);
-            if (rf.isErr()) {
-                return rf;
-            }
-        }
-    }
-    return removeDir(target);
+    const pb = path.bytes();
+    var err: i32 = 0;
+    return checkOsUnit(rtFsRemoveDirAll(pb.asPtr(), pb.len(), addrOf(err)), err);
 }
 
 public func rename(oldPath: &const string, newPath: &const string) -> Result[tuple[], IoError] {
@@ -710,3 +764,58 @@ public func canonicalize(path: &const string) -> Result[PathBuf, IoError] {
     }
     return Result[PathBuf, IoError].ok(PathBuf(r.take()));
 }
+
+// ============================================================================
+// PathBuf and Path overloads for ergonomic path interop
+// ============================================================================
+
+public func readFile(path: &const PathBuf) -> Result[List[u8], IoError] { return readFile(path.asString()); }
+public func readFile(path: &const Path) -> Result[List[u8], IoError] { return readFile(path.asString()); }
+public func readToString(path: &const PathBuf) -> Result[string, IoError] { return readToString(path.asString()); }
+public func readToString(path: &const Path) -> Result[string, IoError] { return readToString(path.asString()); }
+public func writeFile(path: &const PathBuf, data: slice[u8]) -> Result[tuple[], IoError] { return writeFile(path.asString(), data); }
+public func writeFile(path: &const Path, data: slice[u8]) -> Result[tuple[], IoError] { return writeFile(path.asString(), data); }
+public func writeString(path: &const PathBuf, text: &const string) -> Result[tuple[], IoError] { return writeString(path.asString(), text); }
+public func writeString(path: &const Path, text: &const string) -> Result[tuple[], IoError] { return writeString(path.asString(), text); }
+public func appendFile(path: &const PathBuf, data: slice[u8]) -> Result[tuple[], IoError] { return appendFile(path.asString(), data); }
+public func appendFile(path: &const Path, data: slice[u8]) -> Result[tuple[], IoError] { return appendFile(path.asString(), data); }
+public func metadata(path: &const PathBuf) -> Result[Metadata, IoError] { return metadata(path.asString()); }
+public func metadata(path: &const Path) -> Result[Metadata, IoError] { return metadata(path.asString()); }
+public func symlinkMetadata(path: &const PathBuf) -> Result[Metadata, IoError] { return symlinkMetadata(path.asString()); }
+public func symlinkMetadata(path: &const Path) -> Result[Metadata, IoError] { return symlinkMetadata(path.asString()); }
+public func exists(path: &const PathBuf) -> bool { return exists(path.asString()); }
+public func exists(path: &const Path) -> bool { return exists(path.asString()); }
+public func tryExists(path: &const PathBuf) -> Result[bool, IoError] { return tryExists(path.asString()); }
+public func tryExists(path: &const Path) -> Result[bool, IoError] { return tryExists(path.asString()); }
+public func isFile(path: &const PathBuf) -> bool { return isFile(path.asString()); }
+public func isFile(path: &const Path) -> bool { return isFile(path.asString()); }
+public func isDir(path: &const PathBuf) -> bool { return isDir(path.asString()); }
+public func isDir(path: &const Path) -> bool { return isDir(path.asString()); }
+public func setReadonly(path: &const PathBuf, readonly: bool) -> Result[tuple[], IoError] { return setReadonly(path.asString(), readonly); }
+public func setReadonly(path: &const Path, readonly: bool) -> Result[tuple[], IoError] { return setReadonly(path.asString(), readonly); }
+public func setPermissions(path: &const PathBuf, mode: u32) -> Result[tuple[], IoError] { return setPermissions(path.asString(), mode); }
+public func setPermissions(path: &const Path, mode: u32) -> Result[tuple[], IoError] { return setPermissions(path.asString(), mode); }
+public func createDir(path: &const PathBuf) -> Result[tuple[], IoError] { return createDir(path.asString()); }
+public func createDir(path: &const Path) -> Result[tuple[], IoError] { return createDir(path.asString()); }
+public func createDirAll(path: &const PathBuf) -> Result[tuple[], IoError] { return createDirAll(path.asString()); }
+public func createDirAll(path: &const Path) -> Result[tuple[], IoError] { return createDirAll(path.asString()); }
+public func removeFile(path: &const PathBuf) -> Result[tuple[], IoError] { return removeFile(path.asString()); }
+public func removeFile(path: &const Path) -> Result[tuple[], IoError] { return removeFile(path.asString()); }
+public func removeDir(path: &const PathBuf) -> Result[tuple[], IoError] { return removeDir(path.asString()); }
+public func removeDir(path: &const Path) -> Result[tuple[], IoError] { return removeDir(path.asString()); }
+public func removeDirAll(path: &const PathBuf) -> Result[tuple[], IoError] { return removeDirAll(path.asString()); }
+public func removeDirAll(path: &const Path) -> Result[tuple[], IoError] { return removeDirAll(path.asString()); }
+public func readDir(path: &const PathBuf) -> Result[ReadDir, IoError] { return readDir(path.asString()); }
+public func readDir(path: &const Path) -> Result[ReadDir, IoError] { return readDir(path.asString()); }
+public func rename(oldPath: &const PathBuf, newPath: &const PathBuf) -> Result[tuple[], IoError] { return rename(oldPath.asString(), newPath.asString()); }
+public func rename(oldPath: &const Path, newPath: &const Path) -> Result[tuple[], IoError] { return rename(oldPath.asString(), newPath.asString()); }
+public func copyFile(srcPath: &const PathBuf, dstPath: &const PathBuf) -> Result[tuple[], IoError] { return copyFile(srcPath.asString(), dstPath.asString()); }
+public func copyFile(srcPath: &const Path, dstPath: &const Path) -> Result[tuple[], IoError] { return copyFile(srcPath.asString(), dstPath.asString()); }
+public func symlink(target: &const PathBuf, linkPath: &const PathBuf, isDirLink: bool = false) -> Result[tuple[], IoError] { return symlink(target.asString(), linkPath.asString(), isDirLink); }
+public func symlink(target: &const Path, linkPath: &const Path, isDirLink: bool = false) -> Result[tuple[], IoError] { return symlink(target.asString(), linkPath.asString(), isDirLink); }
+public func hardLink(srcPath: &const PathBuf, dstPath: &const PathBuf) -> Result[tuple[], IoError] { return hardLink(srcPath.asString(), dstPath.asString()); }
+public func hardLink(srcPath: &const Path, dstPath: &const Path) -> Result[tuple[], IoError] { return hardLink(srcPath.asString(), dstPath.asString()); }
+public func readLink(path: &const PathBuf) -> Result[PathBuf, IoError] { return readLink(path.asString()); }
+public func readLink(path: &const Path) -> Result[PathBuf, IoError] { return readLink(path.asString()); }
+public func canonicalize(path: &const PathBuf) -> Result[PathBuf, IoError] { return canonicalize(path.asString()); }
+public func canonicalize(path: &const Path) -> Result[PathBuf, IoError] { return canonicalize(path.asString()); }

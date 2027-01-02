@@ -3,6 +3,7 @@
 from std.atomic import Atomic, MemoryOrder;
 from std.collections import Deque, List;
 from std.concurrency import RawMutex;
+from std.core import trapContractAssertion;
 from std.memory import Arc;
 from std.task import CompletionSource, Task, fromCallback;
 from .sync import DeferAction, WaitQueue;
@@ -261,21 +262,23 @@ private async func immediateNoneTask() -> Task[optional[T]] {
 
 template[T: type] where (isMovable(T))
 public struct AsyncSender {
-    private var state: Arc[AsyncChanState[T]];
-    private var active: bool;
+    private var state: optional[Arc[AsyncChanState[T]]];
+
+    private func __construct__(&self) -> void {
+        self.state = optional[Arc[AsyncChanState[T]]]();
+    }
 
     private func __construct__(&self, state: Arc[AsyncChanState[T]]) -> void {
-        self.state = move(state);
-        self.active = true;
+        self.state = optional[Arc[AsyncChanState[T]]](move(state));
     }
 
     private func releaseSender(&self) -> void {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return;
         }
-        self.active = false;
-        if (self.state.strongCount() > 0) {
-            const s: &const AsyncChanState[T] = self.state.get();
+        var owned = self.state.take();
+        if (owned.strongCount() > 0) {
+            const s: &const AsyncChanState[T] = owned.get();
             var recvToWake = List[CompletionSource[DeferAction]]();
             var sendToWake = List[CompletionSource[DeferAction]]();
             {
@@ -296,10 +299,10 @@ public struct AsyncSender {
     }
 
     public func trySend(&const self, value: T) -> bool {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return false;
         }
-        const s: &const AsyncChanState[T] = self.state.get();
+        const s: &const AsyncChanState[T] = self.state.value().get();
         var hasWaiter = false;
         {
             var g = s.mtx.lock();
@@ -311,23 +314,23 @@ public struct AsyncSender {
             hasWaiter = !s.recvWaiters.isEmpty();
         }
         if (hasWaiter) {
-            wakeOneChanWaiter[T](self.state, true);
+            wakeOneChanWaiter[T](self.state.value(), true);
         }
         return true;
     }
 
     public func send(&const self, value: T) -> Task[bool] {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return immediateFalseTask();
         }
-        return sendToState[T](self.state.clone(), move(value));
+        return sendToState[T](self.state.value().clone(), move(value));
     }
 
     public func close(&const self) -> void {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return;
         }
-        const s: &const AsyncChanState[T] = self.state.get();
+        const s: &const AsyncChanState[T] = self.state.value().get();
         var recvToWake = List[CompletionSource[DeferAction]]();
         var sendToWake = List[CompletionSource[DeferAction]]();
         {
@@ -342,18 +345,16 @@ public struct AsyncSender {
     }
 
     public func clone(&const self) -> Self {
-        if (!self.active) {
-            var dead = Self(self.state.clone());
-            dead.active = false;
-            return dead;
+        if (!self.state.hasValue()) {
+            return Self();
         }
-        const s: &const AsyncChanState[T] = self.state.get();
+        const s: &const AsyncChanState[T] = self.state.value().get();
         {
             var g = s.mtx.lock();
             _ = &g;
             s.senderCount += 1;
         }
-        return Self(self.state.clone());
+        return Self(self.state.value().clone());
     }
 
     public func __copy__(&const self) -> Self {
@@ -365,15 +366,14 @@ public struct AsyncSender {
             return;
         }
         self.releaseSender();
-        if (other.active) {
-            const s: &const AsyncChanState[T] = other.state.get();
+        if (other.state.hasValue()) {
+            const s: &const AsyncChanState[T] = other.state.value().get();
             {
                 var g = s.mtx.lock();
                 _ = &g;
                 s.senderCount += 1;
             }
-            self.state = other.state.clone();
-            self.active = true;
+            self.state = optional[Arc[AsyncChanState[T]]](other.state.value().clone());
         }
     }
 
@@ -383,8 +383,6 @@ public struct AsyncSender {
         }
         self.releaseSender();
         swap(self.state, other.state);
-        self.active = other.active;
-        other.active = false;
     }
 
     public func __deinit__(&self) -> void {
@@ -394,21 +392,23 @@ public struct AsyncSender {
 
 template[T: type] where (isMovable(T))
 public struct AsyncReceiver {
-    private var state: Arc[AsyncChanState[T]];
-    private var active: bool;
+    private var state: optional[Arc[AsyncChanState[T]]];
+
+    private func __construct__(&self) -> void {
+        self.state = optional[Arc[AsyncChanState[T]]]();
+    }
 
     private func __construct__(&self, state: Arc[AsyncChanState[T]]) -> void {
-        self.state = move(state);
-        self.active = true;
+        self.state = optional[Arc[AsyncChanState[T]]](move(state));
     }
 
     private func releaseReceiver(&self) -> void {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return;
         }
-        self.active = false;
-        if (self.state.strongCount() > 0) {
-            const s: &const AsyncChanState[T] = self.state.get();
+        var owned = self.state.take();
+        if (owned.strongCount() > 0) {
+            const s: &const AsyncChanState[T] = owned.get();
             var sendToWake = List[CompletionSource[DeferAction]]();
             var recvToWake = List[CompletionSource[DeferAction]]();
             {
@@ -418,6 +418,7 @@ public struct AsyncReceiver {
                     s.receiverCount -= 1;
                     if (s.receiverCount == 0) {
                         s.closed = true;
+                        s.queue.clear();
                         sendToWake = s.sendWaiters.drainAll();
                         recvToWake = s.recvWaiters.drainAll();
                     }
@@ -429,10 +430,10 @@ public struct AsyncReceiver {
     }
 
     public func tryRecv(&const self) -> optional[T] {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return optional[T]();
         }
-        const s: &const AsyncChanState[T] = self.state.get();
+        const s: &const AsyncChanState[T] = self.state.value().get();
         var item = optional[T]();
         var hasWaiter = false;
         {
@@ -444,31 +445,29 @@ public struct AsyncReceiver {
             }
         }
         if (hasWaiter) {
-            wakeOneChanWaiter[T](self.state, false);
+            wakeOneChanWaiter[T](self.state.value(), false);
         }
         return item;
     }
 
     public func recv(&const self) -> Task[optional[T]] {
-        if (!self.active) {
+        if (!self.state.hasValue()) {
             return immediateNoneTask[T]();
         }
-        return recvFromState[T](self.state.clone());
+        return recvFromState[T](self.state.value().clone());
     }
 
     public func clone(&const self) -> Self {
-        if (!self.active) {
-            var dead = Self(self.state.clone());
-            dead.active = false;
-            return dead;
+        if (!self.state.hasValue()) {
+            return Self();
         }
-        const s: &const AsyncChanState[T] = self.state.get();
+        const s: &const AsyncChanState[T] = self.state.value().get();
         {
             var g = s.mtx.lock();
             _ = &g;
             s.receiverCount += 1;
         }
-        return Self(self.state.clone());
+        return Self(self.state.value().clone());
     }
 
     public func __copy__(&const self) -> Self {
@@ -480,15 +479,14 @@ public struct AsyncReceiver {
             return;
         }
         self.releaseReceiver();
-        if (other.active) {
-            const s: &const AsyncChanState[T] = other.state.get();
+        if (other.state.hasValue()) {
+            const s: &const AsyncChanState[T] = other.state.value().get();
             {
                 var g = s.mtx.lock();
                 _ = &g;
                 s.receiverCount += 1;
             }
-            self.state = other.state.clone();
-            self.active = true;
+            self.state = optional[Arc[AsyncChanState[T]]](other.state.value().clone());
         }
     }
 
@@ -498,8 +496,6 @@ public struct AsyncReceiver {
         }
         self.releaseReceiver();
         swap(self.state, other.state);
-        self.active = other.active;
-        other.active = false;
     }
 
     public func __deinit__(&self) -> void {
@@ -513,6 +509,19 @@ public func asyncChannel(capacity: usize = 0) -> tuple[AsyncSender[T], AsyncRece
     var rx = AsyncReceiver[T](st.clone());
     var tx = AsyncSender[T](move(st));
     return (move(tx), move(rx));
+}
+
+template[T: type] where (isMovable(T))
+public func unboundedAsyncChannel() -> tuple[AsyncSender[T], AsyncReceiver[T]] {
+    return asyncChannel[T](0);
+}
+
+template[T: type] where (isMovable(T))
+public func boundedAsyncChannel(capacity: usize) -> tuple[AsyncSender[T], AsyncReceiver[T]] {
+    if (capacity == 0) {
+        trapContractAssertion();
+    }
+    return asyncChannel[T](capacity);
 }
 
 // ============================================================================

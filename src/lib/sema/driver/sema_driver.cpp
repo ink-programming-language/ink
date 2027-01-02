@@ -637,6 +637,20 @@ namespace ink::sema
                 Ok &= DeclExpander::bindConcurrencyModuleDeclarations(Session, *ConcMod);
             }
         }
+        if (const auto DebugMod = Session.findModuleByPath(core::DebugModulePath); DebugMod && std::ranges::contains(Scc.Modules, *DebugMod))
+        {
+            if (const auto* SrcMod = Session.getSourceModule(*DebugMod); SrcMod != nullptr && SrcMod->packageName() == core::DebugModulePath && Session.options().AuthorizedStdPackage == core::DebugModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::IsDebugBuildFunc))
+            {
+                Ok &= DeclExpander::bindDebugModuleDeclarations(Session, *DebugMod);
+            }
+        }
+        if (const auto TaskSyncMod = Session.findModuleByPath(core::TaskSyncModulePath); TaskSyncMod && std::ranges::contains(Scc.Modules, *TaskSyncMod))
+        {
+            if (const auto* SrcMod = Session.getSourceModule(*TaskSyncMod); SrcMod != nullptr && SrcMod->packageName() == core::TaskModulePath && Session.options().AuthorizedStdPackage == core::TaskModulePath && !Session.wellKnownItems().isBound(WellKnownItemKind::AsyncMutexType))
+            {
+                Ok &= DeclExpander::bindTaskSyncModuleDeclarations(Session, *TaskSyncMod);
+            }
+        }
         // Register any custom AttributeDecl definitions in the SCC before Phase 1 template checks so companion record structs exist.
         const std::uint64_t ErrorsBefore = Session.diagEmitter().hardErrorCount();
         for (const ModuleId ModId : Scc.Modules)

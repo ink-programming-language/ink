@@ -65,9 +65,16 @@ public comptime const PHI_F32: f32 = 1.6180340;
 #[abi("C"), linkImport("__ink_f32_floor")] private func rtF32Floor(x: f32) -> f32;
 #[abi("C"), linkImport("__ink_f32_ceil")] private func rtF32Ceil(x: f32) -> f32;
 #[abi("C"), linkImport("__ink_f32_round")] private func rtF32Round(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_round_even")] private func rtF32RoundEven(x: f32) -> f32;
 #[abi("C"), linkImport("__ink_f32_trunc")] private func rtF32Trunc(x: f32) -> f32;
 #[abi("C"), linkImport("__ink_f32_fma")] private func rtF32Fma(a: f32, b: f32, c: f32) -> f32;
 #[abi("C"), linkImport("__ink_f32_copysign")] private func rtF32Copysign(mag: f32, sgn: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_nextafter")] private func rtF32Nextafter(x: f32, y: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_remainder")] private func rtF32Remainder(x: f32, y: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_erf")] private func rtF32Erf(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_erfc")] private func rtF32Erfc(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_lgamma")] private func rtF32Lgamma(x: f32) -> f32;
+#[abi("C"), linkImport("__ink_f32_tgamma")] private func rtF32Tgamma(x: f32) -> f32;
 
 #[abi("C"), linkImport("__ink_f64_sqrt")] private func rtF64Sqrt(x: f64) -> f64;
 #[abi("C"), linkImport("__ink_f64_cbrt")] private func rtF64Cbrt(x: f64) -> f64;
@@ -96,9 +103,20 @@ public comptime const PHI_F32: f32 = 1.6180340;
 #[abi("C"), linkImport("__ink_f64_floor")] private func rtF64Floor(x: f64) -> f64;
 #[abi("C"), linkImport("__ink_f64_ceil")] private func rtF64Ceil(x: f64) -> f64;
 #[abi("C"), linkImport("__ink_f64_round")] private func rtF64Round(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_round_even")] private func rtF64RoundEven(x: f64) -> f64;
 #[abi("C"), linkImport("__ink_f64_trunc")] private func rtF64Trunc(x: f64) -> f64;
 #[abi("C"), linkImport("__ink_f64_fma")] private func rtF64Fma(a: f64, b: f64, c: f64) -> f64;
 #[abi("C"), linkImport("__ink_f64_copysign")] private func rtF64Copysign(mag: f64, sgn: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_nextafter")] private func rtF64Nextafter(x: f64, y: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_remainder")] private func rtF64Remainder(x: f64, y: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_erf")] private func rtF64Erf(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_erfc")] private func rtF64Erfc(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_lgamma")] private func rtF64Lgamma(x: f64) -> f64;
+#[abi("C"), linkImport("__ink_f64_tgamma")] private func rtF64Tgamma(x: f64) -> f64;
+
+public enum FpCategory {
+    case Nan, Infinite, Zero, Subnormal, Normal;
+}
 
 // ============================================================================
 // IEEE-754 exact floating-point remainder fmod
@@ -201,7 +219,19 @@ comptime for (F in (f32, f64)) ${
         public func log10(&const self) -> F { comptime if (F == f32) ${ return rtF32Log10(self); } else ${ return rtF64Log10(self); } }
         public func log1p(&const self) -> F { comptime if (F == f32) ${ return rtF32Log1p(self); } else ${ return rtF64Log1p(self); } }
         public func log(&const self, base: F) -> F {
-            if (base <= 0.0) {
+            if (base <= 0.0 || base.isNan() || self.isNan()) {
+                comptime if (F == f32) ${ return f32.NAN; } else ${ return f64.NAN; }
+            }
+            if (base == 1.0) {
+                if (self == 1.0) {
+                    comptime if (F == f32) ${ return f32.NAN; } else ${ return f64.NAN; }
+                }
+                if (self > 1.0) {
+                    comptime if (F == f32) ${ return f32.INF; } else ${ return f64.INF; }
+                }
+                if (self > 0.0) {
+                    comptime if (F == f32) ${ return f32.NEG_INF; } else ${ return f64.NEG_INF; }
+                }
                 comptime if (F == f32) ${ return f32.NAN; } else ${ return f64.NAN; }
             }
             if (base == 2.0) {
@@ -214,6 +244,7 @@ comptime for (F in (f32, f64)) ${
         }
         public func sin(&const self) -> F { comptime if (F == f32) ${ return rtF32Sin(self); } else ${ return rtF64Sin(self); } }
         public func cos(&const self) -> F { comptime if (F == f32) ${ return rtF32Cos(self); } else ${ return rtF64Cos(self); } }
+        public func sinCos(&const self) -> tuple[F, F] { return (self.sin(), self.cos()); }
         public func tan(&const self) -> F { comptime if (F == f32) ${ return rtF32Tan(self); } else ${ return rtF64Tan(self); } }
         public func asin(&const self) -> F { comptime if (F == f32) ${ return rtF32Asin(self); } else ${ return rtF64Asin(self); } }
         public func acos(&const self) -> F { comptime if (F == f32) ${ return rtF32Acos(self); } else ${ return rtF64Acos(self); } }
@@ -228,10 +259,24 @@ comptime for (F in (f32, f64)) ${
         public func floor(&const self) -> F { comptime if (F == f32) ${ return rtF32Floor(self); } else ${ return rtF64Floor(self); } }
         public func ceil(&const self) -> F { comptime if (F == f32) ${ return rtF32Ceil(self); } else ${ return rtF64Ceil(self); } }
         public func round(&const self) -> F { comptime if (F == f32) ${ return rtF32Round(self); } else ${ return rtF64Round(self); } }
+        public func roundEven(&const self) -> F { comptime if (F == f32) ${ return rtF32RoundEven(self); } else ${ return rtF64RoundEven(self); } }
         public func trunc(&const self) -> F { comptime if (F == f32) ${ return rtF32Trunc(self); } else ${ return rtF64Trunc(self); } }
         public func fract(&const self) -> F { return self - self.trunc(); }
         public func mulAdd(&const self, a: F, b: F) -> F { comptime if (F == f32) ${ return rtF32Fma(self, a, b); } else ${ return rtF64Fma(self, a, b); } }
         public func copysign(&const self, sign: F) -> F { comptime if (F == f32) ${ return rtF32Copysign(self, sign); } else ${ return rtF64Copysign(self, sign); } }
+        public func nextafter(&const self, toward: F) -> F { comptime if (F == f32) ${ return rtF32Nextafter(self, toward); } else ${ return rtF64Nextafter(self, toward); } }
+        public func remainder(&const self, divisor: F) -> F { comptime if (F == f32) ${ return rtF32Remainder(self, divisor); } else ${ return rtF64Remainder(self, divisor); } }
+        public func erf(&const self) -> F { comptime if (F == f32) ${ return rtF32Erf(self); } else ${ return rtF64Erf(self); } }
+        public func erfc(&const self) -> F { comptime if (F == f32) ${ return rtF32Erfc(self); } else ${ return rtF64Erfc(self); } }
+        public func lgamma(&const self) -> F { comptime if (F == f32) ${ return rtF32Lgamma(self); } else ${ return rtF64Lgamma(self); } }
+        public func tgamma(&const self) -> F { comptime if (F == f32) ${ return rtF32Tgamma(self); } else ${ return rtF64Tgamma(self); } }
+        public func classify(&const self) -> FpCategory {
+            if (self.isNan()) { return FpCategory.Nan; }
+            if (!self.isFinite()) { return FpCategory.Infinite; }
+            if (self == 0.0) { return FpCategory.Zero; }
+            if (self.isSubnormal()) { return FpCategory.Subnormal; }
+            return FpCategory.Normal;
+        }
         public func toRadians(&const self) -> F {
             comptime if (F == f32) ${ return self * (PI_F32 / 180.0); } else ${ return self * (PI / 180.0); }
         }
@@ -275,12 +320,44 @@ public func atanh(x: f64) -> f64 { return rtF64Atanh(x); }
 public func floor(x: f64) -> f64 { return rtF64Floor(x); }
 public func ceil(x: f64) -> f64 { return rtF64Ceil(x); }
 public func round(x: f64) -> f64 { return rtF64Round(x); }
+public func roundEven(x: f64) -> f64 { return rtF64RoundEven(x); }
 public func trunc(x: f64) -> f64 { return rtF64Trunc(x); }
 public func fract(x: f64) -> f64 { return x - rtF64Trunc(x); }
 public func fma(a: f64, b: f64, c: f64) -> f64 { return rtF64Fma(a, b, c); }
 public func copysign(mag: f64, sgn: f64) -> f64 { return rtF64Copysign(mag, sgn); }
+public func nextafter(x: f64, y: f64) -> f64 { return rtF64Nextafter(x, y); }
+public func remainder(x: f64, y: f64) -> f64 { return rtF64Remainder(x, y); }
+public func erf(x: f64) -> f64 { return rtF64Erf(x); }
+public func erfc(x: f64) -> f64 { return rtF64Erfc(x); }
+public func lgamma(x: f64) -> f64 { return rtF64Lgamma(x); }
+public func tgamma(x: f64) -> f64 { return rtF64Tgamma(x); }
+public func sinCos(x: f64) -> tuple[f64, f64] { return (rtF64Sin(x), rtF64Cos(x)); }
 public func toRadians(deg: f64) -> f64 { return deg * (PI / 180.0); }
 public func toDegrees(rad: f64) -> f64 { return rad * (180.0 / PI); }
+
+public func lerpF32(a: f32, b: f32, t: f32) -> f32 {
+    if (a.isNan() || b.isNan() || t.isNan()) {
+        return f32.NAN;
+    }
+    if ((a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0)) {
+        return t * b + (cast[f32](1.0) - t) * a;
+    }
+    if (t == 1.0) {
+        return b;
+    }
+    const x = a + t * (b - a);
+    return if ((t > 1.0) == (b > a)) (if (b > x) b else x) else (if (b < x) b else x);
+}
+
+public func approxEqF32(a: f32, b: f32, epsilon: f32 = 1e-6) -> bool {
+    if (a.isNan() || b.isNan() || epsilon.isNan() || epsilon < 0.0) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    return (a - b).abs() <= epsilon;
+}
 
 public func lerp(a: f64, b: f64, t: f64) -> f64 {
     if (a.isNan() || b.isNan() || t.isNan()) {
@@ -335,6 +412,13 @@ public func lcm(a: u64, b: u64) -> u64 {
     return (a / gcd(a, b)) * b;
 }
 
+public func checkedLcm(a: u64, b: u64) -> optional[u64] {
+    if (a == 0 || b == 0) {
+        return optional[u64](0);
+    }
+    return (a / gcd(a, b)).checkedMul(b);
+}
+
 public func isqrt(n: u64) -> u64 {
     if (n < 2) {
         return n;
@@ -347,6 +431,13 @@ public func isqrt(n: u64) -> u64 {
         }
         x = y;
     }
+}
+
+public func checkedIlog2(n: u64) -> optional[u32] {
+    if (n == 0) {
+        return optional[u32]();
+    }
+    return optional[u32](63 - n.leadingZeros());
 }
 
 public func ilog2(n: u64) -> u32 {
@@ -379,12 +470,43 @@ private comptime const Pow10Table: array[u64, 20] = [
     10000000000000000000,
 ];
 
+public func checkedIlog10(n: u64) -> optional[u32] {
+    if (n == 0) {
+        return optional[u32]();
+    }
+    if (n < 10) {
+        return optional[u32](0);
+    }
+    const t = ((64 - n.leadingZeros()) * 1233) >> 12;
+    return optional[u32](if (n >= Pow10Table[cast[usize](t)]) t else (t - 1));
+}
+
 public func ilog10(n: u64) -> u32 {
     if (n < 10) {
         return 0;
     }
     const t = ((64 - n.leadingZeros()) * 1233) >> 12;
     return if (n >= Pow10Table[cast[usize](t)]) t else (t - 1);
+}
+
+public func checkedPow(base: i64, exp: u32) -> optional[i64] {
+    var result: i64 = 1;
+    var b = base;
+    var e = exp;
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            const next = result.checkedMul(b);
+            if (!next.hasValue()) { return optional[i64](); }
+            result = next.value();
+        }
+        e = e >> 1;
+        if (e > 0) {
+            const sq = b.checkedMul(b);
+            if (!sq.hasValue()) { return optional[i64](); }
+            b = sq.value();
+        }
+    }
+    return optional[i64](result);
 }
 
 public func ipow(base: i64, exp: u32) -> i64 {
@@ -403,6 +525,26 @@ public func ipow(base: i64, exp: u32) -> i64 {
     return result;
 }
 
+public func checkedUPow(base: u64, exp: u32) -> optional[u64] {
+    var result: u64 = 1;
+    var b = base;
+    var e = exp;
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            const next = result.checkedMul(b);
+            if (!next.hasValue()) { return optional[u64](); }
+            result = next.value();
+        }
+        e = e >> 1;
+        if (e > 0) {
+            const sq = b.checkedMul(b);
+            if (!sq.hasValue()) { return optional[u64](); }
+            b = sq.value();
+        }
+    }
+    return optional[u64](result);
+}
+
 public func upow(base: u64, exp: u32) -> u64 {
     var result: u64 = 1;
     var b = base;
@@ -417,6 +559,14 @@ public func upow(base: u64, exp: u32) -> u64 {
         }
     }
     return result;
+}
+
+public func divEuclid(a: i64, b: i64) -> i64 {
+    return a.divEuclid(b);
+}
+
+public func remEuclid(a: i64, b: i64) -> i64 {
+    return a.remEuclid(b);
 }
 
 public func divCeil(a: u64, b: u64) -> u64 {

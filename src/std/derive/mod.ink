@@ -1,6 +1,6 @@
-// std.derive — Comptime metaprogramming derive decorators (@deriveEq, @deriveHash, @deriveDebug, @deriveClone, @deriveDefault).
+// std.derive — Comptime metaprogramming derive decorators (@deriveEq, @deriveOrd, @deriveHash, @deriveDebug, @deriveDisplay, @deriveClone, @deriveDefault).
 
-from std.core import Hasher, MaybeUninit, Result, TextSink, copyNonOverlapping;
+from std.core import Hasher, MaybeUninit, Ordering, Result, TextSink, copyNonOverlapping;
 from std.hash import hashInto;
 from std.fmt import FormatSpec, formatValue;
 
@@ -21,6 +21,23 @@ public func deriveDebugField(out: &TextSink, value: &const T) -> void {
     var spec = FormatSpec();
     spec.kind = 63; // '?'
     formatValue(out, value, spec);
+}
+
+template[T: type]
+public func deriveDisplayField(out: &TextSink, value: &const T) -> void {
+    const spec = FormatSpec();
+    formatValue(out, value, spec);
+}
+
+template[T: type] where (hasLt(T))
+public func deriveCompareField(a: &const T, b: &const T) -> Ordering {
+    if (a < b) {
+        return Ordering.Less;
+    }
+    if (b < a) {
+        return Ordering.Greater;
+    }
+    return Ordering.Equal;
 }
 
 private comptime func isDeriveStorableType(T: type) -> bool {
@@ -227,8 +244,7 @@ public func deriveCloneIntoAt(rawBase: *u8, offset: usize, value: &const T) -> v
     _ = new[fieldPtr] T(deriveCloneField[T](value));
 }
 
-public func deriveCloneRefSlotAt(dstBase: *u8, srcBase: *const u8, offset: usize) -> void {
-    comptime const slotSize = typeInfo(*const u8).size.value();
+public func deriveCloneRefSlotAt(dstBase: *u8, srcBase: *const u8, offset: usize, slotSize: usize) -> void {
     copyNonOverlapping[u8](dstBase.byteOffset(cast[isize](offset)), srcBase.byteOffset(cast[isize](offset)), slotSize);
 }
 
@@ -308,6 +324,12 @@ public func deriveDefaultIntoAt(rawBase: *u8, offset: usize) -> void {
     _ = new[fieldPtr] T(deriveDefaultValue[T]());
 }
 
+template[T: type] where (isMovable(T))
+public func deriveInitFieldAt(rawBase: *u8, offset: usize, value: T) -> void {
+    const fieldPtr = ptrCast[*T](rawBase.byteOffset(cast[isize](offset)));
+    _ = new[fieldPtr] T(move(value));
+}
+
 // ============================================================================
 // @deriveEq — Structural equality (__eq__) across all instance fields
 // ============================================================================
@@ -317,11 +339,71 @@ deriveEq(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
     return quote[CodeKind.TypeMember] {
         public func __eq__(&const self, other: &const Self) -> bool {
             comptime for (f in typeInfo(Self).fields) {
-                if (!(self.$$#(f) == other.$$#(f))) {
-                    return false;
+                comptime if (typeInfo(Self).isPacked) {
+                    comptime if (!isCopyConstructible(f.fieldType)) {
+                        compileError("@deriveEq cannot read non-copyable field in #[packed] struct");
+                    } else {
+                        const lhsVal = self.$$#(f);
+                        const rhsVal = other.$$#(f);
+                        if (!(lhsVal == rhsVal)) {
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!(self.$$#(f) == other.$$#(f))) {
+                        return false;
+                    }
                 }
             }
             return true;
+        }
+    };
+}
+
+// ============================================================================
+// @deriveOrd — Lexicographical ordering (cmp, __lt__, __le__, __gt__, __ge__)
+// ============================================================================
+
+public decorator[target = [MetaTarget.Struct, MetaTarget.Class], role = DecoratorRole.Member]
+deriveOrd(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
+    return quote[CodeKind.TypeMember] {
+        public func cmp(&const self, other: &const Self) -> std.core.Ordering {
+            comptime for (f in typeInfo(Self).fields) {
+                comptime if (typeInfo(Self).isPacked) {
+                    comptime if (!isCopyConstructible(f.fieldType)) {
+                        compileError("@deriveOrd cannot read non-copyable field in #[packed] struct");
+                    } else {
+                        const lhsVal = self.$$#(f);
+                        const rhsVal = other.$$#(f);
+                        const ord = deriveCompareField(lhsVal, rhsVal);
+                        if (ord != std.core.Ordering.Equal) {
+                            return ord;
+                        }
+                    }
+                } else {
+                    const ord = deriveCompareField(self.$$#(f), other.$$#(f));
+                    if (ord != std.core.Ordering.Equal) {
+                        return ord;
+                    }
+                }
+            }
+            return std.core.Ordering.Equal;
+        }
+
+        public func __lt__(&const self, other: &const Self) -> bool {
+            return self.cmp(other) == std.core.Ordering.Less;
+        }
+
+        public func __le__(&const self, other: &const Self) -> bool {
+            return self.cmp(other) != std.core.Ordering.Greater;
+        }
+
+        public func __gt__(&const self, other: &const Self) -> bool {
+            return self.cmp(other) == std.core.Ordering.Greater;
+        }
+
+        public func __ge__(&const self, other: &const Self) -> bool {
+            return self.cmp(other) != std.core.Ordering.Less;
         }
     };
 }
@@ -337,7 +419,16 @@ deriveHash(_: TypeDeclInfo) -> TypeAugment {
         members = quote[CodeKind.TypeMember] {
             public func hash(&const self, hasher: &std.core.Hasher) -> void {
                 comptime for (f in typeInfo(Self).fields) {
-                    deriveHashInto(self.$$#(f), hasher);
+                    comptime if (typeInfo(Self).isPacked) {
+                        comptime if (!isCopyConstructible(f.fieldType)) {
+                            compileError("@deriveHash cannot read non-copyable field in #[packed] struct");
+                        } else {
+                            const fieldVal = self.$$#(f);
+                            deriveHashInto(fieldVal, hasher);
+                        }
+                    } else {
+                        deriveHashInto(self.$$#(f), hasher);
+                    }
                 }
             }
         }
@@ -366,11 +457,57 @@ deriveDebug(_: TypeDeclInfo) -> TypeAugment {
                         }
                         out.writeStr(comptime(f.name));
                         out.writeStr(": ");
-                        deriveDebugField(out, self.$$#(f));
+                        comptime if (typeInfo(Self).isPacked) {
+                            comptime if (!isCopyConstructible(f.fieldType)) {
+                                compileError("@deriveDebug cannot read non-copyable field in #[packed] struct");
+                            } else {
+                                const fieldVal = self.$$#(f);
+                                deriveDebugField(out, fieldVal);
+                            }
+                        } else {
+                            deriveDebugField(out, self.$$#(f));
+                        }
                         needComma = true;
                     }
                     out.writeStr(" }");
                 }
+            }
+        }
+    );
+}
+
+// ============================================================================
+// @deriveDisplay — Implements std.core.Display ("TypeName(field=value, ...)")
+// ============================================================================
+
+public decorator[target = [MetaTarget.Struct, MetaTarget.Class], role = DecoratorRole.Augment]
+deriveDisplay(_: TypeDeclInfo) -> TypeAugment {
+    return TypeAugment(
+        bases = quote[CodeKind.Base] { std.core.Display },
+        members = quote[CodeKind.TypeMember] {
+            public func formatTo(&const self, out: &std.core.TextSink) -> void {
+                out.writeStr(comptime(typeInfo(Self).name));
+                out.writeStr("(");
+                var needComma = false;
+                comptime for (f in typeInfo(Self).fields) {
+                    if (needComma) {
+                        out.writeStr(", ");
+                    }
+                    out.writeStr(comptime(f.name));
+                    out.writeStr("=");
+                    comptime if (typeInfo(Self).isPacked) {
+                        comptime if (!isCopyConstructible(f.fieldType)) {
+                            compileError("@deriveDisplay cannot read non-copyable field in #[packed] struct");
+                        } else {
+                            const fieldVal = self.$$#(f);
+                            deriveDisplayField(out, fieldVal);
+                        }
+                    } else {
+                        deriveDisplayField(out, self.$$#(f));
+                    }
+                    needComma = true;
+                }
+                out.writeStr(")");
             }
         }
     );
@@ -395,7 +532,7 @@ deriveClone(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
                 const srcBase = ptrCast[*const u8](std.builtin.addrOf(self));
                 comptime for (f in typeInfo(Self).fields) {
                     comptime if (typeInfo(f.fieldType).kind == TypeKind.Ref || typeInfo(f.fieldType).kind == TypeKind.ConstRef) {
-                        deriveCloneRefSlotAt(rawBase, srcBase, comptime(f.offset.value()));
+                        deriveCloneRefSlotAt(rawBase, srcBase, comptime(f.offset.value()), comptime(typeInfo(f.fieldType).size.value()));
                     } else {
                         deriveCloneIntoAt[$$(f.fieldType)](rawBase, comptime(f.offset.value()), self.$$#(f));
                     }
@@ -407,21 +544,76 @@ deriveClone(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
 }
 
 // ============================================================================
-// @deriveDefault — Field-wise static func defaultValue() -> Self (safe raw-pointer init)
+// @deriveDefault — Field-wise static func defaultValue() -> Self (honors declared defaults)
 // ============================================================================
 
 public decorator[target = MetaTarget.Struct, role = DecoratorRole.Member]
-deriveDefault(_: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
+deriveDefault(decl: TypeDeclInfo) -> Code[CodeKind.TypeMember] {
+    var initFn = quote[CodeKind.Expr] { lambda(_: *u8) -> void {} };
+    var hasInit = false;
+    for (var i: usize = 0; i < decl.fields.len(); i += 1) {
+        const fd = decl.fields[i];
+        if (fd.isStatic || fd.isComptime) {
+            continue;
+        }
+        const fname = fd.name;
+        var oneFn = quote[CodeKind.Expr] { lambda(_: *u8) -> void {} };
+        if (fd.defaultExpr.hasValue()) {
+            const defExpr = fd.defaultExpr.value();
+            oneFn = quote[CodeKind.Expr] {
+                lambda(rawBase: *u8) -> void {
+                    comptime for (f in typeInfo(Self).fields) {
+                        comptime if (f.name == $(fname)) {
+                            deriveInitFieldAt[$$(f.fieldType)](rawBase, comptime(f.offset.value()), $(defExpr));
+                        }
+                    }
+                }
+            };
+        } else {
+            oneFn = quote[CodeKind.Expr] {
+                lambda(rawBase: *u8) -> void {
+                    comptime for (f in typeInfo(Self).fields) {
+                        comptime if (f.name == $(fname)) {
+                            deriveDefaultIntoAt[$$(f.fieldType)](rawBase, comptime(f.offset.value()));
+                        }
+                    }
+                }
+            };
+        }
+        if (!hasInit) {
+            initFn = oneFn;
+            hasInit = true;
+        } else {
+            const prevFn = initFn;
+            initFn = quote[CodeKind.Expr] {
+                lambda(rawBase: *u8) -> void {
+                    const first = $(prevFn);
+                    first(rawBase);
+                    const next = $(oneFn);
+                    next(rawBase);
+                }
+            };
+        }
+    }
+    if (!hasInit) {
+        return quote[CodeKind.TypeMember] {
+            public static func defaultValue() -> Self {
+                comptime if (typeInfo(Self).isPacked) {
+                    compileError("@deriveDefault does not support #[packed] structs");
+                }
+                var slot = DeriveMaybeUninit[Self].uninit();
+                return move(slot).assumeInit();
+            }
+        };
+    }
     return quote[CodeKind.TypeMember] {
         public static func defaultValue() -> Self {
             comptime if (typeInfo(Self).isPacked) {
                 compileError("@deriveDefault does not support #[packed] structs");
             }
             var slot = DeriveMaybeUninit[Self].uninit();
-            const rawBase = ptrCast[*u8](slot.asMutPtr());
-            comptime for (f in typeInfo(Self).fields) {
-                deriveDefaultIntoAt[$$(f.fieldType)](rawBase, comptime(f.offset.value()));
-            }
+            const runInit = $(initFn);
+            runInit(ptrCast[*u8](slot.asMutPtr()));
             return move(slot).assumeInit();
         }
     };

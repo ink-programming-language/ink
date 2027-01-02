@@ -67,16 +67,18 @@ public struct Arena {
     // 执行 reset()。
     public func __deinit__(&self) -> void { /* ... */ }
 
-    // 记录与回滚分配检查点，以及在区域中直接构造单对象。
+    // 记录与回滚分配检查点、查询已分配统计，以及在区域中直接构造单对象。
     public func checkpoint(&const self) -> ArenaCheckpoint { /* ... */ }
     public func rewind(&self, cp: ArenaCheckpoint) -> void { /* ... */ }
+    public func bytesAllocated(&const self) -> usize { /* ... */ }
+    public func chunkCount(&const self) -> usize { /* ... */ }
 
     template[T: type, Args: type...]
     public func create(&self, forward args: Args...) -> *T { /* ... */ }
 }
 ```
 
-`alloc` 的元素类型、容量上限、超限处理和零长度结果同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)。有目标 ABI 布局时按 `T` 对齐，纯编译期元素按[逻辑槽位](../semantic/08-comptime-and-metaprog.md#ct-slot-addressing)寻址。
+`alloc` 仅支持具备运行期布局的类型（对纯编译期类型在编译期报错），其容量上限、超限处理和零长度结果同 [`allocBuffer`](../semantic/03-memory-and-ownership.md#mem-new-delete)，按 `T` 的目标 ABI 对齐分配。
 
 调用者用[切片首地址](builtin.md#切片)定位槽位并[就地构造](../semantic/03-memory-and-ownership.md#mem-new-delete)对象，不单独释放分配器借出的存储。`reset()` 不逐个析构对象。调用者须在释放前完成 [`freeBuffer` 要求的对象清理](../semantic/03-memory-and-ownership.md#mem-new-delete)，包括[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)前对目标旧缓冲区的清理。接管缓冲区不移动其中的对象。
 
@@ -115,19 +117,23 @@ public struct Box {
 }
 
 // 单线程与多线程原子引用计数智能指针及弱引用（基于统一引用计数控制块实现）
-template[T: type] public struct Rc { /* make, fromValue, strongCount, weakCount, get, getMut, clone, downgrade */ }
-template[T: type] public struct Weak { /* strongCount, upgrade, clone */ }
-template[T: type] public struct Arc { /* make, fromValue, strongCount, weakCount, get, getMut, clone, downgrade */ }
-template[T: type] public struct ArcWeak { /* strongCount, upgrade, clone */ }
+template[T: type] public struct Rc { /* make, fromValue, strongCount, weakCount, asPtr, get, getMut, ptrEq, clone, downgrade */ }
+template[T: type] public struct Weak { /* strongCount, weakCount, ptrEq, upgrade, clone */ }
+template[T: type] public struct Arc { /* make, fromValue, strongCount, weakCount, asPtr, get, getMut, ptrEq, clone, downgrade */ }
+template[T: type] public struct ArcWeak { /* strongCount, weakCount, ptrEq, upgrade, clone */ }
 
 // 固定块大小空闲链表池分配器
 #[noncopyable]
 public struct PoolAllocator {
-    public func __construct__(&self, blockSize: usize, blockAlign: usize, blocksPerSlab: usize = 64) -> void { /* ... */ }
+    public func __construct__(&self, blockSize: usize, blockAlign: usize = 8, blocksPerChunk: usize = 64) -> void { /* ... */ }
     public func allocBlock(&self) -> *u8 { /* ... */ }
     public func freeBlock(&self, ptr: *u8) -> void { /* ... */ }
+    public func allocatedBlocks(&const self) -> usize { /* ... */ }
+    public func chunkCount(&const self) -> usize { /* ... */ }
 }
 ```
+
+调用方须遵守底层指针所有权契约：`Box.fromRaw` 只接受由配对 `new`/`intoRaw` 产生的有效独占指针；`PoolAllocator.freeBlock` 只接受来自同一池实例且当前已分配的块指针，不得重复释放或传入外部指针，违约属未定义行为。
 
 ## 内部可变性
 
@@ -178,12 +184,11 @@ public struct MutexGuard {
     public func getMut(&self) -> &T { /* ... */ }
     public func __deref__(&const self) -> &const T { /* ... */ }
     public func __deref__(&self) -> &T { /* ... */ }
-    public func rawGuard(&self) -> &RawMutexGuard { /* ... */ }
     public func __move_assign__(&self, other: &Self) -> void { /* ... */ }
 }
 ```
 
-锁已被持有时，`tryLock` 返回无值，包括持有线程自己尝试的情形。守卫的静态诊断见 [`drop-guard-checks`](../semantic/04-calls-and-lifecycle.md#drop-guard-checks)。通过静态检查后，持有线程再次调用 `lock`、在其他线程释放守卫持有的锁（含[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)和[析构](../semantic/04-calls-and-lifecycle.md#drop-order)中的释放）、销毁仍被持有或仍有等待者的锁，均触发运行期契约陷阱。销毁期间还须保证没有其他并发访问，见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。
+锁已被持有时，`tryLock` 返回无值，包括持有线程自己尝试的情形。守卫的静态诊断见 [`drop-guard-checks`](../semantic/04-calls-and-lifecycle.md#drop-guard-checks)（同时覆盖 `RawMutexGuard`、`MutexGuard[T]`、`RwLockReadGuard[T]`、`RwLockWriteGuard[T]` 与 `AsyncMutexGuard[T]`）。`MutexGuard[T]` 不对外暴露底层可写 `RawMutexGuard`，可直接传入 `Condvar.wait`/`waitTimeout`/`waitWhile`。通过静态检查后，持有线程再次调用 `lock`、在其他线程释放守卫持有的锁（含[移动赋值](../semantic/03-memory-and-ownership.md#mem-move-assign)和[析构](../semantic/04-calls-and-lifecycle.md#drop-order)中的释放）、销毁仍被持有或仍有等待者的锁，均触发运行期契约陷阱。销毁期间还须保证没有其他并发访问，见 [`basic-memory-model`](../semantic/01-basic-concepts.md#basic-memory-model)。`RawMutex`/`Mutex[T]`、`Barrier`、`Latch` 与 `Semaphore` 的释放/通知路径满足交接后销毁（handoff-destruction）安全。
 
 下例用[匿名声明](../semantic/03-memory-and-ownership.md#place-category)或[条件头绑定](../semantic/05-expressions-and-flow.md#flow-if-init)持有守卫，并演示通过 `Mutex[i32]` 直接访问受保护数据。
 
@@ -224,15 +229,16 @@ public enum MemoryOrder {
 }
 
 public func atomicThreadFence(order: MemoryOrder) -> void { /* ... */ }
+public func spinLoopHint() -> void { /* ... */ }
 ```
 
-`atomicThreadFence` 使用指定的序执行[线程栅栏](../semantic/01-basic-concepts.md#basic-atomic-fence)。下表是调用前置条件，违反时行为未定义。
+`atomicThreadFence` 使用指定的序执行[线程栅栏](../semantic/01-basic-concepts.md#basic-atomic-fence)；`spinLoopHint` 向运行时/CPU 提示当前处于自旋等待循环。下表是调用前置条件，违反时行为未定义。
 
 | 操作或参数 | 允许的内存序 |
 | --- | --- |
-| `load` 的 `order`，以及 `compareExchange` 和 `compareExchangeObserved` 的 `failure` | `Relaxed`、`Consume`、`Acquire`、`SeqCst` |
+| `load` 的 `order`，以及 `compareExchange*` 的 `failure` | `Relaxed`、`Consume`、`Acquire`、`SeqCst` |
 | `store` | `Relaxed`、`Release`、`SeqCst` |
-| `exchange`、`compareExchange` 和 `compareExchangeObserved` 的 `order` 或 `success`、`atomicThreadFence` | 全部 |
+| `exchange`、`compareExchange*` 的 `order` 或 `success`、`atomicThreadFence` | 全部 |
 
 ### 原子值
 
@@ -260,6 +266,12 @@ public struct Atomic {
     public func compareExchangeObserved(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, T] { /* ... */ }
     public func compareExchangeObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] { /* ... */ }
 
+    public func compareExchangeWeak(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool { /* ... */ }
+    public func compareExchangeWeak(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> bool { /* ... */ }
+
+    public func compareExchangeWeakObserved(&const self, expected: T, desired: T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, T] { /* ... */ }
+    public func compareExchangeWeakObserved(&const self, expected: T, desired: T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, T] { /* ... */ }
+
     // 以 CAS 循环尝试按 f 更新当前值，返回旧值或无值。
     public func fetchUpdate(&const self, setOrder: MemoryOrder, fetchOrder: MemoryOrder, f: func(T) -> optional[T]) -> optional[T] { /* ... */ }
 }
@@ -275,6 +287,11 @@ public struct AtomicPtr {
     public func compareExchange(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> bool { /* ... */ }
     public func compareExchangeObserved(&const self, expected: *T, desired: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, *T] { /* ... */ }
     public func compareExchangeObserved(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, *T] { /* ... */ }
+    public func compareExchangeWeak(&const self, expected: *T, desired: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> bool { /* ... */ }
+    public func compareExchangeWeak(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> bool { /* ... */ }
+    public func compareExchangeWeakObserved(&const self, expected: *T, desired: *T, order: MemoryOrder = MemoryOrder.SeqCst) -> tuple[bool, *T] { /* ... */ }
+    public func compareExchangeWeakObserved(&const self, expected: *T, desired: *T, success: MemoryOrder, failure: MemoryOrder) -> tuple[bool, *T] { /* ... */ }
+    public func fetchUpdate(&const self, setOrder: MemoryOrder, fetchOrder: MemoryOrder, f: func(*T) -> optional[*T]) -> optional[*T] { /* ... */ }
 }
 ```
 
@@ -300,7 +317,7 @@ func incrementAtomic(a: &const Atomic[i32]) -> void {
 }
 ```
 
-对整数类型，`Atomic[T]` 另提供 `fetchAdd`、`fetchSub`、`fetchAnd`、`fetchOr`、`fetchXor`、`fetchMax`、`fetchMin` 原子读改写操作。
+对 `bool` 类型，`Atomic[bool]` 提供 `fetchAnd`、`fetchOr`、`fetchXor`、`fetchNand`；对整数类型，`Atomic[T]` 提供 `fetchAdd`、`fetchSub`、`fetchAnd`、`fetchOr`、`fetchXor`、`fetchMax`、`fetchMin` 原子读改写操作。`std.concurrency` 另提供 `AtomicBool`、`AtomicI8`/`U8`、`AtomicI16`/`U16`、`AtomicI32`/`U32`、`AtomicI64`/`U64`、`AtomicIsize`/`Usize` 常用别名及 `spinLoopHint` 重导出。
 
 ### 高级并发原语与线程
 
@@ -313,15 +330,15 @@ public struct RawRwLock { /* readLock, tryReadLock, readUnlock, writeLock, tryWr
 template[T: type] #[noncopyable, nonmovable]
 public struct RwLock { /* read -> RwLockReadGuard[T], tryRead, write -> RwLockWriteGuard[T], tryWrite, getMut */ }
 
-// 条件变量（配对 &RawMutexGuard）、计数信号量、同步屏障与倒计时门闩
-#[noncopyable, nonmovable] public struct Condvar { /* wait(&RawMutexGuard), waitTimeout(&RawMutexGuard, Duration), notifyOne, notifyAll */ }
+// 条件变量（支持 &RawMutexGuard 与 &MutexGuard[T]）、计数信号量、同步屏障与倒计时门闩
+#[noncopyable, nonmovable] public struct Condvar { /* wait, waitTimeout, waitWhile, notifyOne, notifyAll */ }
 #[noncopyable, nonmovable] public struct Semaphore { /* acquire, tryAcquire, release, available */ }
 #[noncopyable, nonmovable] public struct Barrier { /* wait -> bool */ }
 #[noncopyable, nonmovable] public struct Latch { /* countDown, wait, remaining */ }
 
 // 一次性与惰性初始化
 #[noncopyable, nonmovable] public struct Once { /* callOnce, isCompleted */ }
-template[T: type] #[noncopyable, nonmovable] public struct OnceCell { /* isInitialized, get, set, getOrInit */ }
+template[T: type] #[noncopyable, nonmovable] public struct OnceCell { /* isInitialized, get, getMut, take, set, getOrInit, getOrTryInit */ }
 template[T: type] #[noncopyable, nonmovable] public struct LazyLock { /* isInitialized, get, __deref__ */ }
 
 // 操作系统线程与线程局部原始指针槽位
@@ -338,13 +355,24 @@ public struct Thread {
     public static func sleep(duration: Duration) -> void { /* ... */ }
 }
 
-#[noncopyable] public struct ThreadLocalPtr { /* get -> *u8, set(*u8) */ }
+#[noncopyable] public struct ThreadLocalPtr { /* withDestructor(NativeTlsDestructor), get -> *u8, set(*u8) */ }
 
 // 多生产者多消费者有界/无界同步通道与一次性单次消费通道
+public enum TryRecvError { case Empty, Disconnected; }
+public enum TrySendErrorKind { case Full, Disconnected; }
+template[T: type] where (isMovable(T)) public struct SendError { public var value: T; public func intoValue(self) -> T { /* ... */ } }
+template[T: type] where (isMovable(T)) public struct TrySendError { public var kind: TrySendErrorKind; public var value: T; /* isFull, isDisconnected, intoValue */ }
+
+// Sender: send, sendResult, trySend, trySendResult, sendTimeout, close, isClosed, clone
+// Receiver: recv, tryRecv, tryRecvResult, recvTimeout, recvTimeoutResult, len, isClosed, __iter__, clone
 template[T: type] where (isMovable(T))
 public func channel(capacity: usize = 0) -> tuple[Sender[T], Receiver[T]] { /* ... */ }
+template[T: type] where (isMovable(T))
+public func unboundedChannel() -> tuple[Sender[T], Receiver[T]] { /* ... */ }
+template[T: type] where (isMovable(T))
+public func boundedChannel(capacity: usize) -> tuple[Sender[T], Receiver[T]] { /* ... */ } // capacity == 0 触发契约陷阱
 template[T: type] where (isMovable(T))
 public func oneshot() -> tuple[OneshotSender[T], OneshotReceiver[T]] { /* ... */ }
 ```
 
-`OneshotSender[T]` 与 `OneshotReceiver[T]` 均不可拷贝：`send(self, value: T) -> bool` 与 `recv(self) -> optional[T]` 按值消费句柄以强制单次发送/接收语义，`tryRecv(&self) -> optional[T]` 用于非阻塞轮询。`Thread.sleep(duration)` 阻塞当前操作系统线程指定时长（协程异步休眠见 [`std.task.sleep`](task.md#让出与定时等待)）。
+`OneshotSender[T]` 与 `OneshotReceiver[T]` 均不可拷贝：`send(self, value: T) -> bool` 与 `recv(self) -> optional[T]` 按值消费句柄以强制单次发送/接收语义，`tryRecv(&self) -> optional[T]` 用于非阻塞轮询。`Thread.sleep(duration)` 阻塞当前操作系统线程指定时长（协程异步休眠见 [`std.task.sleep`](task.md#让出与定时等待)）。Ink 不在类型系统中自动推导 `Send`/`Sync` 约束；调用方通过 `Thread.spawn`、`Arc[T]` 或通道跨线程共享或转移数据时，须自行保证无非同步数据竞争（例如避免在多线程间无保护共享 `Arc[Cell[T]]` 或借用已过期栈变量）。

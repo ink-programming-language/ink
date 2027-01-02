@@ -226,18 +226,32 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
 
         if (Status == INK_POLL_PENDING)
         {
+            if (Cancel == 0U && (inkAtomicLoadU32Acquire(&M->CancelRequested) != 0U || (M->Group != NULL && inkAtomicLoadU32Acquire(&M->Group->CancelRequested) != 0U)))
+            {
+                inkAtomicStoreU32Release(&M->MtNode.State, INK_MT_SCHEDULED);
+                inkMtEnqueueScheduledNode(MtExec, &M->MtNode);
+                return;
+            }
+            // Retain a temporary reference BEFORE releasing RUNNING -> IDLE so another worker
+            // finishing and freeing M cannot cause UAF during the post-IDLE cancellation check.
+            // Never dereference M->Group after releasing RUNNING -> IDLE (inkGroupCancelInternal
+            // already propagates CancelRequested onto every member M directly).
+            inkGroupMemberRetain(M);
             uint32_t Expected = INK_MT_RUNNING;
             if (!inkAtomicCasU32AcqRel(&M->MtNode.State, &Expected, INK_MT_IDLE))
             {
-                // Re-notified while running: transition directly back to SCHEDULED without locks.
-                inkAtomicStoreU32Release(&M->MtNode.State, INK_MT_IDLE);
-                inkMtScheduleNode(MtExec, &M->MtNode);
+                // Re-notified while running (INK_MT_RUNNING_NOTIFIED): transition directly back
+                // to SCHEDULED without passing through IDLE (prevents double-poll and UAF).
+                inkAtomicStoreU32Release(&M->MtNode.State, INK_MT_SCHEDULED);
+                inkMtEnqueueScheduledNode(MtExec, &M->MtNode);
+                inkGroupMemberRelease(M);
                 return;
             }
-            if (Cancel == 0U && (inkAtomicLoadU32Acquire(&M->CancelRequested) != 0U || (M->Group != NULL && inkAtomicLoadU32Acquire(&M->Group->CancelRequested) != 0U)))
+            if (Cancel == 0U && inkAtomicLoadU32Acquire(&M->CancelRequested) != 0U)
             {
                 inkMtScheduleNode(MtExec, &M->MtNode);
             }
+            inkGroupMemberRelease(M);
             return;
         }
     }
@@ -320,10 +334,31 @@ void inkDriveMtGroupMember(InkMtExecutor* MtExec, InkGroupMember* M)
 static void checkGroupOwner(const InkTaskGroup* G)
 {
     InkDriverRecord* Current = inkTaskGetCurrentDriver();
-    if (G == NULL || Current == NULL || Current != G->Owner || Current->Generation != G->OwnerGeneration || Current->Exited)
+    if (G == NULL || Current == NULL || G->Owner == NULL)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }
+    // Allow either the direct owning coroutine or a strict synchronous await-chain descendant
+    // (such as `withTaskGroup`'s body or an awaited helper taking `&TaskGroup`), while never
+    // crossing a spawned `GroupMember` boundary.
+    const InkDriverRecord* Cur = Current;
+    while (Cur != NULL)
+    {
+        if (Cur == G->Owner)
+        {
+            if (Cur->Generation == G->OwnerGeneration && !Cur->Exited)
+            {
+                return;
+            }
+            break;
+        }
+        if (Cur->GroupMember != NULL)
+        {
+            break;
+        }
+        Cur = Cur->Parent;
+    }
+    __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
 }
 
 void* __ink_group_create(void)
@@ -346,7 +381,7 @@ void* __ink_group_spawn(void* GroupRaw, void* Frame, const InkTaskDispatch* Disp
     InkTaskGroup* G = (InkTaskGroup*)GroupRaw;
     checkGroupOwner(G);
     InkDriverRecord* Current = inkTaskGetCurrentDriver();
-    if (G->Closed || inkAtomicLoadU32Acquire(&G->CancelRequested) != 0U || Current->Cancelling || Frame == NULL || Dispatch == NULL)
+    if (G->Closed || inkAtomicLoadU32Acquire(&G->CancelRequested) != 0U || Current->Cancelling || G->Owner->Cancelling || Frame == NULL || Dispatch == NULL)
     {
         __ink_trap(INK_TRAP_CONTRACT_ASSERTION);
     }

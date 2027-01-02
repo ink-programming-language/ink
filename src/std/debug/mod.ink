@@ -1,6 +1,6 @@
 // std.debug — Panic, assertions, panic hooks, stack backtrace capture, and debug helpers.
 
-from std.core import copyNonOverlapping, fromUtf8Lossy, trapCapacityOverflow;
+from std.core import Debug, Display, TextSink, copyNonOverlapping, fromUtf8Lossy, trapCapacityOverflow;
 from std.core.util import formatUnsignedRadixBytes;
 
 public using NativePanicHook = #[abi("C")] func(*const u8, usize, *const u8, usize, u32, *u8) -> void;
@@ -48,18 +48,46 @@ public func assertMsg(cond: bool, msg: &const string) -> void {
     }
 }
 
-public func debugAssert(cond: bool, msg: &const string = "") -> void {
+// Compiler-folded predicate: evaluates to true when the CALLER package compiles in BuildMode.Debug,
+// and false in BuildMode.Release (even when std.debug itself was precompiled in a different mode).
+public func isDebugBuild() -> bool {
     #if (build.mode == BuildMode.Debug)
-    if (!cond) {
-        if (msg.isEmpty()) {
-            panic("debug assertion failed");
-        }
-        panic("debug assertion failed: " + msg);
-    }
+    return true;
     #else
-    _ = cond;
-    _ = msg;
+    return false;
     #endif
+}
+
+template[Tag: u8 = 0]
+public func debugAssert(cond: bool, msg: &const string = "") -> void {
+    if (isDebugBuild()) {
+        if (!cond) {
+            if (msg.isEmpty()) {
+                panic("debug assertion failed");
+            }
+            panic("debug assertion failed: " + msg);
+        }
+    } else {
+        _ = cond;
+        _ = msg;
+    }
+}
+
+// Lazy debug assertion: neither `pred` nor `msgFn` is evaluated when the caller compiles in Release mode.
+template[Tag: u8 = 0]
+public func debugAssertLazy(pred: func() -> bool, msgFn: func() -> string) -> void {
+    if (isDebugBuild()) {
+        if (!pred()) {
+            const msg = msgFn();
+            if (msg.isEmpty()) {
+                panic("debug assertion failed");
+            }
+            panic("debug assertion failed: " + msg);
+        }
+    } else {
+        _ = pred;
+        _ = msgFn;
+    }
 }
 
 #[noreturn]
@@ -80,6 +108,16 @@ public func todo() -> void {
 #[noreturn]
 public func todoMsg(msg: &const string) -> void {
     panic("not yet implemented: " + msg);
+}
+
+#[noreturn]
+public func unimplemented() -> void {
+    panic("not implemented");
+}
+
+#[noreturn]
+public func unimplementedMsg(msg: &const string) -> void {
+    panic("not implemented: " + msg);
 }
 
 public func setPanicHook(hook: NativePanicHook, userData: *u8 = nullptr) -> void {
@@ -217,17 +255,17 @@ public struct Backtrace {
             return optional[StackFrame]();
         }
         const addr = self.frames[index];
-        var symBuf: array[u8, 256] = [0; 256];
+        var symBuf: array[u8, 512] = [0; 512];
         var fileBuf: array[u8, 512] = [0; 512];
         var symLen: usize = 0;
         var fileLen: usize = 0;
         var line: u32 = 0;
         const symSlice: mut_slice[u8] = symBuf;
         const fileSlice: mut_slice[u8] = fileBuf;
-        _ = rtBacktraceResolve(addr, symSlice.asMutPtr(), 256, addrOf(symLen), fileSlice.asMutPtr(), 512, addrOf(fileLen), addrOf(line));
+        _ = rtBacktraceResolve(addr, symSlice.asMutPtr(), 512, addrOf(symLen), fileSlice.asMutPtr(), 512, addrOf(fileLen), addrOf(line));
         var symStr: string = "";
         if (symLen > 0) {
-            const clamped = if (symLen > 256) cast[usize](256) else symLen;
+            const clamped = if (symLen > 512) cast[usize](512) else symLen;
             const sv: slice[u8] = symBuf;
             symStr = fromUtf8Lossy(sv[0..clamped]);
         }
@@ -271,6 +309,69 @@ public struct Backtrace {
     }
 }
 
+#[noncopyable]
+private struct DebugTextBuffer : TextSink {
+    private var buf: mut_slice[u8];
+    private var used: usize;
+
+    public func __construct__(&self) -> void {
+        self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+        self.used = 0;
+    }
+
+    public func writeBytes(&self, bytes: slice[u8]) -> void {
+        const n = bytes.len();
+        if (n == 0) {
+            return;
+        }
+        const needOpt = self.used.checkedAdd(n);
+        if (!needOpt.hasValue()) {
+            trapCapacityOverflow();
+        }
+        const need = needOpt.value();
+        if (need > self.buf.len()) {
+            var newCap = if (self.buf.len() == 0) cast[usize](64) else self.buf.len();
+            while (newCap < need) {
+                if (newCap > (cast[usize](isize.MAX) >> 1)) {
+                    newCap = need;
+                    break;
+                }
+                newCap = newCap * 2;
+            }
+            const next = allocBuffer[u8](newCap);
+            if (self.used > 0) {
+                copyNonOverlapping[u8](next.asMutPtr(), self.buf.asPtr(), self.used);
+            }
+            if (self.buf.len() > 0) {
+                freeBuffer[u8](self.buf);
+            }
+            self.buf = next;
+        }
+        copyNonOverlapping[u8](self.buf.asMutPtr().add(cast[isize](self.used)), bytes.asPtr(), n);
+        self.used += n;
+    }
+
+    public func writeStr(&self, s: &const string) -> void {
+        self.writeBytes(s.bytes());
+    }
+
+    public func toString(&const self) -> string {
+        if (self.used == 0) {
+            return "";
+        }
+        const view: slice[u8] = self.buf;
+        return fromUtf8Lossy(view[0..self.used]);
+    }
+
+    public func __deinit__(&self) -> void {
+        if (self.buf.len() > 0) {
+            freeBuffer[u8](self.buf);
+            self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+        }
+        self.used = 0;
+    }
+}
+
 public func dbgPrint(label: &const string, rendered: &const string) -> void {
     const line = "[dbg] " + label + " = " + rendered + "\n";
     const b = line.bytes();
@@ -285,4 +386,29 @@ public func dbgPrint(label: &const string, rendered: &const string) -> void {
         offset += cast[usize](written);
     }
     _ = rtStderrFlush(addrOf(err));
+}
+
+// Prints `label = value` to stderr and returns `value` by move for inline expression inspection.
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public func dbg(label: &const string, value: T) -> T {
+    comptime if (T is Debug) ${
+        var sink = DebugTextBuffer();
+        value.debugTo(sink);
+        dbgPrint(label, sink.toString());
+    } elif (T is Display) ${
+        var sink = DebugTextBuffer();
+        value.formatTo(sink);
+        dbgPrint(label, sink.toString());
+    } elif (T == string) ${
+        dbgPrint(label, "\"" + value + "\"");
+    } elif (T == bool) ${
+        dbgPrint(label, if (value) "true" else "false");
+    } elif (T == char) ${
+        dbgPrint(label, "'" + value.toString() + "'");
+    } elif (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt) ${
+        dbgPrint(label, value.toString());
+    } else ${
+        dbgPrint(label, "<value>");
+    }
+    return move(value);
 }

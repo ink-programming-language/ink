@@ -299,6 +299,7 @@ void inkMtTimerPushLocked(InkMtExecutor* MtExec, InkTimerNode* Node);
 void inkMtTimerRemoveLocked(InkMtExecutor* MtExec, InkTimerNode* Node);
 void inkMtScheduleNode(InkMtExecutor* MtExec, InkMtNode* Node);
 void inkMtScheduleNodeLocked(InkMtExecutor* MtExec, InkMtNode* Node);
+void inkMtEnqueueScheduledNode(InkMtExecutor* Exec, InkMtNode* Node);
 void inkMtDrainNodeInbox(InkMtNode* Node, bool MarkDriversReady);
 InkDriverRecord* inkMtWorkerAllocDriver(InkMtExecutor* MtExec);
 void inkMtWorkerFreeDriver(InkMtExecutor* MtExec, InkDriverRecord* Drv);

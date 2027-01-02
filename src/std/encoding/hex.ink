@@ -1,10 +1,10 @@
 // std.encoding.hex — Hexadecimal encoding and decoding.
 
-from std.core import Error, Result, fromUtf8Unchecked;
-from std.core.util import decodeHexNibble, hexDigit;
+from std.core import Debug, Display, Error, Result, TextSink, fromUtf8Unchecked, trapCapacityOverflow;
+from std.core.util import StringMaxLen, decodeHexNibble, hexDigit;
 from std.collections import List;
 
-public struct HexError : Error {
+public struct HexError : Error, Display, Debug {
     public var msg: string;
 
     public func __construct__(&self, msg: string) -> void {
@@ -13,6 +13,13 @@ public struct HexError : Error {
 
     public func message(&const self) -> string { return self.msg; }
     public func code(&const self) -> i32 { return 1; }
+    public func formatTo(&const self, out: &TextSink) -> void { out.writeStr(self.msg); }
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("HexError(\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
+    }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.msg == other.msg; }
 }
 
 private func encodeInto(bytes: slice[u8], dst: mut_slice[u8], uppercase: bool) -> void {
@@ -29,7 +36,11 @@ private func encodeImpl(bytes: slice[u8], uppercase: bool) -> string {
     if (n == 0) {
         return "";
     }
-    const outLen = n * 2;
+    const outLenOpt = n.checkedMul(2);
+    if (!outLenOpt.hasValue() || outLenOpt.value() > StringMaxLen) {
+        trapCapacityOverflow();
+    }
+    const outLen = outLenOpt.value();
     if (outLen <= 128) {
         var stackBuf: array[u8, 128] = [0; 128];
         const m: mut_slice[u8] = stackBuf;
@@ -53,8 +64,7 @@ public func encodeUpper(bytes: slice[u8]) -> string {
     return encodeImpl(bytes, true);
 }
 
-public func decode(text: &const string) -> Result[List[u8], HexError] {
-    const bytes = text.bytes();
+public func decodeBytes(bytes: slice[u8]) -> Result[List[u8], HexError] {
     const n = bytes.len();
     if ((n & 1) != 0) {
         return Result[List[u8], HexError].err(HexError("hex string must have even length"));
@@ -71,4 +81,8 @@ public func decode(text: &const string) -> Result[List[u8], HexError] {
         i += 2;
     }
     return Result[List[u8], HexError].ok(move(out));
+}
+
+public func decode(text: &const string) -> Result[List[u8], HexError] {
+    return decodeBytes(text.bytes());
 }

@@ -78,6 +78,8 @@ extend f32 {
 
     public func toBits(&const self) -> u32 { /* ... */ }
     public static func fromBits(bits: u32) -> f32 { /* ... */ }
+    // 常用分类与比较方法：isNan, isInfinite, isFinite, isNormal, isSubnormal,
+    // isSignPositive, isSignNegative, abs, min, max, clamp, totalCmp
 }
 
 extend f64 {
@@ -86,6 +88,8 @@ extend f64 {
 
     public func toBits(&const self) -> u64 { /* ... */ }
     public static func fromBits(bits: u64) -> f64 { /* ... */ }
+    // 常用分类与比较方法：isNan, isInfinite, isFinite, isNormal, isSubnormal,
+    // isSignPositive, isSignNegative, abs, min, max, clamp, totalCmp
 }
 ```
 
@@ -95,6 +99,9 @@ extend f64 {
 extend char {
     // code 是有效的 Unicode 标量值时返回对应字符，否则返回无值。
     public static func fromU32(code: u32) -> optional[char] { /* ... */ }
+    // 编码长度与 ASCII 分类辅助：lenUtf8, lenUtf16, isAscii, isAsciiAlphabetic,
+    // isAsciiDigit, isAsciiHexDigit, isAsciiAlphanumeric, isAsciiWhitespace,
+    // isAsciiControl, isAsciiUppercase, isAsciiLowercase, toAsciiLowercase, toAsciiUppercase
 }
 ```
 
@@ -143,24 +150,39 @@ public comptime const PI_F32: f32;
 public comptime const TAU_F32: f32;
 public comptime const E_F32: f32;
 
+// 浮点分类枚举
+public enum FpCategory {
+    case Nan = 0, Infinite = 1, Zero = 2, Subnormal = 3, Normal = 4;
+}
+
 // f32 与 f64 扩展方法（除 fmod 外）及对应 f64 顶层函数
 // sqrt, cbrt, hypot, pow, exp, exp2, expm1, ln, log(base), log2, log10, log1p,
-// sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh,
-// floor, ceil, round, trunc, fract, mulAdd (顶层 fma), copysign, toRadians, toDegrees
+// sin, cos, sinCos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh,
+// floor, ceil, round, roundEven, trunc, fract, mulAdd (顶层 fma), copysign, nextafter, remainder,
+// erf, erfc, lgamma, tgamma, classify -> FpCategory, toRadians, toDegrees
 public func log(x: f64, base: f64) -> f64 { /* ... */ }
 public func lerp(a: f64, b: f64, t: f64) -> f64 { /* ... */ }
+public func lerpF32(a: f32, b: f32, t: f32) -> f32 { /* ... */ }
 public func approxEq(a: f64, b: f64, epsilon: f64 = 1e-9) -> bool { /* ... */ }
+public func approxEqF32(a: f32, b: f32, epsilon: f32 = 1e-5) -> bool { /* ... */ }
 
 // 整数数学函数
 public func gcd(a: u64, b: u64) -> u64 { /* ... */ }
 public func gcdI64(a: i64, b: i64) -> u64 { /* ... */ }
 public func lcm(a: u64, b: u64) -> u64 { /* ... */ }
+public func checkedLcm(a: u64, b: u64) -> optional[u64] { /* ... */ }
 public func isqrt(n: u64) -> u64 { /* ... */ }
 public func ilog2(n: u64) -> u32 { /* ... */ }
+public func checkedIlog2(n: u64) -> optional[u32] { /* ... */ }
 public func ilog10(n: u64) -> u32 { /* ... */ }
+public func checkedIlog10(n: u64) -> optional[u32] { /* ... */ }
 public func ipow(base: i64, exp: u32) -> i64 { /* ... */ }
+public func checkedPow(base: i64, exp: u32) -> optional[i64] { /* ... */ }
 public func upow(base: u64, exp: u32) -> u64 { /* ... */ }
+public func checkedUPow(base: u64, exp: u32) -> optional[u64] { /* ... */ }
 public func divCeil(a: u64, b: u64) -> u64 { /* ... */ }
+public func divEuclid(a: i64, b: i64) -> i64 { /* ... */ }
+public func remEuclid(a: i64, b: i64) -> i64 { /* ... */ }
 ```
 
 `approxEq` 在任一参数为 `NaN` 或 `epsilon < 0.0` 时返回 `false`，相等值（含同号无穷，如 `+inf == +inf`）返回 `true`，其余按 `|a - b| <= epsilon` 判定。`gcdI64` 返回 `u64`，避免 `gcdI64(i64.MIN, 0)` 发生有符号溢出。

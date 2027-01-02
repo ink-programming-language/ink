@@ -41,6 +41,28 @@ void __ink_time_sleep_ns(uint64_t Nanoseconds)
         return;
     }
 #if defined(_WIN32)
+    // Prefer CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803+) for sub-15.6ms sleeps;
+    // gracefully fall back to Sleep() on older Windows builds or long sleeps.
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002U
+#endif
+    if (Nanoseconds < 100ULL * INK_NS_PER_MS)
+    {
+        HANDLE Timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (Timer != NULL)
+        {
+            const uint64_t HundredNs = (Nanoseconds + 99ULL) / 100ULL;
+            LARGE_INTEGER Due;
+            Due.QuadPart = -(LONGLONG)(HundredNs == 0ULL ? 1ULL : HundredNs);
+            if (SetWaitableTimer(Timer, &Due, 0, NULL, NULL, FALSE))
+            {
+                (void)WaitForSingleObject(Timer, INFINITE);
+                CloseHandle(Timer);
+                return;
+            }
+            CloseHandle(Timer);
+        }
+    }
     // Always round up so sleep never returns earlier than requested due to sub-ms truncation.
     uint64_t Ms = (Nanoseconds / INK_NS_PER_MS) + ((Nanoseconds % INK_NS_PER_MS) != 0ULL ? 1ULL : 0ULL);
     while (Ms > 0ULL)

@@ -11,6 +11,9 @@
 #if !defined(_WIN32)
 #include <limits.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
@@ -37,7 +40,7 @@ int32_t __ink_env_get(const uint8_t* NamePtr, size_t NameLen, uint8_t* OutBuf, s
     {
         *OutLen = 0U;
     }
-    if (NamePtr == NULL || NameLen == 0U)
+    if (NamePtr == NULL || NameLen == 0U || memchr(NamePtr, '=', NameLen) != NULL)
     {
         return INK_PAL_BUF_ERR;
     }
@@ -1035,6 +1038,65 @@ size_t __ink_os_cpu_count(void)
 #else
     const long N = sysconf(_SC_NPROCESSORS_ONLN);
     Count = N > 0 ? (size_t)N : 1U;
+#if defined(__linux__)
+    // Respect CPU affinity mask and cgroup v2/v1 CPU quotas in containers.
+    cpu_set_t Mask;
+    CPU_ZERO(&Mask);
+    if (sched_getaffinity(0, sizeof(Mask), &Mask) == 0)
+    {
+        const int Aff = CPU_COUNT(&Mask);
+        if (Aff > 0 && (size_t)Aff < Count)
+        {
+            Count = (size_t)Aff;
+        }
+    }
+    FILE* F = fopen("/sys/fs/cgroup/cpu.max", "r");
+    if (F != NULL)
+    {
+        char QuotaStr[64];
+        unsigned long long Period = 0ULL;
+        if (fscanf(F, "%63s %llu", QuotaStr, &Period) == 2 && strcmp(QuotaStr, "max") != 0 && Period > 0ULL)
+        {
+            char* EndPtr = NULL;
+            const unsigned long long Quota = strtoull(QuotaStr, &EndPtr, 10);
+            if (EndPtr != QuotaStr && Quota > 0ULL)
+            {
+                const size_t Limit = (size_t)((Quota + Period - 1ULL) / Period);
+                if (Limit > 0U && Limit < Count)
+                {
+                    Count = Limit;
+                }
+            }
+        }
+        fclose(F);
+    }
+    else
+    {
+        FILE* Fq = fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r");
+        FILE* Fp = fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r");
+        if (Fq != NULL && Fp != NULL)
+        {
+            long long Quota = -1LL;
+            long long Period = 0LL;
+            if (fscanf(Fq, "%lld", &Quota) == 1 && fscanf(Fp, "%lld", &Period) == 1 && Quota > 0LL && Period > 0LL)
+            {
+                const size_t Limit = (size_t)(((unsigned long long)Quota + (unsigned long long)Period - 1ULL) / (unsigned long long)Period);
+                if (Limit > 0U && Limit < Count)
+                {
+                    Count = Limit;
+                }
+            }
+        }
+        if (Fq != NULL)
+        {
+            fclose(Fq);
+        }
+        if (Fp != NULL)
+        {
+            fclose(Fp);
+        }
+    }
+#endif
 #endif
     inkAtomicStoreSizeRelease(&CachedCpuCount, Count);
     return Count;

@@ -1,9 +1,9 @@
 // std.encoding.endian — Little-endian & big-endian primitive encoding/decoding and symmetric binary cursors.
 
-from std.core import Error, Result, trapBoundsCheck;
+from std.core import Debug, Display, Error, Result, TextSink, trapBoundsCheck;
 from std.collections import List;
 
-public struct EndianError : Error {
+public struct EndianError : Error, Display, Debug {
     public var msg: string;
 
     public func __construct__(&self, msg: string) -> void {
@@ -12,6 +12,13 @@ public struct EndianError : Error {
 
     public func message(&const self) -> string { return self.msg; }
     public func code(&const self) -> i32 { return 1; }
+    public func formatTo(&const self, out: &TextSink) -> void { out.writeStr(self.msg); }
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("EndianError(\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
+    }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.msg == other.msg; }
 }
 
 // ============================================================================

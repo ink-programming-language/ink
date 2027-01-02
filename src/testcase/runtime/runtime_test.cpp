@@ -3,9 +3,11 @@
 
 #include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -1348,5 +1350,319 @@ namespace ink::runtime::test
         KeyDestroyed.store(true, std::memory_order_release);
         Worker.join();
         EXPECT_EQ(DestroyedKeyDtorCalls.load(), 0);
+    }
+
+    namespace
+    {
+        struct BusyYieldFrame
+        {
+                std::atomic<bool>* Stop = nullptr;
+                void* ChildFrame = nullptr;
+                const InkTaskDispatch* ChildDispatch = nullptr;
+        };
+
+        std::uint8_t busyYieldPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
+        {
+            (void)Out;
+            auto* F = static_cast<BusyYieldFrame*>(FrameRaw);
+            if (Ctx->cancel != 0U || F->Stop->load(std::memory_order_acquire))
+            {
+                if (F->ChildFrame != nullptr && F->ChildDispatch != nullptr)
+                {
+                    __ink_task_destroy(F->ChildFrame, F->ChildDispatch);
+                    F->ChildFrame = nullptr;
+                    F->ChildDispatch = nullptr;
+                }
+                return Ctx->cancel != 0U ? INK_POLL_CANCELLED : INK_POLL_READY;
+            }
+            if (F->ChildFrame == nullptr)
+            {
+                __ink_yield_now_create(&F->ChildFrame, &F->ChildDispatch);
+            }
+            const auto St = __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, Ctx->cancel, nullptr);
+            if (St == INK_POLL_PENDING)
+            {
+                return INK_POLL_PENDING;
+            }
+            __ink_task_destroy(F->ChildFrame, F->ChildDispatch);
+            F->ChildFrame = nullptr;
+            F->ChildDispatch = nullptr;
+            if (St == INK_POLL_CANCELLED)
+            {
+                return INK_POLL_CANCELLED;
+            }
+            if (F->Stop->load(std::memory_order_acquire))
+            {
+                return INK_POLL_READY;
+            }
+            __ink_yield_now_create(&F->ChildFrame, &F->ChildDispatch);
+            return __ink_task_poll_child(Ctx->owner, F->ChildFrame, F->ChildDispatch, Ctx->cancel, nullptr);
+        }
+
+        void busyYieldDestroy(void* FrameRaw)
+        {
+            auto* F = static_cast<BusyYieldFrame*>(FrameRaw);
+            if (F->ChildFrame != nullptr && F->ChildDispatch != nullptr)
+            {
+                __ink_task_destroy(F->ChildFrame, F->ChildDispatch);
+            }
+            __ink_heap_free(F, sizeof(BusyYieldFrame), alignof(BusyYieldFrame));
+        }
+
+        const InkTaskDispatch BusyYieldDispatch = {&busyYieldPoll, &busyYieldDestroy};
+
+        struct GroupCancelStressFrame
+        {
+                int Phase = 0;
+                void* Group = nullptr;
+                void* FinishFrame = nullptr;
+                const InkTaskDispatch* FinishDispatch = nullptr;
+                std::atomic<int>* Destroyed = nullptr;
+        };
+
+        std::uint8_t groupCancelStressPoll(void* FrameRaw, const InkPollContext* Ctx, void* Out)
+        {
+            (void)Out;
+            auto* F = static_cast<GroupCancelStressFrame*>(FrameRaw);
+            if (F->Phase == 0)
+            {
+                F->Group = __ink_group_create();
+                for (int I = 0; I < 6; ++I)
+                {
+                    auto* Child = static_cast<SleepFrame*>(__ink_heap_alloc(sizeof(SleepFrame), alignof(SleepFrame)));
+                    *Child = SleepFrame{nullptr, nullptr, I};
+                    __ink_sleep_ns_create(200ULL * 1000000ULL, &Child->ChildFrame, &Child->ChildDispatch);
+                    void* Handle = __ink_group_spawn(F->Group, Child, &SleepTaskDispatch, sizeof(int), alignof(int), nullptr);
+                    __ink_join_handle_destroy(Handle);
+                }
+                __ink_group_request_cancel(F->Group);
+                __ink_group_finish_create(F->Group, &F->FinishFrame, &F->FinishDispatch);
+                F->Phase = 1;
+            }
+            const auto St = __ink_task_poll_child(Ctx->owner, F->FinishFrame, F->FinishDispatch, Ctx->cancel, nullptr);
+            if (St == INK_POLL_PENDING)
+            {
+                return INK_POLL_PENDING;
+            }
+            __ink_task_destroy(F->FinishFrame, F->FinishDispatch);
+            F->FinishFrame = nullptr;
+            F->FinishDispatch = nullptr;
+            __ink_group_destroy(F->Group);
+            F->Group = nullptr;
+            return St == INK_POLL_CANCELLED ? INK_POLL_CANCELLED : INK_POLL_READY;
+        }
+
+        void groupCancelStressDestroy(void* FrameRaw)
+        {
+            auto* F = static_cast<GroupCancelStressFrame*>(FrameRaw);
+            if (F->FinishFrame != nullptr && F->FinishDispatch != nullptr)
+            {
+                __ink_task_destroy(F->FinishFrame, F->FinishDispatch);
+            }
+            if (F->Group != nullptr)
+            {
+                __ink_group_destroy(F->Group);
+            }
+            if (F->Destroyed != nullptr)
+            {
+                F->Destroyed->fetch_add(1, std::memory_order_relaxed);
+            }
+            __ink_heap_free(F, sizeof(GroupCancelStressFrame), alignof(GroupCancelStressFrame));
+        }
+
+        const InkTaskDispatch GroupCancelStressDispatch = {&groupCancelStressPoll, &groupCancelStressDestroy};
+    } // namespace
+
+    // Verify MultiThreadExecutor fires timers promptly even when all workers are saturated with continuously yielding tasks.
+    TEST(RuntimeC11Test, MultiThreadExecutorTimerProgressUnderBusyYieldingTasks)
+    {
+        void* Exec = __ink_mt_executor_create(2U);
+        ASSERT_NE(Exec, nullptr);
+
+        std::atomic<bool> Stop{false};
+        std::vector<void*> BusyHandles;
+        for (int I = 0; I < 4; ++I)
+        {
+            auto* Frame = static_cast<BusyYieldFrame*>(__ink_heap_alloc(sizeof(BusyYieldFrame), alignof(BusyYieldFrame)));
+            *Frame = BusyYieldFrame{&Stop, nullptr, nullptr};
+            BusyHandles.push_back(__ink_mt_executor_spawn(Exec, Frame, &BusyYieldDispatch, 0U, 1U, nullptr));
+        }
+
+        const auto Start = std::chrono::steady_clock::now();
+        void* SleepTaskFrame = nullptr;
+        const InkTaskDispatch* SleepTaskDisp = nullptr;
+        __ink_sleep_ns_create(25ULL * 1000000ULL, &SleepTaskFrame, &SleepTaskDisp);
+        __ink_mt_executor_block_on(Exec, SleepTaskFrame, SleepTaskDisp, nullptr);
+        const auto ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count();
+        EXPECT_LT(ElapsedMs, 2000);
+
+        Stop.store(true, std::memory_order_release);
+        for (void* H : BusyHandles)
+        {
+            EXPECT_EQ(__ink_mt_handle_join(H, nullptr), 1U);
+            __ink_mt_handle_destroy(H);
+        }
+        __ink_mt_executor_shutdown(Exec);
+        __ink_mt_executor_destroy(Exec);
+    }
+
+    // Verify TaskGroup concurrent cancellation stress across MultiThreadExecutor finishes cleanly without UAF or leaks.
+    TEST(RuntimeC11Test, TaskGroupConcurrentCancelStress)
+    {
+        void* Exec = __ink_mt_executor_create(2U);
+        ASSERT_NE(Exec, nullptr);
+
+        std::atomic<int> Destroyed{0};
+        constexpr int Iterations = 32;
+        std::vector<void*> Handles;
+        Handles.reserve(Iterations);
+        for (int I = 0; I < Iterations; ++I)
+        {
+            auto* Frame = static_cast<GroupCancelStressFrame*>(__ink_heap_alloc(sizeof(GroupCancelStressFrame), alignof(GroupCancelStressFrame)));
+            *Frame = GroupCancelStressFrame{0, nullptr, nullptr, nullptr, &Destroyed};
+            Handles.push_back(__ink_mt_executor_spawn(Exec, Frame, &GroupCancelStressDispatch, 0U, 1U, nullptr));
+        }
+        for (void* H : Handles)
+        {
+            EXPECT_EQ(__ink_mt_handle_join(H, nullptr), 1U);
+            __ink_mt_handle_destroy(H);
+        }
+        EXPECT_EQ(Destroyed.load(), Iterations);
+        __ink_mt_executor_shutdown(Exec);
+        __ink_mt_executor_destroy(Exec);
+    }
+
+    // Verify InkMutex and InkCondvar handoff-destruction safety when the waiting thread destroys primitives immediately after wakeup.
+    TEST(RuntimeC11Test, MutexAndCondvarHandoffDestructionStress)
+    {
+        struct HandoffBox
+        {
+                alignas(INK_MUTEX_STORAGE_ALIGN) std::uint8_t Mtx[INK_MUTEX_STORAGE_BYTES]{};
+                alignas(INK_CONDVAR_STORAGE_ALIGN) std::uint8_t Cv[INK_CONDVAR_STORAGE_BYTES]{};
+                bool Ready = false;
+        };
+
+        for (int Iter = 0; Iter < 64; ++Iter)
+        {
+            auto* Box = new HandoffBox();
+            __ink_mutex_init(Box->Mtx);
+            __ink_condvar_init(Box->Cv);
+
+            std::thread Signaler([Box]()
+                                 {
+                                     __ink_mutex_lock(Box->Mtx);
+                                     Box->Ready = true;
+                                     __ink_condvar_notify_all(Box->Cv);
+                                     __ink_mutex_unlock(Box->Mtx);
+                                 });
+
+            __ink_mutex_lock(Box->Mtx);
+            while (!Box->Ready)
+            {
+                __ink_condvar_wait(Box->Cv, Box->Mtx);
+            }
+            __ink_mutex_unlock(Box->Mtx);
+            __ink_condvar_destroy_inline(Box->Cv);
+            __ink_mutex_destroy(Box->Mtx);
+            delete Box;
+
+            Signaler.join();
+        }
+    }
+
+    // Verify large precision inputs to __ink_f64_to_fixed_buf exceeding the old 1088-byte stack buffer format accurately without stack overflow.
+    TEST(RuntimeC11Test, FloatFormatHugePrecisionOverflowGuard)
+    {
+        const std::size_t Needed = __ink_f64_to_fixed_buf(1.5, 2048U, nullptr, 0U);
+        EXPECT_EQ(Needed, 2050U);
+        std::vector<std::uint8_t> Buf(Needed, 0U);
+        const std::size_t Written = __ink_f64_to_fixed_buf(1.5, 2048U, Buf.data(), Buf.size());
+        EXPECT_EQ(Written, Needed);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(Buf.data()), 4U), "1.50");
+        EXPECT_EQ(Buf.back(), static_cast<std::uint8_t>('0'));
+    }
+
+    // Verify PAL Unicode 15.1 (utf8proc 2.9.0) normalization, casefolding, categories, width, and grapheme breaks.
+    TEST(RuntimeC11Test, PalUnicodeFullUcdAndNormalization)
+    {
+        // Devanagari digit '०' (U+0966) is Nd (category 9), CJK '中' (U+4E2D) has display width 2.
+        EXPECT_EQ(__ink_unicode_category(0x0966U), 9U);
+        EXPECT_EQ(__ink_unicode_char_width(0x4E2DU), 2);
+        EXPECT_EQ(__ink_unicode_to_upper(0x03C3U), 0x03A3U);
+        EXPECT_TRUE(__ink_unicode_is_upper(0x03A3U));
+        EXPECT_TRUE(__ink_unicode_is_lower(0x03C3U));
+
+        // NFC("e" + U+0301) == U+00E9 ("é"), and CaseFold("Straße") == "strasse".
+        const std::uint8_t Decomposed[] = {'e', 0xCCU, 0x81U};
+        std::uint8_t OutBuf[64]{};
+        std::size_t OutLen = 0U;
+        ASSERT_EQ(__ink_unicode_normalize(Decomposed, sizeof(Decomposed), 0U, OutBuf, sizeof(OutBuf), &OutLen), 1);
+        ASSERT_EQ(OutLen, 2U);
+        EXPECT_EQ(OutBuf[0], 0xC3U);
+        EXPECT_EQ(OutBuf[1], 0xA9U);
+
+        const std::uint8_t Strasse[] = {'S', 't', 'r', 'a', 0xC3U, 0x9FU, 'e'};
+        ASSERT_EQ(__ink_unicode_normalize(Strasse, sizeof(Strasse), 4U, OutBuf, sizeof(OutBuf), &OutLen), 1);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(OutBuf), OutLen), "strasse");
+
+        // Combining mark after base character does not break grapheme cluster.
+        int32_t State = 0;
+        EXPECT_FALSE(__ink_unicode_grapheme_break('e', 0x0301U, &State));
+        EXPECT_TRUE(__ink_unicode_grapheme_break(0x0301U, 'a', &State));
+    }
+
+    // Verify PAL backtrace capture with non-zero frame budget returns real stack frames and resolves cleanly without crashing.
+    TEST(RuntimeC11Test, PalDebugBacktraceCaptureAndResolve)
+    {
+        std::uintptr_t Frames[16]{};
+        const std::size_t Count = __ink_backtrace_capture(Frames, 16U, 0U);
+        EXPECT_GT(Count, 0U);
+        std::uint8_t SymBuf[512]{};
+        std::uint8_t FileBuf[512]{};
+        std::size_t SymLen = 0U;
+        std::size_t FileLen = 0U;
+        std::uint32_t Line = 0U;
+        (void)__ink_backtrace_resolve(Frames[0], SymBuf, sizeof(SymBuf), &SymLen, FileBuf, sizeof(FileBuf), &FileLen, &Line);
+        EXPECT_LE(SymLen, sizeof(SymBuf));
+        EXPECT_LE(FileLen, sizeof(FileBuf));
+    }
+
+    // Verify PAL filesystem read_at, write_at, try_clone, set_readonly, and recursive remove_dir_all.
+    TEST(RuntimeC11Test, PalFsReadAtWriteAtTryCloneAndRemoveDirAll)
+    {
+        namespace fs = std::filesystem;
+        std::error_code Ec;
+        const fs::path Root = fs::temp_directory_path(Ec) / ("ink_rt_fs_test_" + std::to_string(__ink_proc_pid()));
+        fs::remove_all(Root, Ec);
+        const std::string RootStr = Root.string();
+        const std::string SubStr = (Root / "nested").string();
+        const std::string FileStr = (Root / "nested" / "data.bin").string();
+
+        int32_t Err = 0;
+        ASSERT_EQ(__ink_fs_mkdir(reinterpret_cast<const std::uint8_t*>(RootStr.data()), RootStr.size(), &Err), 0);
+        ASSERT_EQ(__ink_fs_mkdir(reinterpret_cast<const std::uint8_t*>(SubStr.data()), SubStr.size(), &Err), 0);
+
+        // Open flags: Read(1) | Write(2) | Create(8) | Truncate(32) = 43.
+        const int64_t Handle = __ink_fs_open(reinterpret_cast<const std::uint8_t*>(FileStr.data()), FileStr.size(), 43U, 0644U, &Err);
+        ASSERT_GE(Handle, 0) << "err=" << Err;
+
+        const char Header[] = "0123456789";
+        EXPECT_EQ(__ink_fs_write_at(Handle, 0U, reinterpret_cast<const std::uint8_t*>(Header), 10U, &Err), 10);
+        const char Patch[] = "ABCD";
+        EXPECT_EQ(__ink_fs_write_at(Handle, 3U, reinterpret_cast<const std::uint8_t*>(Patch), 4U, &Err), 4);
+
+        const int64_t Cloned = __ink_fs_try_clone(Handle, &Err);
+        ASSERT_GE(Cloned, 0) << "clone err=" << Err;
+        std::uint8_t ReadBuf[10]{};
+        EXPECT_EQ(__ink_fs_read_at(Cloned, 0U, ReadBuf, 10U, &Err), 10);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(ReadBuf), 10U), "012ABCD789");
+
+        EXPECT_EQ(__ink_fs_close(Cloned, &Err), 0);
+        EXPECT_EQ(__ink_fs_close(Handle, &Err), 0);
+
+        EXPECT_EQ(__ink_fs_set_readonly(reinterpret_cast<const std::uint8_t*>(FileStr.data()), FileStr.size(), 1U, &Err), 0);
+        EXPECT_EQ(__ink_fs_set_readonly(reinterpret_cast<const std::uint8_t*>(FileStr.data()), FileStr.size(), 0U, &Err), 0);
+        EXPECT_EQ(__ink_fs_remove_dir_all(reinterpret_cast<const std::uint8_t*>(RootStr.data()), RootStr.size(), &Err), 0);
+        EXPECT_FALSE(fs::exists(Root, Ec));
     }
 } // namespace ink::runtime::test

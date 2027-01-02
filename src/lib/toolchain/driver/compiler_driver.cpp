@@ -399,6 +399,7 @@ namespace ink::toolchain::driver
             Opts.SingleFileRootSource = std::move(RootSource);
             Opts.PackageResourceRoots = Plan.ResourceRoots.PackageNameToDirectory;
             Opts.Mode = toSemaBootstrapMode(Request.BootstrapMode);
+            Opts.CurrentBuildMode = Request.BuildMode;
             Opts.AuthorizedStdPackage = Request.StdPackageName;
             Opts.ComptimeFileRequest = {Request.AllowComptimeAbsIo, Request.AllowComptimeOutsideIo};
             Opts.PackageFileAccess[Plan.Package.PackageName] = Opts.ComptimeFileRequest;

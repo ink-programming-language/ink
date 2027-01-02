@@ -48,6 +48,13 @@ enum
     INK_IO_ERR_UNSUPPORTED = 17,
     INK_IO_ERR_OUT_OF_MEMORY = 18,
     INK_IO_ERR_OTHER = 19,
+    INK_IO_ERR_DIRECTORY_NOT_EMPTY = 20,
+    INK_IO_ERR_IS_A_DIRECTORY = 21,
+    INK_IO_ERR_NOT_A_DIRECTORY = 22,
+    INK_IO_ERR_STORAGE_FULL = 23,
+    INK_IO_ERR_READ_ONLY_FILESYSTEM = 24,
+    INK_IO_ERR_FILE_TOO_LARGE = 25,
+    INK_IO_ERR_CROSSES_DEVICES = 26,
 };
 
 uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
@@ -74,13 +81,25 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
         return INK_IO_ERR_ALREADY_EXISTS;
     case ERROR_BROKEN_PIPE:
     case ERROR_NO_DATA:
+    case ERROR_PIPE_NOT_CONNECTED:
         return INK_IO_ERR_BROKEN_PIPE;
+    case ERROR_DIR_NOT_EMPTY:
+        return INK_IO_ERR_DIRECTORY_NOT_EMPTY;
+    case ERROR_DIRECTORY:
+        return INK_IO_ERR_NOT_A_DIRECTORY;
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+        return INK_IO_ERR_STORAGE_FULL;
+    case ERROR_WRITE_PROTECT:
+        return INK_IO_ERR_READ_ONLY_FILESYSTEM;
+    case ERROR_NOT_SAME_DEVICE:
+        return INK_IO_ERR_CROSSES_DEVICES;
     case ERROR_INVALID_PARAMETER:
     case ERROR_INVALID_HANDLE:
     case ERROR_INVALID_NAME:
     case ERROR_BAD_PATHNAME:
-    case ERROR_DIRECTORY:
-    case ERROR_DIR_NOT_EMPTY:
+    case ERROR_NOT_A_REPARSE_POINT:
+    case ERROR_FILENAME_EXCED_RANGE:
     case WSAEINVAL:
     case WSAENOTSOCK:
         return INK_IO_ERR_INVALID_INPUT;
@@ -113,6 +132,7 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
         return INK_IO_ERR_NOT_CONNECTED;
     case WSAECONNREFUSED:
         return INK_IO_ERR_CONNECTION_REFUSED;
+    case ERROR_OPERATION_ABORTED:
     case WSAEINTR:
         return INK_IO_ERR_INTERRUPTED;
     default:
@@ -147,13 +167,27 @@ uint32_t __ink_os_err_to_io_kind(int32_t OsErr)
     case EWOULDBLOCK:
 #endif
         return INK_IO_ERR_WOULD_BLOCK;
+    case ENOTEMPTY:
+        return INK_IO_ERR_DIRECTORY_NOT_EMPTY;
+    case EISDIR:
+        return INK_IO_ERR_IS_A_DIRECTORY;
+    case ENOTDIR:
+        return INK_IO_ERR_NOT_A_DIRECTORY;
+    case ENOSPC:
+#if defined(EDQUOT)
+    case EDQUOT:
+#endif
+        return INK_IO_ERR_STORAGE_FULL;
+    case EROFS:
+        return INK_IO_ERR_READ_ONLY_FILESYSTEM;
+    case EFBIG:
+        return INK_IO_ERR_FILE_TOO_LARGE;
+    case EXDEV:
+        return INK_IO_ERR_CROSSES_DEVICES;
     case EINVAL:
     case EBADF:
     case ENOTSOCK:
     case ENAMETOOLONG:
-    case EISDIR:
-    case ENOTDIR:
-    case ENOTEMPTY:
         return INK_IO_ERR_INVALID_INPUT;
 #if defined(EILSEQ)
     case EILSEQ:
@@ -270,6 +304,174 @@ size_t __ink_os_err_message(int32_t OsErr, uint8_t* OutBuf, size_t OutCap)
 #endif
 }
 
+#if defined(_WIN32)
+static InkOsLock WinConsoleInLock = INK_OS_LOCK_INIT;
+static uint8_t WinConsoleInPending[16];
+static size_t WinConsoleInPendingOff = 0U;
+static size_t WinConsoleInPendingLen = 0U;
+static wchar_t WinConsoleInHighSurrogate = 0U;
+
+static size_t winUtf8ChunkBoundary(const uint8_t* Buf, size_t MaxLen)
+{
+    if (MaxLen == 0U)
+    {
+        return 0U;
+    }
+    size_t End = MaxLen;
+    // Do not split inside a trailing multi-byte UTF-8 sequence when chunking console output.
+    size_t Back = 0U;
+    while (Back < 4U && Back < End && (Buf[End - 1U - Back] & 0xC0U) == 0x80U)
+    {
+        ++Back;
+    }
+    if (Back < End)
+    {
+        const uint8_t Lead = Buf[End - 1U - Back];
+        size_t Expected = 1U;
+        if ((Lead & 0xE0U) == 0xC0U)
+        {
+            Expected = 2U;
+        }
+        else if ((Lead & 0xF0U) == 0xE0U)
+        {
+            Expected = 3U;
+        }
+        else if ((Lead & 0xF8U) == 0xF0U)
+        {
+            Expected = 4U;
+        }
+        if (Back + 1U < Expected && End > Back + 1U)
+        {
+            End -= (Back + 1U);
+        }
+    }
+    return End;
+}
+
+static ptrdiff_t palWriteWinConsole(HANDLE Handle, const uint8_t* Buf, size_t Len, int32_t* OutErr)
+{
+    // Cap each WriteConsoleW call well below Windows conhost's 32-64 KB heap limit.
+    const size_t ChunkCap = 8192U;
+    size_t Take = Len > ChunkCap ? winUtf8ChunkBoundary(Buf, ChunkCap) : Len;
+    if (Take == 0U)
+    {
+        Take = Len < ChunkCap ? Len : ChunkCap;
+    }
+    wchar_t WideBuf[8192];
+    const int WLen = MultiByteToWideChar(CP_UTF8, 0, (const char*)Buf, (int)Take, WideBuf, (int)(sizeof(WideBuf) / sizeof(WideBuf[0])));
+    if (WLen <= 0)
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    DWORD WrittenChars = 0U;
+    if (!WriteConsoleW(Handle, WideBuf, (DWORD)WLen, &WrittenChars, NULL))
+    {
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    return (ptrdiff_t)Take;
+}
+
+static ptrdiff_t palReadWinConsole(HANDLE Handle, uint8_t* Buf, size_t Len, int32_t* OutErr)
+{
+    osLockAcquire(&WinConsoleInLock);
+    if (WinConsoleInPendingOff < WinConsoleInPendingLen)
+    {
+        const size_t Avail = WinConsoleInPendingLen - WinConsoleInPendingOff;
+        const size_t Copy = Avail < Len ? Avail : Len;
+        memcpy(Buf, WinConsoleInPending + WinConsoleInPendingOff, Copy);
+        WinConsoleInPendingOff += Copy;
+        if (WinConsoleInPendingOff == WinConsoleInPendingLen)
+        {
+            WinConsoleInPendingOff = 0U;
+            WinConsoleInPendingLen = 0U;
+        }
+        osLockRelease(&WinConsoleInLock);
+        return (ptrdiff_t)Copy;
+    }
+
+    // Reserve enough room to encode into UTF-8; read up to min(256, max(1, Len / 4)) UTF-16 code units.
+    DWORD ReadCharsCap = (DWORD)(Len / 4U);
+    if (ReadCharsCap == 0U)
+    {
+        ReadCharsCap = 1U;
+    }
+    if (ReadCharsCap > 256U)
+    {
+        ReadCharsCap = 256U;
+    }
+    wchar_t WideBuf[257];
+    size_t StartIdx = 0U;
+    if (WinConsoleInHighSurrogate != 0U)
+    {
+        WideBuf[0] = WinConsoleInHighSurrogate;
+        WinConsoleInHighSurrogate = 0U;
+        StartIdx = 1U;
+    }
+    DWORD ReadChars = 0U;
+    if (!ReadConsoleW(Handle, WideBuf + StartIdx, ReadCharsCap, &ReadChars, NULL))
+    {
+        const DWORD Err = GetLastError();
+        if (StartIdx == 1U)
+        {
+            WinConsoleInHighSurrogate = WideBuf[0];
+        }
+        osLockRelease(&WinConsoleInLock);
+        if (Err == ERROR_BROKEN_PIPE || Err == ERROR_HANDLE_EOF)
+        {
+            return 0;
+        }
+        palSetErr(OutErr, (int32_t)Err);
+        return -1;
+    }
+    size_t TotalWide = StartIdx + (size_t)ReadChars;
+    if (TotalWide == 0U)
+    {
+        osLockRelease(&WinConsoleInLock);
+        return 0;
+    }
+    if (TotalWide > 0U && WideBuf[TotalWide - 1U] >= 0xD800U && WideBuf[TotalWide - 1U] <= 0xDBFFU)
+    {
+        WinConsoleInHighSurrogate = WideBuf[TotalWide - 1U];
+        --TotalWide;
+        if (TotalWide == 0U)
+        {
+            osLockRelease(&WinConsoleInLock);
+            return palReadWinConsole(Handle, Buf, Len, OutErr);
+        }
+    }
+    if (Len >= TotalWide * 3U)
+    {
+        const int OutBytes = WideCharToMultiByte(CP_UTF8, 0, WideBuf, (int)TotalWide, (char*)Buf, (int)Len, NULL, NULL);
+        osLockRelease(&WinConsoleInLock);
+        if (OutBytes < 0)
+        {
+            palSetErr(OutErr, (int32_t)GetLastError());
+            return -1;
+        }
+        return (ptrdiff_t)OutBytes;
+    }
+    // Small caller buffer (Len < 4): convert single code point into pending scratch buffer.
+    const int OutBytes = WideCharToMultiByte(CP_UTF8, 0, WideBuf, (int)TotalWide, (char*)WinConsoleInPending, (int)sizeof(WinConsoleInPending), NULL, NULL);
+    if (OutBytes <= 0)
+    {
+        osLockRelease(&WinConsoleInLock);
+        palSetErr(OutErr, (int32_t)GetLastError());
+        return -1;
+    }
+    const size_t Copy = (size_t)OutBytes < Len ? (size_t)OutBytes : Len;
+    memcpy(Buf, WinConsoleInPending, Copy);
+    if (Copy < (size_t)OutBytes)
+    {
+        WinConsoleInPendingOff = Copy;
+        WinConsoleInPendingLen = (size_t)OutBytes;
+    }
+    osLockRelease(&WinConsoleInLock);
+    return (ptrdiff_t)Copy;
+}
+#endif
+
 ptrdiff_t __ink_io_stdin_read(uint8_t* Buf, size_t Len, int32_t* OutErr)
 {
     palSetErr(OutErr, 0);
@@ -289,6 +491,11 @@ ptrdiff_t __ink_io_stdin_read(uint8_t* Buf, size_t Len, int32_t* OutErr)
         const DWORD Err = GetLastError();
         palSetErr(OutErr, Err != 0U ? (int32_t)Err : INK_OS_EBADF);
         return -1;
+    }
+    DWORD ConsoleMode = 0U;
+    if (GetConsoleMode(Handle, &ConsoleMode) != 0)
+    {
+        return palReadWinConsole(Handle, Buf, Len, OutErr);
     }
     return palReadWinHandle(Handle, Buf, Len, OutErr);
 #else
@@ -315,6 +522,11 @@ static ptrdiff_t writeStdStream(bool IsErr, const uint8_t* Buf, size_t Len, int3
         const DWORD Err = GetLastError();
         palSetErr(OutErr, Err != 0U ? (int32_t)Err : INK_OS_EBADF);
         return -1;
+    }
+    DWORD ConsoleMode = 0U;
+    if (GetConsoleMode(Handle, &ConsoleMode) != 0)
+    {
+        return palWriteWinConsole(Handle, Buf, Len, OutErr);
     }
     return palWriteWinHandle(Handle, Buf, Len, OutErr);
 #else

@@ -1,7 +1,7 @@
 // std.concurrency — RawMutex, Mutex[T], RawRwLock, RwLock[T], Condvar, Semaphore, Barrier, Latch, Once/OnceCell/LazyLock, OS Threads, TLS, sync Channels, and re-exported std.atomic primitives.
 
-from std.core import MaybeUninit, Result, trapCapacityOverflow;
-from std.atomic import Atomic as _Atomic, AtomicPtr as _AtomicPtr, MemoryOrder as _MemoryOrder, atomicThreadFence as _atomicThreadFence;
+from std.core import MaybeUninit, Result, trapCapacityOverflow, trapContractAssertion;
+from std.atomic import Atomic as _Atomic, AtomicPtr as _AtomicPtr, MemoryOrder as _MemoryOrder, atomicThreadFence as _atomicThreadFence, spinLoopHint as _spinLoopHint;
 from std.collections import Deque;
 from std.debug import panic;
 from std.io import IoError;
@@ -20,8 +20,24 @@ public using Atomic = _Atomic[T];
 template[T: type]
 public using AtomicPtr = _AtomicPtr[T];
 
+public using AtomicBool = _Atomic[bool];
+public using AtomicI8 = _Atomic[i8];
+public using AtomicU8 = _Atomic[u8];
+public using AtomicI16 = _Atomic[i16];
+public using AtomicU16 = _Atomic[u16];
+public using AtomicI32 = _Atomic[i32];
+public using AtomicU32 = _Atomic[u32];
+public using AtomicI64 = _Atomic[i64];
+public using AtomicU64 = _Atomic[u64];
+public using AtomicIsize = _Atomic[isize];
+public using AtomicUsize = _Atomic[usize];
+
 public func atomicThreadFence(order: MemoryOrder) -> void {
     _atomicThreadFence(order);
+}
+
+public func spinLoopHint() -> void {
+    _spinLoopHint();
 }
 
 // ============================================================================
@@ -237,8 +253,8 @@ public struct MutexGuard {
         return *self.data;
     }
 
-    public func rawGuard(&self) -> &RawMutexGuard {
-        return self.guard;
+    func rawMutexPtr(&const self) -> *u8 {
+        return self.guard.rawMutexPtr();
     }
 
     public func __move_assign__(&self, other: &Self) -> void {
@@ -424,7 +440,7 @@ public struct RwLock {
 }
 
 // ============================================================================
-// Condvar — Zero-alloc inline condition variable paired with RawMutexGuard
+// Condvar — Zero-alloc inline condition variable paired with RawMutexGuard or MutexGuard[T]
 // ============================================================================
 
 #[noncopyable, nonmovable]
@@ -451,6 +467,29 @@ public struct Condvar {
         return rtCondvarWaitNs(self.rawHandle(), guard.rawMutexPtr(), timeout.asNanos());
     }
 
+    public func waitWhile(&const self, guard: &RawMutexGuard, pred: func() -> bool) -> void {
+        while (pred()) {
+            self.wait(guard);
+        }
+    }
+
+    template[T: type]
+    public func wait(&const self, guard: &MutexGuard[T]) -> void {
+        rtCondvarWait(self.rawHandle(), guard.rawMutexPtr());
+    }
+
+    template[T: type]
+    public func waitTimeout(&const self, guard: &MutexGuard[T], timeout: Duration) -> bool {
+        return rtCondvarWaitNs(self.rawHandle(), guard.rawMutexPtr(), timeout.asNanos());
+    }
+
+    template[T: type]
+    public func waitWhile(&const self, guard: &MutexGuard[T], pred: func(&const T) -> bool) -> void {
+        while (pred(guard.get())) {
+            self.wait[T](guard);
+        }
+    }
+
     public func notifyOne(&const self) -> void {
         rtCondvarNotifyOne(self.rawHandle());
     }
@@ -465,78 +504,147 @@ public struct Condvar {
 }
 
 // ============================================================================
-// Semaphore, Barrier, Latch, Once, OnceCell, LazyLock (atomic fast paths + unlock-before-notify)
+// Semaphore, Barrier, Latch, Once, OnceCell, LazyLock (atomic fast paths + handoff-safe destruction)
 // ============================================================================
+
+private comptime const SyncCountMax: usize = usize.MAX >> 1;
 
 #[noncopyable, nonmovable]
 public struct Semaphore {
-    private var permits: Atomic[usize];
-    private var waiters: Atomic[usize];
+    // Packed state: (permits << 1) | hasWaitersBit.
+    // Fast path runs completely lock-free only when hasWaitersBit == 0 so release() never
+    // touches mtx/cv after publishing permits on the uncontended path (handoff-destruction safe).
+    private var state: Atomic[usize];
     private var mtx: RawMutex;
     private var cv: Condvar;
+    #[mutable]
+    private var waiterCount: usize;
 
     public func __construct__(&self, initialPermits: usize) -> void {
-        self.permits = Atomic[usize](initialPermits);
-        self.waiters = Atomic[usize](0);
+        if (initialPermits > SyncCountMax) {
+            trapCapacityOverflow();
+        }
+        self.state = Atomic[usize](initialPermits << 1);
         self.mtx = RawMutex();
         self.cv = Condvar();
+        self.waiterCount = 0;
     }
 
     public func available(&const self) -> usize {
-        return self.permits.load(MemoryOrder.Acquire);
+        return self.state.load(MemoryOrder.Acquire) >> 1;
     }
 
     public func tryAcquire(&const self, count: usize = 1) -> bool {
         if (count == 0) {
             return true;
         }
-        var cur = self.permits.load(MemoryOrder.Acquire);
-        while (cur >= count) {
-            const (ok, observed) = self.permits.compareExchangeWeakObserved(cur, cur - count, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+        var cur = self.state.load(MemoryOrder.Acquire);
+        while ((cur & 1) == 0 && (cur >> 1) >= count) {
+            const desired = ((cur >> 1) - count) << 1;
+            const (ok, observed) = self.state.compareExchangeWeakObserved(cur, desired, MemoryOrder.AcqRel, MemoryOrder.Acquire);
             if (ok) {
                 return true;
             }
             cur = observed;
         }
+        if ((cur & 1) == 0) {
+            return false;
+        }
+        var g = self.mtx.lock();
+        _ = &g;
+        var lcur = self.state.load(MemoryOrder.Acquire);
+        while ((lcur >> 1) >= count) {
+            const nextBit: usize = if (self.waiterCount > 0) cast[usize](1) else cast[usize](0);
+            const desired = (((lcur >> 1) - count) << 1) | nextBit;
+            const (ok, observed) = self.state.compareExchangeWeakObserved(lcur, desired, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (ok) {
+                return true;
+            }
+            lcur = observed;
+        }
         return false;
     }
 
     public func acquire(&const self, count: usize = 1) -> void {
-        if (self.tryAcquire(count)) {
+        if (count == 0) {
             return;
         }
+        var cur = self.state.load(MemoryOrder.Acquire);
+        while ((cur & 1) == 0 && (cur >> 1) >= count) {
+            const desired = ((cur >> 1) - count) << 1;
+            const (ok, observed) = self.state.compareExchangeWeakObserved(cur, desired, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (ok) {
+                return;
+            }
+            cur = observed;
+        }
         var g = self.mtx.lock();
-        _ = self.waiters.fetchAdd(1, MemoryOrder.SeqCst);
-        while (!self.tryAcquire(count)) {
+        self.waiterCount += 1;
+        var sc = self.state.load(MemoryOrder.Acquire);
+        while ((sc & 1) == 0) {
+            const (ok, observed) = self.state.compareExchangeWeakObserved(sc, sc | 1, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (ok) {
+                break;
+            }
+            sc = observed;
+        }
+        while (true) {
+            const s = self.state.load(MemoryOrder.Acquire);
+            if ((s >> 1) >= count) {
+                const nextWaiters = self.waiterCount - 1;
+                const nextBit: usize = if (nextWaiters > 0) cast[usize](1) else cast[usize](0);
+                const desired = (((s >> 1) - count) << 1) | nextBit;
+                const (ok, _) = self.state.compareExchangeWeakObserved(s, desired, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+                if (ok) {
+                    self.waiterCount = nextWaiters;
+                    return;
+                }
+                continue;
+            }
             self.cv.wait(g);
         }
-        _ = self.waiters.fetchSub(1, MemoryOrder.Release);
     }
 
     public func release(&const self, count: usize = 1) -> void {
         if (count == 0) {
             return;
         }
-        var cur = self.permits.load(MemoryOrder.Relaxed);
+        var cur = self.state.load(MemoryOrder.Acquire);
         while (true) {
-            const nextOpt = cur.checkedAdd(count);
-            if (!nextOpt.hasValue()) {
-                trapCapacityOverflow();
-            }
-            const (ok, observed) = self.permits.compareExchangeWeakObserved(cur, nextOpt.value(), MemoryOrder.Release, MemoryOrder.Relaxed);
-            if (ok) {
-                break;
-            }
-            cur = observed;
-        }
-        atomicThreadFence(MemoryOrder.SeqCst);
-        if (self.waiters.load(MemoryOrder.Acquire) > 0) {
-            // Synchronize with sleeping waiters so no wakeup is lost between tryAcquire and cv.wait.
-            {
+            if ((cur & 1) != 0) {
+                // Waiters present: add permits and notifyAll while holding mtx (handoff-destruction safe).
                 var g = self.mtx.lock();
                 _ = &g;
+                var lcur = self.state.load(MemoryOrder.Acquire);
+                while (true) {
+                    const rem = lcur >> 1;
+                    const nextOpt = rem.checkedAdd(count);
+                    if (!nextOpt.hasValue() || nextOpt.value() > SyncCountMax) {
+                        trapCapacityOverflow();
+                    }
+                    const desired = (nextOpt.value() << 1) | (lcur & 1);
+                    const (ok, observed) = self.state.compareExchangeWeakObserved(lcur, desired, MemoryOrder.Release, MemoryOrder.Acquire);
+                    if (ok) {
+                        break;
+                    }
+                    lcur = observed;
+                }
+                if (self.waiterCount > 0) {
+                    self.cv.notifyAll();
+                }
+                return;
             }
-            self.cv.notifyAll();
+            const rem = cur >> 1;
+            const nextOpt = rem.checkedAdd(count);
+            if (!nextOpt.hasValue() || nextOpt.value() > SyncCountMax) {
+                trapCapacityOverflow();
+            }
+            const desired = nextOpt.value() << 1;
+            const (ok, observed) = self.state.compareExchangeWeakObserved(cur, desired, MemoryOrder.Release, MemoryOrder.Acquire);
+            if (ok) {
+                return;
+            }
+            cur = observed;
         }
     }
 }
@@ -560,6 +668,7 @@ public struct Barrier {
     }
 
     // Blocks until all parties arrive; returns true for exactly one leader thread per generation.
+    // Notifies waiters while holding mtx so a waking waiter cannot destroy Barrier before notifyAll finishes.
     public func wait(&const self) -> bool {
         var g = self.mtx.lock();
         const myGen = self.generation;
@@ -567,7 +676,6 @@ public struct Barrier {
         if (self.arrived == self.total) {
             self.arrived = 0;
             self.generation += 1;
-            g.unlockNow();
             self.cv.notifyAll();
             return true;
         }
@@ -580,59 +688,81 @@ public struct Barrier {
 
 #[noncopyable, nonmovable]
 public struct Latch {
-    private var count: Atomic[usize];
-    private var waiters: Atomic[usize];
+    // Packed state: (remaining << 1) | slowFlag.
+    // Once any waiter enters slow path, slowFlag stays 1 so wait() always serializes through mtx
+    // and countDown() notifies while holding mtx (immune to handoff-destruction UAF).
+    private var state: Atomic[usize];
     private var mtx: RawMutex;
     private var cv: Condvar;
 
     public func __construct__(&self, initialCount: usize) -> void {
-        self.count = Atomic[usize](initialCount);
-        self.waiters = Atomic[usize](0);
+        if (initialCount > SyncCountMax) {
+            trapCapacityOverflow();
+        }
+        self.state = Atomic[usize](initialCount << 1);
         self.mtx = RawMutex();
         self.cv = Condvar();
     }
 
     public func remaining(&const self) -> usize {
-        return self.count.load(MemoryOrder.Acquire);
+        return self.state.load(MemoryOrder.Acquire) >> 1;
     }
 
     public func countDown(&const self, n: usize = 1) -> void {
         if (n == 0) {
             return;
         }
-        var cur = self.count.load(MemoryOrder.Acquire);
-        var hitZero = false;
-        while (cur > 0) {
-            const next: usize = if (cur <= n) cast[usize](0) else (cur - n);
-            const (ok, observed) = self.count.compareExchangeWeakObserved(cur, next, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+        var cur = self.state.load(MemoryOrder.Acquire);
+        while ((cur >> 1) > 0) {
+            const rem = cur >> 1;
+            const nextRem: usize = if (rem <= n) cast[usize](0) else (rem - n);
+            const slow = cur & 1;
+            if (nextRem == 0 && slow != 0) {
+                var g = self.mtx.lock();
+                _ = &g;
+                var lcur = self.state.load(MemoryOrder.Acquire);
+                var hitZero = false;
+                while ((lcur >> 1) > 0) {
+                    const lrem = lcur >> 1;
+                    const lnext: usize = if (lrem <= n) cast[usize](0) else (lrem - n);
+                    const ldesired = (lnext << 1) | (lcur & 1);
+                    const (ok, observed) = self.state.compareExchangeWeakObserved(lcur, ldesired, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+                    if (ok) {
+                        hitZero = (lnext == 0);
+                        break;
+                    }
+                    lcur = observed;
+                }
+                if (hitZero) {
+                    self.cv.notifyAll();
+                }
+                return;
+            }
+            const desired = (nextRem << 1) | slow;
+            const (ok, observed) = self.state.compareExchangeWeakObserved(cur, desired, MemoryOrder.AcqRel, MemoryOrder.Acquire);
             if (ok) {
-                hitZero = (next == 0);
-                break;
+                return;
             }
             cur = observed;
-        }
-        if (hitZero) {
-            atomicThreadFence(MemoryOrder.SeqCst);
-            if (self.waiters.load(MemoryOrder.Acquire) > 0) {
-                {
-                    var g = self.mtx.lock();
-                    _ = &g;
-                }
-                self.cv.notifyAll();
-            }
         }
     }
 
     public func wait(&const self) -> void {
-        if (self.count.load(MemoryOrder.Acquire) == 0) {
+        if (self.state.load(MemoryOrder.Acquire) == 0) {
             return;
         }
         var g = self.mtx.lock();
-        _ = self.waiters.fetchAdd(1, MemoryOrder.SeqCst);
-        while (self.count.load(MemoryOrder.Acquire) > 0) {
+        var cur = self.state.load(MemoryOrder.Acquire);
+        while ((cur >> 1) > 0 && (cur & 1) == 0) {
+            const (ok, observed) = self.state.compareExchangeWeakObserved(cur, cur | 1, MemoryOrder.AcqRel, MemoryOrder.Acquire);
+            if (ok) {
+                break;
+            }
+            cur = observed;
+        }
+        while ((self.state.load(MemoryOrder.Acquire) >> 1) > 0) {
             self.cv.wait(g);
         }
-        _ = self.waiters.fetchSub(1, MemoryOrder.Release);
     }
 }
 
@@ -688,6 +818,23 @@ public struct OnceCell {
         return self.slot.asPtr();
     }
 
+    public func getMut(&self) -> *T {
+        if (self.initFlag.load(MemoryOrder.Acquire) == 0) {
+            return nullptr;
+        }
+        return self.slot.asMutPtr();
+    }
+
+    public func take(&self) -> optional[T] {
+        if (self.initFlag.load(MemoryOrder.Acquire) == 0) {
+            return optional[T]();
+        }
+        var old = MaybeUninit[T].uninit();
+        swap(self.slot, old);
+        self.initFlag.store(0, MemoryOrder.Release);
+        return optional[T](move(old).assumeInit());
+    }
+
     public func set(&const self, value: T) -> bool {
         if (self.initFlag.load(MemoryOrder.Acquire) != 0) {
             return false;
@@ -713,6 +860,25 @@ public struct OnceCell {
             self.initFlag.store(1, MemoryOrder.Release);
         }
         return self.slot.assumeInitRef();
+    }
+
+    template[E: type] where (isMovable(E) && !typeInfo(E).isComptimeOnly)
+    public func getOrTryInit(&const self, initFn: func() -> Result[T, E]) -> Result[*const T, E] {
+        if (self.initFlag.load(MemoryOrder.Acquire) != 0) {
+            return Result[*const T, E].ok(self.slot.asPtr());
+        }
+        var g = self.mtx.lock();
+        _ = &g;
+        if (self.initFlag.load(MemoryOrder.Relaxed) != 0) {
+            return Result[*const T, E].ok(self.slot.asPtr());
+        }
+        var res = initFn();
+        if (res.isErr()) {
+            return Result[*const T, E].err(res.takeError());
+        }
+        _ = self.slot.write(res.take());
+        self.initFlag.store(1, MemoryOrder.Release);
+        return Result[*const T, E].ok(self.slot.asPtr());
     }
 
     public func __deinit__(&self) -> void {
@@ -838,15 +1004,19 @@ public struct ThreadJoinHandle {
         var owned = move(self);
         const h = owned.handle;
         owned.handle = nullptr;
-        if (h != nullptr) {
-            const err = rtThreadJoin(h);
-            if (err != 0) {
-                panic("ThreadJoinHandle.join failed: " + IoError.fromOsError(err).message());
-            }
+        if (h == nullptr) {
+            panic("ThreadJoinHandle.join called on an already joined or detached handle");
+        }
+        const err = rtThreadJoin(h);
+        if (err != 0) {
+            panic("ThreadJoinHandle.join failed: " + IoError.fromOsError(err).message());
         }
         comptime if (T == void) ${
             return;
         } else ${
+            if (owned.ctx == nullptr || !owned.ctx->result.hasValue()) {
+                panic("ThreadJoinHandle.join missing thread return value");
+            }
             return owned.ctx->result.take();
         }
     }
@@ -994,6 +1164,70 @@ public struct ThreadLocalPtr {
 // Sync MPMC Channel[T] (bounded & unbounded) and Oneshot[T]
 // ============================================================================
 
+public enum TryRecvError {
+    case Empty, Disconnected;
+}
+
+extend TryRecvError {
+    public func toString(&const self) -> string {
+        switch (self) {
+            case TryRecvError.Empty: { return "channel empty"; }
+            case TryRecvError.Disconnected: { return "channel disconnected"; }
+        }
+    }
+}
+
+public enum TrySendErrorKind {
+    case Full, Disconnected;
+}
+
+extend TrySendErrorKind {
+    public func toString(&const self) -> string {
+        switch (self) {
+            case TrySendErrorKind.Full: { return "channel full"; }
+            case TrySendErrorKind.Disconnected: { return "channel disconnected"; }
+        }
+    }
+}
+
+template[T: type] where (isMovable(T))
+public struct SendError {
+    public var value: T;
+
+    public func __construct__(&self, value: T) -> void {
+        self.value = move(value);
+    }
+
+    public func intoValue(self) -> T {
+        var owned = move(self);
+        return move(owned.value);
+    }
+}
+
+template[T: type] where (isMovable(T))
+public struct TrySendError {
+    public var kind: TrySendErrorKind;
+    public var value: T;
+
+    public func __construct__(&self, kind: TrySendErrorKind, value: T) -> void {
+        self.kind = kind;
+        self.value = move(value);
+    }
+
+    public func isFull(&const self) -> bool {
+        return self.kind == TrySendErrorKind.Full;
+    }
+
+    public func isDisconnected(&const self) -> bool {
+        return self.kind == TrySendErrorKind.Disconnected;
+    }
+
+    public func intoValue(self) -> T {
+        var owned = move(self);
+        return move(owned.value);
+    }
+}
+
 template[T: type] where (isMovable(T))
 #[noncopyable, nonmovable]
 private struct ChannelShared {
@@ -1024,21 +1258,23 @@ private struct ChannelShared {
 
 template[T: type] where (isMovable(T))
 public struct Sender {
-    private var shared: Arc[ChannelShared[T]];
-    private var active: bool;
+    private var shared: optional[Arc[ChannelShared[T]]];
+
+    private func __construct__(&self) -> void {
+        self.shared = optional[Arc[ChannelShared[T]]]();
+    }
 
     private func __construct__(&self, shared: Arc[ChannelShared[T]]) -> void {
-        self.shared = move(shared);
-        self.active = true;
+        self.shared = optional[Arc[ChannelShared[T]]](move(shared));
     }
 
     private func releaseSender(&self) -> void {
-        if (!self.active) {
+        if (!self.shared.hasValue()) {
             return;
         }
-        self.active = false;
-        if (self.shared.strongCount() > 0) {
-            const s: &const ChannelShared[T] = self.shared.get();
+        var owned = self.shared.take();
+        if (owned.strongCount() > 0) {
+            const s: &const ChannelShared[T] = owned.get();
             var shouldNotify = false;
             {
                 var g = s.mtx.lock();
@@ -1057,47 +1293,83 @@ public struct Sender {
         }
     }
 
-    public func send(&const self, value: T) -> bool {
-        if (!self.active) {
-            return false;
+    public func sendResult(&const self, value: T) -> Result[tuple[], SendError[T]] {
+        if (!self.shared.hasValue()) {
+            return Result[tuple[], SendError[T]].err(SendError[T](move(value)));
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         {
             var g = s.mtx.lock();
             while (!s.closed && s.capacity > 0 && s.queue.len() >= s.capacity) {
                 s.notFull.wait(g);
             }
             if (s.closed) {
-                return false;
+                return Result[tuple[], SendError[T]].err(SendError[T](move(value)));
             }
             s.queue.pushBack(move(value));
         }
         s.notEmpty.notifyOne();
-        return true;
+        return Result[tuple[], SendError[T]].ok(());
     }
 
-    public func trySend(&const self, value: T) -> bool {
-        if (!self.active) {
-            return false;
+    public func send(&const self, value: T) -> bool {
+        return self.sendResult(move(value)).isOk();
+    }
+
+    public func trySendResult(&const self, value: T) -> Result[tuple[], TrySendError[T]] {
+        if (!self.shared.hasValue()) {
+            return Result[tuple[], TrySendError[T]].err(TrySendError[T](TrySendErrorKind.Disconnected, move(value)));
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         {
             var g = s.mtx.lock();
             _ = &g;
-            if (s.closed || (s.capacity > 0 && s.queue.len() >= s.capacity)) {
-                return false;
+            if (s.closed) {
+                return Result[tuple[], TrySendError[T]].err(TrySendError[T](TrySendErrorKind.Disconnected, move(value)));
+            }
+            if (s.capacity > 0 && s.queue.len() >= s.capacity) {
+                return Result[tuple[], TrySendError[T]].err(TrySendError[T](TrySendErrorKind.Full, move(value)));
             }
             s.queue.pushBack(move(value));
         }
         s.notEmpty.notifyOne();
-        return true;
+        return Result[tuple[], TrySendError[T]].ok(());
+    }
+
+    public func trySend(&const self, value: T) -> bool {
+        return self.trySendResult(move(value)).isOk();
+    }
+
+    public func sendTimeout(&const self, value: T, timeout: Duration) -> Result[tuple[], TrySendError[T]] {
+        if (!self.shared.hasValue()) {
+            return Result[tuple[], TrySendError[T]].err(TrySendError[T](TrySendErrorKind.Disconnected, move(value)));
+        }
+        const s: &const ChannelShared[T] = self.shared.value().get();
+        const deadline = Instant.now().addDuration(timeout);
+        {
+            var g = s.mtx.lock();
+            while (!s.closed && s.capacity > 0 && s.queue.len() >= s.capacity) {
+                const now = Instant.now();
+                if (now >= deadline) {
+                    return Result[tuple[], TrySendError[T]].err(TrySendError[T](TrySendErrorKind.Full, move(value)));
+                }
+                const rem = deadline.durationSince(now);
+                _ = s.notFull.waitTimeout(g, rem);
+            }
+            if (s.closed) {
+                return Result[tuple[], TrySendError[T]].err(TrySendError[T](TrySendErrorKind.Disconnected, move(value)));
+            }
+            s.queue.pushBack(move(value));
+        }
+        s.notEmpty.notifyOne();
+        return Result[tuple[], TrySendError[T]].ok(());
     }
 
     public func close(&const self) -> void {
-        if (!self.active) {
+        if (!self.shared.hasValue()) {
             return;
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         {
             var g = s.mtx.lock();
             _ = &g;
@@ -1108,28 +1380,26 @@ public struct Sender {
     }
 
     public func isClosed(&const self) -> bool {
-        if (!self.active) {
+        if (!self.shared.hasValue()) {
             return true;
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         var g = s.mtx.lock();
         _ = &g;
         return s.closed;
     }
 
     public func clone(&const self) -> Self {
-        if (!self.active) {
-            var dead = Self(self.shared.clone());
-            dead.active = false;
-            return dead;
+        if (!self.shared.hasValue()) {
+            return Self();
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         {
             var g = s.mtx.lock();
             _ = &g;
             s.senderCount += 1;
         }
-        return Self(self.shared.clone());
+        return Self(self.shared.value().clone());
     }
 
     public func __copy__(&const self) -> Self {
@@ -1141,15 +1411,14 @@ public struct Sender {
             return;
         }
         self.releaseSender();
-        if (other.active) {
-            const s: &const ChannelShared[T] = other.shared.get();
+        if (other.shared.hasValue()) {
+            const s: &const ChannelShared[T] = other.shared.value().get();
             {
                 var g = s.mtx.lock();
                 _ = &g;
                 s.senderCount += 1;
             }
-            self.shared = other.shared.clone();
-            self.active = true;
+            self.shared = optional[Arc[ChannelShared[T]]](other.shared.value().clone());
         }
     }
 
@@ -1159,8 +1428,6 @@ public struct Sender {
         }
         self.releaseSender();
         swap(self.shared, other.shared);
-        self.active = other.active;
-        other.active = false;
     }
 
     public func __deinit__(&self) -> void {
@@ -1169,22 +1436,21 @@ public struct Sender {
 }
 
 template[T: type] where (isMovable(T))
-public struct Receiver {
-    private var shared: Arc[ChannelShared[T]];
-    private var active: bool;
+#[noncopyable]
+public struct ReceiverIterator {
+    private var shared: optional[Arc[ChannelShared[T]]];
 
-    private func __construct__(&self, shared: Arc[ChannelShared[T]]) -> void {
+    func __construct__(&self, shared: optional[Arc[ChannelShared[T]]]) -> void {
         self.shared = move(shared);
-        self.active = true;
     }
 
-    private func releaseReceiver(&self) -> void {
-        if (!self.active) {
+    private func releaseIter(&self) -> void {
+        if (!self.shared.hasValue()) {
             return;
         }
-        self.active = false;
-        if (self.shared.strongCount() > 0) {
-            const s: &const ChannelShared[T] = self.shared.get();
+        var owned = self.shared.take();
+        if (owned.strongCount() > 0) {
+            const s: &const ChannelShared[T] = owned.get();
             var shouldNotify = false;
             {
                 var g = s.mtx.lock();
@@ -1193,6 +1459,7 @@ public struct Receiver {
                     s.receiverCount -= 1;
                     if (s.receiverCount == 0) {
                         s.closed = true;
+                        s.queue.clear();
                         shouldNotify = true;
                     }
                 }
@@ -1203,11 +1470,11 @@ public struct Receiver {
         }
     }
 
-    public func recv(&const self) -> optional[T] {
-        if (!self.active) {
+    public func __next__(&self) -> optional[T] {
+        if (!self.shared.hasValue()) {
             return optional[T]();
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         var item = optional[T]();
         {
             var g = s.mtx.lock();
@@ -1222,15 +1489,68 @@ public struct Receiver {
         return item;
     }
 
-    public func tryRecv(&const self) -> optional[T] {
-        if (!self.active) {
+    public func __move_assign__(&self, other: &Self) -> void {
+        if (addrOf(self) == addrOf(other)) {
+            return;
+        }
+        self.releaseIter();
+        swap(self.shared, other.shared);
+    }
+
+    public func __deinit__(&self) -> void {
+        self.releaseIter();
+    }
+}
+
+template[T: type] where (isMovable(T))
+public struct Receiver {
+    private var shared: optional[Arc[ChannelShared[T]]];
+
+    private func __construct__(&self) -> void {
+        self.shared = optional[Arc[ChannelShared[T]]]();
+    }
+
+    private func __construct__(&self, shared: Arc[ChannelShared[T]]) -> void {
+        self.shared = optional[Arc[ChannelShared[T]]](move(shared));
+    }
+
+    private func releaseReceiver(&self) -> void {
+        if (!self.shared.hasValue()) {
+            return;
+        }
+        var owned = self.shared.take();
+        if (owned.strongCount() > 0) {
+            const s: &const ChannelShared[T] = owned.get();
+            var shouldNotify = false;
+            {
+                var g = s.mtx.lock();
+                _ = &g;
+                if (s.receiverCount > 0) {
+                    s.receiverCount -= 1;
+                    if (s.receiverCount == 0) {
+                        s.closed = true;
+                        s.queue.clear();
+                        shouldNotify = true;
+                    }
+                }
+            }
+            if (shouldNotify) {
+                s.notFull.notifyAll();
+            }
+        }
+    }
+
+    public func recv(&const self) -> optional[T] {
+        if (!self.shared.hasValue()) {
             return optional[T]();
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         var item = optional[T]();
         {
             var g = s.mtx.lock();
-            _ = &g;
+            while (s.queue.isEmpty() && !s.closed) {
+                s.notEmpty.wait(g);
+            }
             item = s.queue.popFront();
         }
         if (item.hasValue()) {
@@ -1239,13 +1559,44 @@ public struct Receiver {
         return item;
     }
 
-    public func recvTimeout(&const self, timeout: Duration) -> optional[T] {
-        if (!self.active) {
-            return optional[T]();
+    public func tryRecvResult(&const self) -> Result[T, TryRecvError] {
+        if (!self.shared.hasValue()) {
+            return Result[T, TryRecvError].err(TryRecvError.Disconnected);
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
+        var item = optional[T]();
+        var isClosed = false;
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            item = s.queue.popFront();
+            if (!item.hasValue()) {
+                isClosed = s.closed;
+            }
+        }
+        if (item.hasValue()) {
+            s.notFull.notifyOne();
+            return Result[T, TryRecvError].ok(item.take());
+        }
+        return Result[T, TryRecvError].err(if (isClosed) TryRecvError.Disconnected else TryRecvError.Empty);
+    }
+
+    public func tryRecv(&const self) -> optional[T] {
+        var res = self.tryRecvResult();
+        if (res.isOk()) {
+            return optional[T](res.take());
+        }
+        return optional[T]();
+    }
+
+    public func recvTimeoutResult(&const self, timeout: Duration) -> Result[T, TryRecvError] {
+        if (!self.shared.hasValue()) {
+            return Result[T, TryRecvError].err(TryRecvError.Disconnected);
+        }
+        const s: &const ChannelShared[T] = self.shared.value().get();
         const deadline = Instant.now().addDuration(timeout);
         var item = optional[T]();
+        var isClosed = false;
         {
             var g = s.mtx.lock();
             while (s.queue.isEmpty() && !s.closed) {
@@ -1257,46 +1608,69 @@ public struct Receiver {
                 _ = s.notEmpty.waitTimeout(g, rem);
             }
             item = s.queue.popFront();
+            if (!item.hasValue()) {
+                isClosed = s.closed;
+            }
         }
         if (item.hasValue()) {
             s.notFull.notifyOne();
+            return Result[T, TryRecvError].ok(item.take());
         }
-        return item;
+        return Result[T, TryRecvError].err(if (isClosed) TryRecvError.Disconnected else TryRecvError.Empty);
+    }
+
+    public func recvTimeout(&const self, timeout: Duration) -> optional[T] {
+        var res = self.recvTimeoutResult(timeout);
+        if (res.isOk()) {
+            return optional[T](res.take());
+        }
+        return optional[T]();
     }
 
     public func len(&const self) -> usize {
-        if (!self.active) {
+        if (!self.shared.hasValue()) {
             return 0;
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         var g = s.mtx.lock();
         _ = &g;
         return s.queue.len();
     }
 
     public func isClosed(&const self) -> bool {
-        if (!self.active) {
+        if (!self.shared.hasValue()) {
             return true;
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         var g = s.mtx.lock();
         _ = &g;
         return s.closed && s.queue.isEmpty();
     }
 
-    public func clone(&const self) -> Self {
-        if (!self.active) {
-            var dead = Self(self.shared.clone());
-            dead.active = false;
-            return dead;
+    public func __iter__(&const self) -> ReceiverIterator[T] {
+        if (!self.shared.hasValue()) {
+            return ReceiverIterator[T](optional[Arc[ChannelShared[T]]]());
         }
-        const s: &const ChannelShared[T] = self.shared.get();
+        const s: &const ChannelShared[T] = self.shared.value().get();
         {
             var g = s.mtx.lock();
             _ = &g;
             s.receiverCount += 1;
         }
-        return Self(self.shared.clone());
+        return ReceiverIterator[T](optional[Arc[ChannelShared[T]]](self.shared.value().clone()));
+    }
+
+    public func clone(&const self) -> Self {
+        if (!self.shared.hasValue()) {
+            return Self();
+        }
+        const s: &const ChannelShared[T] = self.shared.value().get();
+        {
+            var g = s.mtx.lock();
+            _ = &g;
+            s.receiverCount += 1;
+        }
+        return Self(self.shared.value().clone());
     }
 
     public func __copy__(&const self) -> Self {
@@ -1308,15 +1682,14 @@ public struct Receiver {
             return;
         }
         self.releaseReceiver();
-        if (other.active) {
-            const s: &const ChannelShared[T] = other.shared.get();
+        if (other.shared.hasValue()) {
+            const s: &const ChannelShared[T] = other.shared.value().get();
             {
                 var g = s.mtx.lock();
                 _ = &g;
                 s.receiverCount += 1;
             }
-            self.shared = other.shared.clone();
-            self.active = true;
+            self.shared = optional[Arc[ChannelShared[T]]](other.shared.value().clone());
         }
     }
 
@@ -1326,8 +1699,6 @@ public struct Receiver {
         }
         self.releaseReceiver();
         swap(self.shared, other.shared);
-        self.active = other.active;
-        other.active = false;
     }
 
     public func __deinit__(&self) -> void {
@@ -1341,6 +1712,19 @@ public func channel(capacity: usize = 0) -> tuple[Sender[T], Receiver[T]] {
     var rx = Receiver[T](shared.clone());
     var tx = Sender[T](move(shared));
     return (move(tx), move(rx));
+}
+
+template[T: type] where (isMovable(T))
+public func unboundedChannel() -> tuple[Sender[T], Receiver[T]] {
+    return channel[T](0);
+}
+
+template[T: type] where (isMovable(T))
+public func boundedChannel(capacity: usize) -> tuple[Sender[T], Receiver[T]] {
+    if (capacity == 0) {
+        trapContractAssertion();
+    }
+    return channel[T](capacity);
 }
 
 template[T: type] where (isMovable(T))

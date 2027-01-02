@@ -111,11 +111,35 @@ extend Generator[T] {
 template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
 extend std.core.Iter[T] {
     public func collectList(self) -> List[T] { /* ... */ }
+    public func collectDeque(self) -> Deque[T] { /* ... */ }
     public func collectSet(self) -> Set[T] { /* ... */ }                           // 当 hasEq(T)
+    public func collectBTreeSet(self) -> BTreeSet[T] { /* ... */ }                 // 当 hasLt(T)
     public func distinct(self) -> Iter[T] { /* ... */ }                            // 当 isCopyConstructible(T) && hasEq(T)
+    template[K: type] public func distinctBy(self, keySelector: func(&const T) -> K) -> Iter[T] { /* ... */ } // 当 isCopyConstructible(K) && isMovable(K) && hasEq(K)
+    public func sorted(self) -> Iter[T] { /* ... */ }                              // 当 hasLt(T)
+    public func sortedDesc(self) -> Iter[T] { /* ... */ }                          // 当 hasLt(T)
+    public func chunked(self, size: usize) -> Iter[List[T]] { /* ... */ }          // size == 0 触发契约陷阱
+    public func partitionList(self, pred: func(&const T) -> bool) -> tuple[List[T], List[T]] { /* ... */ }
     template[K: type] public func orderBy(self, keySelector: func(&const T) -> K) -> Iter[T] { /* ... */ }     // 当 isMovable(K) && hasLt(K)
     template[K: type] public func orderByDesc(self, keySelector: func(&const T) -> K) -> Iter[T] { /* ... */ } // 当 isMovable(K) && hasLt(K)
     template[K: type] public func groupBy(self, keySelector: func(&const T) -> K) -> Map[K, List[T]] { /* ... */ } // 当 isMovable(K) && hasEq(K)
+}
+
+// 异步惰性迭代器 AsyncIter[T] 与异步生成器桥接
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly) #[noncopyable]
+public struct AsyncIter {
+    public static func fromFn(stepFn: func() -> Task[optional[T]]) -> Self { /* ... */ }
+    public static func fromGenerator(gen: AsyncGenerator[T]) -> Self { /* ... */ }
+    public func next(&self) -> Task[optional[T]] { /* ... */ }
+    public async func collectList(self) -> Task[List[T]] { /* ... */ }
+    public async func forEach(self, f: func(T) -> void) -> Task[void] { /* ... */ }
+    public async func count(self) -> Task[usize] { /* ... */ }
+    template[Acc: type] public async func fold(self, init: Acc, f: func(Acc, T) -> Acc) -> Task[Acc] { /* ... */ }
+}
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+extend AsyncGenerator[T] {
+    public func intoAsyncIter(self) -> AsyncIter[T] { /* ... */ }
 }
 ```
 

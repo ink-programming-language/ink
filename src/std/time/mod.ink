@@ -1,7 +1,7 @@
 // std.time — Duration, Instant, SystemTime, and UTC DateTime (RFC 3339).
 // Blocking thread sleep lives in std.concurrency.Thread.sleep(Duration).
 
-from std.core import Display, Error, Result, TextSink, fromUtf8Unchecked, trapWithCode;
+from std.core import Debug, Display, Error, Hashable, Hasher, Result, TextSink, fromUtf8Unchecked, trapWithCode;
 from std.core.util import formatUnsignedDecimalBytes;
 
 private func satMulU64(a: u64, b: u64) -> u64 {
@@ -26,12 +26,18 @@ private func parseAsciiDigits(bytes: slice[u8], start: usize, len: usize) -> opt
     return optional[u32](acc);
 }
 
+private func appendByteChecked(dst: mut_slice[u8], pos: &usize, b: u8) -> void {
+    if (pos < dst.len()) {
+        dst.getUnchecked(pos) = b;
+        pos += 1;
+    }
+}
+
 private func appendFractionDigits(dst: mut_slice[u8], pos: &usize, val: u32, width: usize) -> void {
     if (val == 0) {
         return;
     }
-    dst.getUnchecked(pos) = 46; // '.'
-    pos += 1;
+    appendByteChecked(dst, pos, 46); // '.'
     var digits: array[u8, 9] = [48; 9];
     var v = val;
     var i = width;
@@ -45,8 +51,7 @@ private func appendFractionDigits(dst: mut_slice[u8], pos: &usize, val: u32, wid
         end -= 1;
     }
     for (var k: usize = 0; k < end; k += 1) {
-        dst.getUnchecked(pos) = digits[k];
-        pos += 1;
+        appendByteChecked(dst, pos, digits[k]);
     }
 }
 
@@ -55,8 +60,7 @@ private func appendU64Dec(dst: mut_slice[u8], pos: &usize, val: u64) -> void {
     const tmpMut: mut_slice[u8] = tmp;
     const start = formatUnsignedDecimalBytes(val, tmpMut);
     for (var i = start; i < 21; i += 1) {
-        dst.getUnchecked(pos) = tmp[i];
-        pos += 1;
+        appendByteChecked(dst, pos, tmp[i]);
     }
 }
 
@@ -72,14 +76,12 @@ private func appendZeroPaddedU32(dst: mut_slice[u8], pos: &usize, value: u32, wi
     }
     if (n < width) {
         for (var z: usize = 0; z < width - n; z += 1) {
-            dst.getUnchecked(pos) = 48;
-            pos += 1;
+            appendByteChecked(dst, pos, 48);
         }
     }
     while (n > 0) {
         n -= 1;
-        dst.getUnchecked(pos) = tmp[n];
-        pos += 1;
+        appendByteChecked(dst, pos, tmp[n]);
     }
 }
 
@@ -100,7 +102,7 @@ private comptime const TrapDivideByZero: u32 = 1;
 // Duration — Non-negative time span with nanosecond precision
 // ============================================================================
 
-public struct Duration : Display {
+public struct Duration : Display, Debug, Hashable {
     private var secs: u64;
     private var nanos: u32;
 
@@ -122,6 +124,18 @@ public struct Duration : Display {
         return Self(secs = secs, nanos = 0);
     }
 
+    public static func fromMins(mins: u64) -> Self {
+        return Self(secs = satMulU64(mins, 60), nanos = 0);
+    }
+
+    public static func fromHours(hours: u64) -> Self {
+        return Self(secs = satMulU64(hours, 3600), nanos = 0);
+    }
+
+    public static func fromDays(days: u64) -> Self {
+        return Self(secs = satMulU64(days, 86400), nanos = 0);
+    }
+
     public static func fromMillis(millis: u64) -> Self {
         return Self(secs = millis / MillisPerSec, nanos = cast[u32]((millis % MillisPerSec) * NanosPerMilli));
     }
@@ -134,6 +148,26 @@ public struct Duration : Display {
         return Self(secs = nanos / NanosPerSec, nanos = cast[u32](nanos % NanosPerSec));
     }
 
+    public static func tryFromSecsF64(secs: f64) -> optional[Self] {
+        if (secs.isNan() || !secs.isFinite() || secs < 0.0 || secs >= 18446744073709551616.0) {
+            return optional[Self]();
+        }
+        var whole = cast[u64](secs);
+        const frac = secs - cast[f64](whole);
+        const nsF = frac * 1000000000.0 + 0.5;
+        var ns: u32 = 0;
+        if (nsF >= 1000000000.0) {
+            if (whole == u64.MAX) {
+                return optional[Self]();
+            }
+            whole += 1;
+            ns = 0;
+        } elif (nsF > 0.0) {
+            ns = cast[u32](nsF);
+        }
+        return optional[Self](Self(secs = whole, nanos = ns));
+    }
+
     public static func fromSecsF64(secs: f64) -> Self {
         if (secs <= 0.0 || secs.isNan()) {
             return Self.ZERO;
@@ -141,11 +175,11 @@ public struct Duration : Display {
         if (!secs.isFinite() || secs >= 18446744073709551616.0) {
             return Self.MAX;
         }
-        const whole = cast[u64](secs);
-        const frac = secs - cast[f64](whole);
-        const nsF = frac * 1000000000.0;
-        const ns = if (nsF <= 0.0) cast[u32](0) elif (nsF >= 1000000000.0) cast[u32](999999999) else cast[u32](nsF);
-        return Self(secs = whole, nanos = ns);
+        const parsed = Self.tryFromSecsF64(secs);
+        if (parsed.hasValue()) {
+            return parsed.value();
+        }
+        return Self.MAX;
     }
 
     public func isZero(&const self) -> bool {
@@ -217,20 +251,36 @@ public struct Duration : Display {
         return Self.ZERO;
     }
 
-    public func mul(&const self, factor: u32) -> Duration {
+    public func checkedMul(&const self, factor: u32) -> optional[Duration] {
         const f = cast[u64](factor);
         const totalNanos = cast[u64](self.nanos) * f;
         const carry = totalNanos / NanosPerSec;
         const remNanos = cast[u32](totalNanos % NanosPerSec);
         const prodOpt = self.secs.checkedMul(f);
         if (!prodOpt.hasValue()) {
-            return Self.MAX;
+            return optional[Duration]();
         }
         const secsOpt = prodOpt.value().checkedAdd(carry);
         if (!secsOpt.hasValue()) {
-            return Self.MAX;
+            return optional[Duration]();
         }
-        return Duration(secs = secsOpt.value(), nanos = remNanos);
+        return optional[Duration](Duration(secs = secsOpt.value(), nanos = remNanos));
+    }
+
+    public func mul(&const self, factor: u32) -> Duration {
+        const res = self.checkedMul(factor);
+        return if (res.hasValue()) res.value() else Self.MAX;
+    }
+
+    public func mulF64(&const self, factor: f64) -> Duration {
+        return Self.fromSecsF64(self.asSecsF64() * factor);
+    }
+
+    public func divF64(&const self, divisor: f64) -> Duration {
+        if (divisor <= 0.0 || divisor.isNan()) {
+            return Self.ZERO;
+        }
+        return Self.fromSecsF64(self.asSecsF64() / divisor);
     }
 
     public func checkedDiv(&const self, divisor: u32) -> optional[Duration] {
@@ -300,13 +350,24 @@ public struct Duration : Display {
         const view: slice[u8] = buf;
         out.writeBytes(view[0..pos]);
     }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Duration(");
+        self.formatTo(out);
+        out.writeStr(")");
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.writeU64(self.secs);
+        hasher.writeU64(cast[u64](self.nanos));
+    }
 }
 
 // ============================================================================
 // Instant — Monotonic non-decreasing clock for measuring elapsed time
 // ============================================================================
 
-public struct Instant : Display {
+public struct Instant : Display, Debug, Hashable {
     private var ticksNs: u64;
 
     private func __construct__(&self, ticksNs: u64) -> void {
@@ -354,6 +415,14 @@ public struct Instant : Display {
         out.writeStr("ns)");
     }
 
+    public func debugTo(&const self, out: &TextSink) -> void {
+        self.formatTo(out);
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.writeU64(self.ticksNs);
+    }
+
     public func __eq__(&const self, other: &const Self) -> bool { return self.ticksNs == other.ticksNs; }
     public func __lt__(&const self, other: &const Self) -> bool { return self.ticksNs < other.ticksNs; }
     public func __le__(&const self, other: &const Self) -> bool { return self.ticksNs <= other.ticksNs; }
@@ -365,7 +434,23 @@ public struct Instant : Display {
 // DateTime (UTC) & ParseTimeError — Gregorian calendar & RFC 3339
 // ============================================================================
 
-public struct ParseTimeError : Error {
+public enum Weekday {
+    case Sunday = 0, Monday = 1, Tuesday = 2, Wednesday = 3, Thursday = 4, Friday = 5, Saturday = 6;
+}
+
+private func weekdayFromIndex(idx: i64) -> Weekday {
+    switch (idx) {
+        case 0: { return Weekday.Sunday; }
+        case 1: { return Weekday.Monday; }
+        case 2: { return Weekday.Tuesday; }
+        case 3: { return Weekday.Wednesday; }
+        case 4: { return Weekday.Thursday; }
+        case 5: { return Weekday.Friday; }
+        default: { return Weekday.Saturday; }
+    }
+}
+
+public struct ParseTimeError : Error, Display, Debug {
     public var msg: string;
 
     public func __construct__(&self, msg: string) -> void {
@@ -374,6 +459,13 @@ public struct ParseTimeError : Error {
 
     public func message(&const self) -> string { return self.msg; }
     public func code(&const self) -> i32 { return 1; }
+    public func formatTo(&const self, out: &TextSink) -> void { out.writeStr(self.msg); }
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("ParseTimeError(\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
+    }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.msg == other.msg; }
 }
 
 public func isLeapYear(year: i32) -> bool {
@@ -398,7 +490,7 @@ private func floorDivI64(a: i64, b: i64) -> i64 {
     return q;
 }
 
-public struct DateTime : Display {
+public struct DateTime : Display, Debug, Hashable {
     public var year: i32;
     public var month: u32;
     public var day: u32;
@@ -415,6 +507,66 @@ public struct DateTime : Display {
         self.minute = minute;
         self.second = second;
         self.nanosecond = nanosecond % 1000000000;
+    }
+
+    public static func tryNew(year: i32, month: u32, day: u32, hour: u32 = 0, minute: u32 = 0, second: u32 = 0, nanosecond: u32 = 0) -> Result[Self, ParseTimeError] {
+        if (month < 1 || month > 12) {
+            return Result[Self, ParseTimeError].err(ParseTimeError("month must be in range 1..=12"));
+        }
+        const maxDay = daysInMonth(year, month);
+        if (day < 1 || day > maxDay) {
+            return Result[Self, ParseTimeError].err(ParseTimeError("day out of range for month"));
+        }
+        if (hour > 23 || minute > 59 || second > 59 || nanosecond >= 1000000000) {
+            return Result[Self, ParseTimeError].err(ParseTimeError("time field out of range"));
+        }
+        return Result[Self, ParseTimeError].ok(Self(year = year, month = month, day = day, hour = hour, minute = minute, second = second, nanosecond = nanosecond));
+    }
+
+    public func isValid(&const self) -> bool {
+        if (self.month < 1 || self.month > 12) { return false; }
+        if (self.day < 1 || self.day > daysInMonth(self.year, self.month)) { return false; }
+        return self.hour <= 23 && self.minute <= 59 && self.second <= 59 && self.nanosecond < 1000000000;
+    }
+
+    // 1-indexed day of year (1..=366); returns 0 if calendar fields are invalid.
+    public func dayOfYear(&const self) -> u32 {
+        if (self.month < 1 || self.month > 12 || self.day < 1 || self.day > daysInMonth(self.year, self.month)) {
+            return 0;
+        }
+        var total: u32 = 0;
+        for (var m: u32 = 1; m < self.month; m += 1) {
+            total += daysInMonth(self.year, m);
+        }
+        return total + self.day;
+    }
+
+    // Day of week for the Gregorian date (1970-01-01 was Thursday = 4).
+    public func weekday(&const self) -> Weekday {
+        const days = floorDivI64(self.toUnixSeconds(), 86400);
+        var w = (days + 4) % 7;
+        if (w < 0) {
+            w += 7;
+        }
+        return weekdayFromIndex(w);
+    }
+
+    public func addDuration(&const self, d: Duration) -> optional[DateTime] {
+        const st = SystemTime.fromUnixTimestamp(self.toUnixSeconds(), self.nanosecond % 1000000000);
+        const next = st.addDuration(d);
+        if (!next.hasValue()) {
+            return optional[DateTime]();
+        }
+        return optional[DateTime](next.value().toUtcDateTime());
+    }
+
+    public func subDuration(&const self, d: Duration) -> optional[DateTime] {
+        const st = SystemTime.fromUnixTimestamp(self.toUnixSeconds(), self.nanosecond % 1000000000);
+        const prev = st.subDuration(d);
+        if (!prev.hasValue()) {
+            return optional[DateTime]();
+        }
+        return optional[DateTime](prev.value().toUtcDateTime());
     }
 
     // Howard Hinnant civil-from-days algorithm (carries nanos >= 1e9 into unixSecs, saturating safely).
@@ -459,33 +611,33 @@ public struct DateTime : Display {
         return days * 86400 + cast[i64](self.hour) * 3600 + cast[i64](self.minute) * 60 + cast[i64](self.second);
     }
 
+    // Bounds-checked RFC 3339 formatter: safe even if public fields hold out-of-range values.
     private func formatRfc3339Into(&const self, dst: mut_slice[u8]) -> usize {
         var pos: usize = 0;
         if (self.year < 0) {
-            dst.getUnchecked(pos) = 45; // '-'
-            pos += 1;
+            appendByteChecked(dst, pos, 45); // '-'
             const absYear: u32 = cast[u32](0 - cast[i64](self.year));
             appendZeroPaddedU32(dst, pos, absYear, 4);
         } else {
             appendZeroPaddedU32(dst, pos, cast[u32](self.year), 4);
         }
-        dst.getUnchecked(pos) = 45; pos += 1; // '-'
+        appendByteChecked(dst, pos, 45); // '-'
         appendZeroPaddedU32(dst, pos, self.month, 2);
-        dst.getUnchecked(pos) = 45; pos += 1;
+        appendByteChecked(dst, pos, 45);
         appendZeroPaddedU32(dst, pos, self.day, 2);
-        dst.getUnchecked(pos) = 84; pos += 1; // 'T'
+        appendByteChecked(dst, pos, 84); // 'T'
         appendZeroPaddedU32(dst, pos, self.hour, 2);
-        dst.getUnchecked(pos) = 58; pos += 1; // ':'
+        appendByteChecked(dst, pos, 58); // ':'
         appendZeroPaddedU32(dst, pos, self.minute, 2);
-        dst.getUnchecked(pos) = 58; pos += 1;
+        appendByteChecked(dst, pos, 58);
         appendZeroPaddedU32(dst, pos, self.second, 2);
         appendFractionDigits(dst, pos, self.nanosecond % 1000000000, 9);
-        dst.getUnchecked(pos) = 90; pos += 1; // 'Z'
+        appendByteChecked(dst, pos, 90); // 'Z'
         return pos;
     }
 
     public func toRfc3339(&const self) -> string {
-        var buf: array[u8, 44] = [0; 44];
+        var buf: array[u8, 80] = [0; 80];
         const m: mut_slice[u8] = buf;
         const len = self.formatRfc3339Into(m);
         const view: slice[u8] = buf;
@@ -570,7 +722,8 @@ public struct DateTime : Display {
             if (utcTimeOfDay != 86399) {
                 return Result[DateTime, ParseTimeError].err(ParseTimeError("leap second must correspond to 23:59:60 UTC in RFC 3339"));
             }
-            return Result[DateTime, ParseTimeError].ok(DateTime.fromUnixTimestamp(utcBeforeLeap + 1, nanos));
+            // Clamp valid leap second to 23:59:59.999999999 UTC to preserve monotonic ordering before 00:00:00.000Z.
+            return Result[DateTime, ParseTimeError].ok(DateTime.fromUnixTimestamp(utcBeforeLeap, 999999999));
         }
         const dt = DateTime(year = year, month = month, day = day, hour = hour, minute = minute, second = second, nanosecond = nanos);
         const utcSecs = dt.toUnixSeconds() - tzOffsetSecs;
@@ -578,11 +731,22 @@ public struct DateTime : Display {
     }
 
     public func formatTo(&const self, out: &TextSink) -> void {
-        var buf: array[u8, 44] = [0; 44];
+        var buf: array[u8, 80] = [0; 80];
         const m: mut_slice[u8] = buf;
         const len = self.formatRfc3339Into(m);
         const view: slice[u8] = buf;
         out.writeBytes(view[0..len]);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("DateTime(");
+        self.formatTo(out);
+        out.writeStr(")");
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.writeU64(cast[u64](self.toUnixSeconds()));
+        hasher.writeU64(cast[u64](self.nanosecond));
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {
@@ -608,7 +772,7 @@ public struct DateTime : Display {
 // SystemTime — Wall-clock Unix timestamp (can adjust with NTP/OS time)
 // ============================================================================
 
-public struct SystemTime {
+public struct SystemTime : Display, Debug, Hashable {
     private var secs: i64;
     private var nanos: u32;
 
@@ -697,6 +861,23 @@ public struct SystemTime {
 
     public func toUtcDateTime(&const self) -> DateTime {
         return DateTime.fromUnixTimestamp(self.secs, self.nanos);
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        self.toUtcDateTime().formatTo(out);
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("SystemTime(secs=");
+        out.writeStr(self.secs.toString());
+        out.writeStr(", nanos=");
+        out.writeStr(self.nanos.toString());
+        out.writeStr(")");
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.writeU64(cast[u64](self.secs));
+        hasher.writeU64(cast[u64](self.nanos));
     }
 
     public func __eq__(&const self, other: &const Self) -> bool {

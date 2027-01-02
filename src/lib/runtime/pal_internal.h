@@ -347,8 +347,10 @@ static inline ptrdiff_t palWritePosixFd(int Fd, const uint8_t* Buf, size_t Len, 
 void palEnvLock(void);
 void palEnvUnlock(void);
 
-// Internal Winsock readiness & reactor helpers (implemented in pal_net.c, consumed by task_reactor.c).
+// Internal Winsock readiness & reactor helpers (implemented in pal_net.c / task_reactor.c).
 bool palNetEnsureReady(void);
+void palNetCloseRawNoReactor(int64_t Sock);
+void inkReactorNotifySocketClosing(int64_t Sock);
 int32_t palNetPollOnce(int64_t Sock, uint32_t Events, int32_t TimeoutMs, uint32_t* OutRevents, int32_t* OutErr);
 #if defined(_WIN32)
 bool palNetCreateLoopbackPair(int64_t* OutReadSock, int64_t* OutWriteSock);

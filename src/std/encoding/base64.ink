@@ -1,9 +1,10 @@
 // std.encoding.base64 — Strict RFC 4648 Standard and URL-safe Base64 encoding/decoding.
 
-from std.core import Error, Result, fromUtf8Unchecked;
+from std.core import Debug, Display, Error, Result, TextSink, fromUtf8Unchecked, trapCapacityOverflow;
+from std.core.util import StringMaxLen;
 from std.collections import List;
 
-public struct Base64Error : Error {
+public struct Base64Error : Error, Display, Debug {
     public var msg: string;
 
     public func __construct__(&self, msg: string) -> void {
@@ -12,6 +13,13 @@ public struct Base64Error : Error {
 
     public func message(&const self) -> string { return self.msg; }
     public func code(&const self) -> i32 { return 1; }
+    public func formatTo(&const self, out: &TextSink) -> void { out.writeStr(self.msg); }
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("Base64Error(\"");
+        out.writeStr(self.msg);
+        out.writeStr("\")");
+    }
+    public func __eq__(&const self, other: &const Self) -> bool { return self.msg == other.msg; }
 }
 
 private comptime const StdEncodeTable: array[u8, 64] = [
@@ -114,7 +122,12 @@ private func encodeImpl(bytes: slice[u8], urlSafe: bool, pad: bool) -> string {
     if (n == 0) {
         return "";
     }
-    const outCap = ((n + 2) / 3) * 4;
+    const groups = (n / 3) + (if ((n % 3) != 0) cast[usize](1) else cast[usize](0));
+    const outCapOpt = groups.checkedMul(4);
+    if (!outCapOpt.hasValue() || outCapOpt.value() > StringMaxLen) {
+        trapCapacityOverflow();
+    }
+    const outCap = outCapOpt.value();
     if (outCap <= 128) {
         var stackBuf: array[u8, 128] = [0; 128];
         const m: mut_slice[u8] = stackBuf;
@@ -130,13 +143,19 @@ private func encodeImpl(bytes: slice[u8], urlSafe: bool, pad: bool) -> string {
     return out;
 }
 
-private func decodeImpl(text: &const string, urlSafe: bool) -> Result[List[u8], Base64Error] {
-    const raw = text.bytes();
+// padMode: 0 = flexible (accepts canonical padded or unpadded), 1 = strict (requires '=' padding), 2 = no-pad (forbids '=' padding)
+private func decodeBytesImpl(raw: slice[u8], urlSafe: bool, padMode: u8) -> Result[List[u8], Base64Error] {
     var end = raw.len();
     var padCount: usize = 0;
     while (end > 0 && raw.getUnchecked(end - 1) == 61) {
         end -= 1;
         padCount += 1;
+    }
+    if (padMode == 2 && padCount > 0) {
+        return Result[List[u8], Base64Error].err(Base64Error("unexpected '=' padding in unpadded base64"));
+    }
+    if (padMode == 1 && (raw.len() % 4) != 0) {
+        return Result[List[u8], Base64Error].err(Base64Error("strict base64 length must be a multiple of 4"));
     }
     if (padCount > 2) {
         return Result[List[u8], Base64Error].err(Base64Error("invalid base64 padding"));
@@ -147,7 +166,9 @@ private func decodeImpl(text: &const string, urlSafe: bool) -> Result[List[u8], 
     if ((end % 4) == 1) {
         return Result[List[u8], Base64Error].err(Base64Error("invalid base64 length"));
     }
-    var out = List[u8].withCapacity((end * 3) / 4);
+    const remCap: usize = if ((end % 4) == 2) 1 elif ((end % 4) == 3) 2 else 0;
+    const cap = (end / 4) * 3 + remCap;
+    var out = List[u8].withCapacity(cap);
     var i: usize = 0;
     while (i + 4 <= end) {
         const v0 = decodeSextet(raw.getUnchecked(i), urlSafe);
@@ -195,5 +216,11 @@ public func encode(bytes: slice[u8]) -> string { return encodeImpl(bytes, false,
 public func encodeNoPad(bytes: slice[u8]) -> string { return encodeImpl(bytes, false, false); }
 public func encodeUrl(bytes: slice[u8]) -> string { return encodeImpl(bytes, true, true); }
 public func encodeUrlNoPad(bytes: slice[u8]) -> string { return encodeImpl(bytes, true, false); }
-public func decode(text: &const string) -> Result[List[u8], Base64Error] { return decodeImpl(text, false); }
-public func decodeUrl(text: &const string) -> Result[List[u8], Base64Error] { return decodeImpl(text, true); }
+public func decode(text: &const string) -> Result[List[u8], Base64Error] { return decodeBytesImpl(text.bytes(), false, 0); }
+public func decodeBytes(bytes: slice[u8]) -> Result[List[u8], Base64Error] { return decodeBytesImpl(bytes, false, 0); }
+public func decodeStrict(text: &const string) -> Result[List[u8], Base64Error] { return decodeBytesImpl(text.bytes(), false, 1); }
+public func decodeNoPad(text: &const string) -> Result[List[u8], Base64Error] { return decodeBytesImpl(text.bytes(), false, 2); }
+public func decodeUrl(text: &const string) -> Result[List[u8], Base64Error] { return decodeBytesImpl(text.bytes(), true, 0); }
+public func decodeUrlBytes(bytes: slice[u8]) -> Result[List[u8], Base64Error] { return decodeBytesImpl(bytes, true, 0); }
+public func decodeUrlStrict(text: &const string) -> Result[List[u8], Base64Error] { return decodeBytesImpl(text.bytes(), true, 1); }
+public func decodeUrlNoPad(text: &const string) -> Result[List[u8], Base64Error] { return decodeBytesImpl(text.bytes(), true, 2); }

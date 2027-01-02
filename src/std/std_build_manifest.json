@@ -124,7 +124,7 @@
       "rootMode": "directory",
       "packageRoot": "test",
       "sources": ["test/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.debug", "std.fmt", "std.math"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.debug", "std.fmt", "std.math"]
     },
     {
       "name": "std.time",
@@ -160,7 +160,7 @@
       "rootMode": "directory",
       "packageRoot": "env",
       "sources": ["env/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.io", "std.path"]
+      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.fmt", "std.io", "std.path"]
     },
     {
       "name": "std.process",
@@ -169,7 +169,7 @@
       "rootMode": "directory",
       "packageRoot": "process",
       "sources": ["process/mod.ink"],
-      "directDependencies": ["std.builtin", "std.core", "std.collections", "std.io"]
+      "directDependencies": ["std.builtin", "std.core", "std.platform", "std.collections", "std.io", "std.path"]
     },
     {
       "name": "std.ffi",
@@ -200,7 +200,7 @@
         "task/sync.ink",
         "task/channel.ink"
       ],
-      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.platform", "std.collections", "std.memory", "std.time", "std.concurrency"]
+      "directDependencies": ["std.builtin", "std.core", "std.atomic", "std.platform", "std.collections", "std.memory", "std.time", "std.io", "std.concurrency"]
     },
     {
       "name": "std.iter",

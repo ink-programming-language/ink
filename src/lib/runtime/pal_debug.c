@@ -118,12 +118,19 @@ static void ensureDbgHelpLocked(void)
 #define INK_HAS_EXECINFO 1
 #else
 #define INK_HAS_EXECINFO 0
+#if defined(__GNUC__) || defined(__clang__)
+#include <unwind.h>
+#define INK_HAS_UNWIND_BACKTRACE 1
+#else
+#define INK_HAS_UNWIND_BACKTRACE 0
+#endif
 #endif
 #include <dlfcn.h>
 #endif
 
 typedef void (*InkPanicHookFn)(const uint8_t*, size_t, const uint8_t*, size_t, uint32_t, void*);
 
+static InkOsLock PanicSerializeLock = INK_OS_LOCK_INIT;
 static InkOsLock PanicHookLock = INK_OS_LOCK_INIT;
 static InkPanicHookFn CurrentPanicHook = NULL;
 static void* CurrentPanicHookData = NULL;
@@ -250,28 +257,118 @@ static void copyWideToTruncatedUtf8(const wchar_t* Wide, size_t WideLen, uint8_t
 }
 #endif
 
+static bool isBacktraceEnvEnabled(void)
+{
+    uint8_t Val[16];
+    size_t OutLen = 0U;
+    const uint8_t Key[] = "INK_BACKTRACE";
+    const int32_t Status = __ink_env_get(Key, sizeof(Key) - 1U, Val, sizeof(Val), &OutLen);
+    if (Status != 1 || OutLen == 0U)
+    {
+        return false;
+    }
+    if (OutLen == 1U && Val[0] == (uint8_t)'0')
+    {
+        return false;
+    }
+    return true;
+}
+
+static void writeHexU64(uint64_t Value)
+{
+    static const char Hex[] = "0123456789abcdef";
+    uint8_t Buf[18];
+    Buf[0] = (uint8_t)'0';
+    Buf[1] = (uint8_t)'x';
+    for (size_t I = 0U; I < 16U; ++I)
+    {
+        Buf[17U - I] = (uint8_t)Hex[Value & 0xFULL];
+        Value >>= 4U;
+    }
+    writeStderrBytes(Buf, sizeof(Buf));
+}
+
+static void printPanicBacktraceIfEnabled(void)
+{
+    if (!isBacktraceEnvEnabled())
+    {
+        return;
+    }
+    uintptr_t Frames[64];
+    const size_t Count = __ink_backtrace_capture(Frames, 64U, 2U);
+    if (Count == 0U)
+    {
+        return;
+    }
+    writeStderrLiteral("stack backtrace:\n");
+    uint8_t Sym[256];
+    uint8_t File[256];
+    for (size_t I = 0U; I < Count; ++I)
+    {
+        size_t SymLen = 0U;
+        size_t FileLen = 0U;
+        uint32_t LineNo = 0U;
+        (void)__ink_backtrace_resolve(Frames[I], Sym, sizeof(Sym), &SymLen, File, sizeof(File), &FileLen, &LineNo);
+        writeStderrLiteral("  ");
+        writeHexU64((uint64_t)Frames[I]);
+        writeStderrLiteral(" ");
+        if (SymLen > 0U)
+        {
+            writeStderrBytes(Sym, SymLen);
+        }
+        else
+        {
+            writeStderrLiteral("<unknown>");
+        }
+        if (FileLen > 0U)
+        {
+            writeStderrLiteral(" (");
+            writeStderrBytes(File, FileLen);
+            if (LineNo > 0U)
+            {
+                uint8_t Digits[16];
+                size_t DPos = sizeof(Digits);
+                uint32_t L = LineNo;
+                do
+                {
+                    Digits[--DPos] = (uint8_t)('0' + (L % 10U));
+                    L /= 10U;
+                } while (L > 0U && DPos > 0U);
+                writeStderrLiteral(":");
+                writeStderrBytes(Digits + DPos, sizeof(Digits) - DPos);
+            }
+            writeStderrLiteral(")");
+        }
+        writeStderrLiteral("\n");
+    }
+}
+
 INK_RUNTIME_NORETURN void __ink_panic(const uint8_t* MsgPtr, size_t MsgLen, const uint8_t* FilePtr, size_t FileLen, uint32_t Line)
 {
-    // Guard against recursive panics inside a custom panic hook.
-    if (!InPanic)
-    {
-        InPanic = true;
-        osLockAcquire(&PanicHookLock);
-        InkPanicHookFn Hook = CurrentPanicHook;
-        void* UserData = CurrentPanicHookData;
-        osLockRelease(&PanicHookLock);
-
-        if (Hook != NULL)
-        {
-            Hook(MsgPtr, MsgLen, FilePtr, FileLen, Line, UserData);
-        }
-    }
-    else
+    // Guard against recursive panics inside a custom panic hook on the same thread.
+    if (InPanic)
     {
         writeStderrLiteral("ink panic: recursive panic while processing panic hook\n");
         int32_t FlushErr = 0;
+        (void)__ink_io_stdout_flush(&FlushErr);
         (void)__ink_io_stderr_flush(&FlushErr);
         __ink_trap(INK_TRAP_PANIC);
+    }
+    InPanic = true;
+
+    // Serialize concurrent multi-thread panics so hook execution and diagnostic output complete cleanly before termination.
+    osLockAcquire(&PanicSerializeLock);
+    int32_t PreFlushErr = 0;
+    (void)__ink_io_stdout_flush(&PreFlushErr);
+
+    osLockAcquire(&PanicHookLock);
+    InkPanicHookFn Hook = CurrentPanicHook;
+    void* UserData = CurrentPanicHookData;
+    osLockRelease(&PanicHookLock);
+
+    if (Hook != NULL)
+    {
+        Hook(MsgPtr, MsgLen, FilePtr, FileLen, Line, UserData);
     }
 
     // Assemble the panic line in a single stack buffer when it fits to emit atomically in one syscall.
@@ -333,10 +430,42 @@ INK_RUNTIME_NORETURN void __ink_panic(const uint8_t* MsgPtr, size_t MsgLen, cons
         }
         writeStderrLiteral("\n");
     }
+    printPanicBacktraceIfEnabled();
     int32_t FlushErr = 0;
+    (void)__ink_io_stdout_flush(&FlushErr);
     (void)__ink_io_stderr_flush(&FlushErr);
     __ink_trap(INK_TRAP_PANIC);
 }
+
+#if !defined(_WIN32) && !INK_HAS_EXECINFO && INK_HAS_UNWIND_BACKTRACE
+typedef struct InkUnwindCaptureState
+{
+        uintptr_t* OutFrames;
+        size_t MaxFrames;
+        size_t SkipRemaining;
+        size_t Count;
+} InkUnwindCaptureState;
+
+static _Unwind_Reason_Code inkUnwindTraceCallback(struct _Unwind_Context* Ctx, void* Arg)
+{
+    InkUnwindCaptureState* St = (InkUnwindCaptureState*)Arg;
+    const uintptr_t Ip = (uintptr_t)_Unwind_GetIP(Ctx);
+    if (Ip == 0U)
+    {
+        return _URC_END_OF_STACK;
+    }
+    if (St->SkipRemaining > 0U)
+    {
+        --St->SkipRemaining;
+        return _URC_NO_REASON;
+    }
+    if (St->Count < St->MaxFrames)
+    {
+        St->OutFrames[St->Count++] = Ip;
+    }
+    return St->Count >= St->MaxFrames ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+#endif
 
 size_t __ink_backtrace_capture(uintptr_t* OutFrames, size_t MaxFrames, size_t SkipFrames)
 {
@@ -382,6 +511,14 @@ size_t __ink_backtrace_capture(uintptr_t* OutFrames, size_t MaxFrames, size_t Sk
         OutFrames[I] = (uintptr_t)Raw[I + TotalSkip];
     }
     return OutCount;
+#elif INK_HAS_UNWIND_BACKTRACE
+    InkUnwindCaptureState St;
+    St.OutFrames = OutFrames;
+    St.MaxFrames = MaxFrames > (size_t)INK_BACKTRACE_MAX_FRAMES ? (size_t)INK_BACKTRACE_MAX_FRAMES : MaxFrames;
+    St.SkipRemaining = SkipFrames + 1U;
+    St.Count = 0U;
+    (void)_Unwind_Backtrace(inkUnwindTraceCallback, &St);
+    return St.Count;
 #else
     (void)SkipFrames;
     return 0U;
@@ -406,6 +543,9 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
     {
         return false;
     }
+    // Captured stack frames hold return addresses (instruction after call); subtract 1 so
+    // symbol and line lookups target the call site (critical for noreturn calls like __ink_panic).
+    const uintptr_t QueryAddr = Addr > 1U ? (Addr - 1U) : Addr;
 #if defined(_WIN32)
     osLockAcquire(&DbgHelpLock);
     ensureDbgHelpLocked();
@@ -424,7 +564,7 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
     SymStorage.Sym.MaxNameLen = INK_MAX_SYMBOL_NAME_CHARS;
     DWORD64 Disp = 0U;
     bool Resolved = false;
-    if (DbgSymFromAddrW(GetCurrentProcess(), (DWORD64)Addr, &Disp, &SymStorage.Sym))
+    if (DbgSymFromAddrW(GetCurrentProcess(), (DWORD64)QueryAddr, &Disp, &SymStorage.Sym))
     {
         Resolved = true;
         // SymFromAddrW reports full untruncated NameLen even when truncated to MaxNameLen - 1.
@@ -443,7 +583,7 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
         memset(&LineInfo, 0, sizeof(LineInfo));
         LineInfo.SizeOfStruct = (DWORD)sizeof(InkDbgHelpLineW64);
         DWORD LineDisp = 0U;
-        if (DbgSymGetLineFromAddrW64(GetCurrentProcess(), (DWORD64)Addr, &LineDisp, &LineInfo))
+        if (DbgSymGetLineFromAddrW64(GetCurrentProcess(), (DWORD64)QueryAddr, &LineDisp, &LineInfo))
         {
             Resolved = true;
             if (OutLine != NULL)
@@ -460,15 +600,17 @@ bool __ink_backtrace_resolve(uintptr_t Addr, uint8_t* SymBuf, size_t SymCap, siz
     return Resolved;
 #else
     Dl_info Info;
-    if (dladdr((const void*)Addr, &Info) != 0 && (Info.dli_sname != NULL || Info.dli_fname != NULL))
+    if (dladdr((const void*)QueryAddr, &Info) != 0 && (Info.dli_sname != NULL || Info.dli_fname != NULL))
     {
         if (Info.dli_sname != NULL)
         {
             copyTruncatedUtf8((const uint8_t*)Info.dli_sname, strlen(Info.dli_sname), SymBuf, SymCap, OutSymLen);
         }
-        if (Info.dli_fname != NULL)
+        else if (Info.dli_fname != NULL)
         {
-            copyTruncatedUtf8((const uint8_t*)Info.dli_fname, strlen(Info.dli_fname), FileBuf, FileCap, OutFileLen);
+            // dladdr only provides the binary/shared-object path (not source file/line);
+            // expose it as the symbol fallback instead of fabricating a misleading (binary:0) source location.
+            copyTruncatedUtf8((const uint8_t*)Info.dli_fname, strlen(Info.dli_fname), SymBuf, SymCap, OutSymLen);
         }
         return true;
     }

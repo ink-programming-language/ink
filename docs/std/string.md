@@ -45,6 +45,10 @@ extend string {
 
     // 返回原字符串的副本。
     public func toString(&const self) -> string { /* ... */ }
+
+    // 常用查询、修剪、切分与 ASCII 辅助方法：
+    // isEmpty, charCount, isCharBoundary, startsWith, endsWith, stripPrefix, stripSuffix,
+    // find, rfind, findChar, trim, trimStart, trimEnd, repeat, isAscii, toAsciiLowercase, toAsciiUppercase
 }
 ```
 

@@ -28,7 +28,7 @@
 | `std.atomic` | [内存序与线程栅栏](memory.md#内存序与线程栅栏)、[原子值 `Atomic[T]` 与 `AtomicPtr[T]`](memory.md#原子值) |
 | `std.platform` | [宿主机平台、架构、路径/库后缀与 CPU 核数查询](system.md#宿主机平台查询stdplatform) |
 | `std.debug` | [恐慌、断言、钩子与调用栈回溯](io_and_fmt.md#调试恐慌与回溯stddebug) |
-| `std.hash` | [FNV-1a / SipHash-1-3 散列器与泛型散列](io_and_fmt.md#散列stdhash) |
+| `std.hash` | [FNV-1a / FastHasher / SipHash / RandomState / SHA-256 与泛型散列](io_and_fmt.md#散列stdhash) |
 | `std.memory` | [低层内存操作、分配器与智能指针](memory.md#低层内存操作与智能指针)（`Box`、`Rc`/`Weak`、`Arc`/`ArcWeak`、`PoolAllocator`）与[区域分配器 `Arena`](memory.md#区域分配器) |
 | `std.fmt` | [`StringBuilder`、变参格式化与字符串切分拼接](io_and_fmt.md#文本格式化与解析stdfmt)及[`std.fmt.strconv` 解析与进制格式化](io_and_fmt.md#字符串与数值转换stdfmtstrconv) |
 | `std.io` | [流协议、错误分类与辅助函数](io_and_fmt.md#统一输入输出stdio)、[标准流、缓冲器与内存流](io_and_fmt.md#标准流缓冲器与内存流) |
@@ -43,13 +43,13 @@
 | `std.process` | [`Command`、`Child`、`Output`、退出状态与进程控制](system.md#进程控制与子进程stdprocess) |
 | `std.ffi` | [C ABI 别名、`CStr`/`CString`、UTF-16 转换与 `DynamicLibrary`](system.md#外部函数接口支持stdffi) |
 | `std.concurrency` | [互斥锁与守卫](memory.md#互斥锁)（`RawMutex`/`Mutex[T]`）、[高级并发原语、OS 线程与同步通道](memory.md#高级并发原语与线程)（并重导出 `std.atomic` 原语） |
-| `std.task` | [任务](task.md#任务)、[本地执行器](task.md#本地执行器)、[让出与定时等待](task.md#让出与定时等待)、[并发等待](task.md#并发等待)、[任务组](task.md#任务组)、[竞争等待](task.md#竞争等待)、[超时](task.md#超时)、[回调适配](task.md#回调适配)、[后台工作](task.md#后台工作)与[多线程执行器与异步同步/通道子模块](task.md#多线程执行器与异步同步原语)（`std.task.sync`、`std.task.channel`） |
+| `std.task` | [任务](task.md#任务)、[本地执行器](task.md#本地执行器)、[让出与定时等待](task.md#让出与定时等待)、[异步 I/O 协议](task.md#异步-io-协议与辅助函数)、[并发等待](task.md#并发等待)、[任务组](task.md#任务组)、[竞争等待](task.md#竞争等待)、[超时](task.md#超时)、[回调适配](task.md#回调适配)、[后台工作](task.md#后台工作)与[多线程执行器与异步同步/通道子模块](task.md#多线程执行器与异步同步原语)（`std.task.sync`、`std.task.channel`） |
 | `std.iter` | [同步生成器](generator.md#同步生成器)、[同步迭代适配器](generator.md#同步迭代适配器)、[异步生成器](generator.md#异步生成器)与[惰性迭代流水线与集合扩展](generator.md#惰性迭代流水线与集合扩展) |
 | `std.net` | [IP/套接字地址、DNS 解析、同步与异步 TCP/UDP](net_rand_encoding.md#网络通信stdnet) |
 | `std.rand` | [`Rng`、`Xoshiro256`、`Pcg64`、`OsRng` 与无偏分布/洗牌](net_rand_encoding.md#随机数与熵源stdrand) |
 | `std.unicode` | [UTF-8/16/32 编解码、字符分类与大小写映射](net_rand_encoding.md#unicode-编解码与分类stdunicode) |
 | `std.encoding` | [大小端、Hex、Base64、URL 与 JSON（含反射编解码）](net_rand_encoding.md#二进制与文本编码stdencoding) |
-| `std.derive` | [编译期派生装饰器 `@deriveEq`/`@deriveHash`/`@deriveDebug`/`@deriveClone`/`@deriveDefault`](net_rand_encoding.md#编译期派生装饰器stdderive) |
+| `std.derive` | [编译期派生装饰器 `@deriveEq`/`@deriveOrd`/`@deriveHash`/`@deriveDebug`/`@deriveDisplay`/`@deriveClone`/`@deriveDefault`](net_rand_encoding.md#编译期派生装饰器stdderive) |
 
 ## 语言文档
 

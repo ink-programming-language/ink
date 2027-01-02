@@ -1064,6 +1064,10 @@ size_t __ink_f64_to_fixed_buf(double Value, size_t Precision, uint8_t* OutBuf, s
         }
         return W.Len;
     }
+    if (Precision > INK_STRING_LEN_MASK - 64U)
+    {
+        __ink_trap(INK_TRAP_OUT_OF_MEMORY);
+    }
     if (RawExp == 0U && RawFrac == 0ULL)
     {
         return emitFixedZeroBuf(&W, Negative, Precision);

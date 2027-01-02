@@ -15,6 +15,9 @@ public struct StringBuilder : TextSink {
     public func isEmpty(&const self) -> bool { /* ... */ }
     public func capacity(&const self) -> usize { /* ... */ }
     public func reserve(&self, additional: usize) -> void { /* ... */ }
+    public func truncate(&self, newLen: usize) -> void { /* ... */ }
+    public func shrinkToFit(&self) -> void { /* ... */ }
+    public func pop(&self) -> optional[char] { /* ... */ }
     public func clear(&self) -> void { /* ... */ }
     public func pushByte(&self, b: u8) -> void { /* ... */ }
     public func writeBytes(&self, bytes: slice[u8]) -> void { /* ... */ }
@@ -36,9 +39,11 @@ public enum FormatAlign {
 }
 
 public struct FormatSpec {
-    public var fill: u8;
+    public var fill: char;
     public var align: FormatAlign;
     public var signPlus: bool;
+    public var signSpace: bool;
+    public var signMinus: bool;
     public var alternate: bool;
     public var zeroPad: bool;
     public var width: usize;
@@ -58,12 +63,12 @@ public func formatTo(out: &TextSink, fmtStr: &const string, args: &const Ts...) 
 template[Ts: type...]
 public func format(fmtStr: &const string, args: &const Ts...) -> string { /* ... */ }
 
-public func split(s: &const string, sep: &const string) -> List[string] { /* ... */ }
+public func split(s: &const string, delim: &const string) -> List[string] { /* ... */ }
 public func join(parts: slice[string], sep: &const string) -> string { /* ... */ }
 public func replace(s: &const string, from: &const string, to: &const string) -> string { /* ... */ }
 ```
 
-格式串中的 `{}` 按顺序格式化对应实参，`{{` 与 `}}` 分别转义为字面 `{` 与 `}`。`{:...}` 支持填充字符、对齐（`<`、`>`、`^`）、`+`、`#`、`0` 零填充、最小宽度、`.precision` 及格式种类（`?` 调试输出、`x`/`X` 十六进制、`b` 二进制、`o` 八进制、`f` 定点浮点）。
+格式串中的 `{}` 按顺序格式化对应实参，`{{` 与 `}}` 分别转义为字面 `{` 与 `}`。`{:...}` 支持填充字符、对齐（`<`、`>`、`^`）、符号标志（`+`、` `、`-`）、`#`（含 `{:#?}` 美化缩进调试输出）、`0` 零填充、最小宽度、`.precision`（浮点小数位数或字符串最大标量截断长度）及格式种类（`?` 调试输出、`x`/`X` 十六进制、`b` 二进制、`o` 八进制、`f` 定点浮点、`e`/`E` 科学计数法、`p` 指针地址）。`formatValue` 支持内置类型、`Display`/`Debug`、`Error` 回退以及标准库集合类型。
 
 ### 字符串与数值转换（std.fmt.strconv）
 
@@ -72,15 +77,20 @@ public enum ParseIntErrorKind {
     case Empty, InvalidDigit, PosOverflow, NegOverflow, InvalidRadix;
 }
 
-public struct ParseIntError : Error {
+public struct ParseIntError : Error, Display, Debug {
     public var kind: ParseIntErrorKind;
 }
 
-public struct ParseFloatError : Error {
+public enum ParseFloatErrorKind {
+    case Empty, Invalid, Overflow;
+}
+
+public struct ParseFloatError : Error, Display, Debug {
+    public var kind: ParseFloatErrorKind;
     public var msg: string;
 }
 
-public struct ParseBoolError : Error {}
+public struct ParseBoolError : Error, Display, Debug {}
 
 public func parseI8(s: &const string, radix: u32 = 10) -> Result[i8, ParseIntError] { /* ... */ }
 public func parseI16(s: &const string, radix: u32 = 10) -> Result[i16, ParseIntError] { /* ... */ }
@@ -96,8 +106,8 @@ public func parseF32(s: &const string) -> Result[f32, ParseFloatError] { /* ... 
 public func parseF64(s: &const string) -> Result[f64, ParseFloatError] { /* ... */ }
 public func parseBool(s: &const string) -> Result[bool, ParseBoolError] { /* ... */ }
 
-public func formatIntRadix(value: i64, radix: u32, upper: bool = false) -> string { /* ... */ }
-public func formatUIntRadix(value: u64, radix: u32, upper: bool = false) -> string { /* ... */ }
+public func formatIntRadix(value: i64, radix: u32, uppercase: bool = false) -> string { /* ... */ }
+public func formatUIntRadix(value: u64, radix: u32, uppercase: bool = false) -> string { /* ... */ }
 public func formatHex(value: u64) -> string { /* ... */ }
 public func formatHexUpper(value: u64) -> string { /* ... */ }
 public func formatBinary(value: u64) -> string { /* ... */ }
@@ -117,9 +127,11 @@ public enum IoErrorKind {
     case BrokenPipe = 8, AlreadyExists = 9, WouldBlock = 10, InvalidInput = 11;
     case InvalidData = 12, TimedOut = 13, WriteZero = 14, Interrupted = 15;
     case UnexpectedEof = 16, Unsupported = 17, OutOfMemory = 18, Other = 19;
+    case DirectoryNotEmpty = 20, IsADirectory = 21, NotADirectory = 22, StorageFull = 23;
+    case ReadOnlyFilesystem = 24, FileTooLarge = 25, CrossesDevices = 26;
 }
 
-public struct IoError : Error {
+public struct IoError : Error, Display, Debug {
     public var kind: IoErrorKind;
     public var osCode: i32;
     public var msg: string;
@@ -206,12 +218,16 @@ public struct ByteBuffer : Reader, Writer, Seeker { /* ... */ }
 public struct Cursor : Reader, Seeker { /* ... */ }
 
 template[R: type] where (isMovable(R)) #[noncopyable]
-public struct BufReader : BufRead { /* getRef, getMut, intoInner */ }
+public struct BufReader : BufRead { /* fillBuf, consume, readUntil, readUntilBounded, readLine, readLineBounded, lines, buffer, capacity, getRef, getMut, intoInner */ }
 public func bufReaderRef(inner: &Reader, capacity: usize = 8192) -> BufReader[BorrowedReader] { /* ... */ }
 
 template[W: type] where (isMovable(W)) #[noncopyable]
-public struct BufWriter : Writer { /* getRef, getMut, intoInner -> Result[W, IoError] */ }
+public struct BufWriter : Writer { /* buffer, capacity, getRef, getMut, intoInner -> Result[W, IoError], tryIntoInner */ }
 public func bufWriterRef(inner: &Writer, capacity: usize = 8192) -> BufWriter[BorrowedWriter] { /* ... */ }
+
+template[W: type] where (isMovable(W)) #[noncopyable]
+public struct LineWriter : Writer { /* write (按换行符自动刷新), flush, getRef, getMut, intoInner -> Result[W, IoError] */ }
+public func lineWriterRef(inner: &Writer, capacity: usize = 1024) -> LineWriter[BorrowedWriter] { /* ... */ }
 
 template[R: type] where (isMovable(R))
 public struct LimitReader : Reader { /* limit, getRef, getMut, intoInner */ }
@@ -228,7 +244,7 @@ public struct Empty : Reader { /* ... */ }
 
 ## 散列（std.hash）
 
-`std.hash` 提供 64 位 FNV-1a 散列器、SipHash-1-3 散列器与泛型散列分发。
+`std.hash` 提供 64 位 FNV-1a、快速非密码学流式散列 `FastHasher`、SipHash-1-3 与 SipHash-2-4、散列状态构造器 `RandomState`/`BuildHasherDefault[H]`、FIPS 180-4 密码学散列 `Sha256` 与泛型散列分发。
 
 ```ink
 public func defaultSeed() -> u64 { /* ... */ }
@@ -243,6 +259,8 @@ public struct FnvHasher : Hasher {
     public func finish(&const self) -> u64 { /* ... */ }
 }
 
+public struct FastHasher : Hasher { /* withKeys(k0, k1), write, writeU64, finish */ }
+
 public struct SipHasher : Hasher {
     public func __construct__(&self) -> void { /* ... */ }
     public static func random() -> Self { /* ... */ }
@@ -250,6 +268,29 @@ public struct SipHasher : Hasher {
     public func write(&self, bytes: slice[u8]) -> void { /* ... */ }
     public func writeU64(&self, value: u64) -> void { /* ... */ }
     public func finish(&const self) -> u64 { /* ... */ }
+}
+
+public struct SipHasher24 : Hasher { /* random, withKeys(k0, k1), write, writeU64, finish */ }
+
+public struct RandomState {
+    public func __construct__(&self) -> void { /* ... */ }
+    public static func withKeys(k0: u64, k1: u64) -> Self { /* ... */ }
+    public func buildHasher(&const self) -> SipHasher { /* ... */ }
+    public func keys(&const self) -> tuple[u64, u64] { /* ... */ }
+}
+
+template[H: type]
+public struct BuildHasherDefault {
+    public func buildHasher(&const self) -> H { /* ... */ }
+}
+
+public struct Sha256 {
+    public func __construct__(&self) -> void { /* ... */ }
+    public func update(&self, data: slice[u8]) -> void { /* ... */ }
+    public func finalize(&const self) -> array[u8, 32] { /* ... */ }
+    public func finalizeHex(&const self) -> string { /* ... */ }
+    public static func digest(data: slice[u8]) -> array[u8, 32] { /* ... */ }
+    public static func digestHex(data: slice[u8]) -> string { /* ... */ }
 }
 
 template[T: type]
@@ -270,12 +311,12 @@ public func hashValueDeterministic(value: &const T, seed: u64 = 0xCBF29CE4842223
 public func hashBytes(bytes: slice[u8]) -> u64 { /* ... */ }
 ```
 
-- `SipHasher()`、`SipHasher.withKeys`、`FnvHasher`、`hashInto` 与 `hashValue` 均不依赖运行期 FFI，可在编译期和运行期使用。`SipHasher.random()`、`defaultSeed()` 与 `hashValueKeyed` 在运行期使用进程级随机种子。
+- `SipHasher()`、`SipHasher24()`、`SipHasher.withKeys`、`FnvHasher`、`FastHasher`、`Sha256`、`hashInto` 与 `hashValue` 均不依赖运行期 FFI，可在编译期和运行期使用。`randomHashKeys()`、`RandomState()`、`SipHasher.random()`、`defaultSeed()` 与 `hashValueKeyed` 在运行期从操作系统密码学熵源生成 128 位随机密钥。
 - `hashInto` 对 `f32` 与 `f64` 归一化所有 `NaN` 和正负零，保证与[集合键等价关系](collections.md#成员查询)一致。自定义类型实现 `std.core.Hashable` 后即可参与 `hashInto`、`Map` 与 `Set` 散列定位。
 
 ## 调试、恐慌与回溯（std.debug）
 
-`std.debug` 提供运行期恐慌入口、断言、自定义恐慌钩子与调用栈回溯采集解析。
+`std.debug` 提供运行期恐慌入口、断言、自定义恐慌钩子、表达调试输出与调用栈回溯采集解析。
 
 ```ink
 public using NativePanicHook = #[abi("C")] func(*const u8, usize, *const u8, usize, u32, *u8) -> void;
@@ -284,14 +325,22 @@ public func panic(msg: &const string) -> void { /* ... */ }
 public func panicAt(msg: &const string, file: &const string, line: u32) -> void { /* ... */ }
 public func assert(cond: bool) -> void { /* ... */ }
 public func assertMsg(cond: bool, msg: &const string) -> void { /* ... */ }
-public func debugAssert(cond: bool, msg: &const string = "debug assertion failed") -> void { /* ... */ }
+public func isDebugBuild() -> bool { /* ... */ }
+template[Tag: u8 = 0]
+public func debugAssert(cond: bool, msg: &const string = "") -> void { /* ... */ }
+template[Tag: u8 = 0]
+public func debugAssertLazy(pred: func() -> bool, msgFn: func() -> string) -> void { /* ... */ }
 public func unreachable() -> void { /* ... */ }
 public func unreachableMsg(msg: &const string) -> void { /* ... */ }
 public func todo() -> void { /* ... */ }
 public func todoMsg(msg: &const string) -> void { /* ... */ }
+public func unimplemented() -> void { /* ... */ }
+public func unimplementedMsg(msg: &const string) -> void { /* ... */ }
 public func setPanicHook(hook: NativePanicHook, userData: *u8 = nullptr) -> void { /* ... */ }
 public func clearPanicHook() -> void { /* ... */ }
 public func dbgPrint(label: &const string, rendered: &const string) -> void { /* ... */ }
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public func dbg(label: &const string, value: T) -> T { /* ... */ }
 
 public struct StackFrame {
     public var address: usize;
@@ -313,15 +362,17 @@ public struct Backtrace {
 }
 ```
 
-`panic` 与 `panicAt` 先调用已注册的恐慌钩子（若有），向标准错误输出恐慌消息，并以运行期恐慌码中止进程。
+`isDebugBuild()` 在调用点由编译器按**调用方**包的构建模式折叠为布尔常量（Debug 为 `true`，Release 为 `false`）；因此即使标准库预编译模式不同，调用方在 Release 模式下调用 `debugAssert` 或 `debugAssertLazy` 也不会触发断言，且 `debugAssertLazy` 不求值谓词和消息闭包。`panic` 与 `panicAt` 先调用已注册的恐慌钩子（若有），向标准错误输出恐慌消息，并以运行期恐慌码中止进程。
 
 ## 测试断言（std.test）
 
-`std.test` 为单元测试和集成测试提供格式化断言函数，断言失败时通过 `std.debug.panic` 报告左右值或状态详情。
+`std.test` 为单元测试、集成测试和基准测试提供格式化断言函数与优化屏障，断言失败时通过 `std.debug.panic` 报告左右值或实际载荷的 `{:?}` 详情。
 
 ```ink
 public func fail(msg: &const string) -> void { /* ... */ }
 public func assert(cond: bool, msg: &const string = "assertion failed") -> void { /* ... */ }
+public func assertTrue(cond: bool, msg: &const string = "") -> void { /* ... */ }
+public func assertFalse(cond: bool, msg: &const string = "") -> void { /* ... */ }
 
 template[T: type] where (hasEq(T))
 public func assertEq(left: &const T, right: &const T, msg: &const string = "") -> void { /* ... */ }
@@ -337,14 +388,24 @@ template[T: type] where (hasGe(T))
 public func assertGe(left: &const T, right: &const T, msg: &const string = "") -> void { /* ... */ }
 
 public func assertApproxEq(left: f64, right: f64, epsilon: f64 = 1e-9, msg: &const string = "") -> void { /* ... */ }
+public func assertApproxEqF32(left: f32, right: f32, epsilon: f32 = 1e-5, msg: &const string = "") -> void { /* ... */ }
+
+template[T: type] where (hasEq(T))
+public func assertSliceEq(left: slice[T], right: slice[T], msg: &const string = "") -> void { /* ... */ }
+
 public func assertContains(haystack: &const string, needle: &const string, msg: &const string = "") -> void { /* ... */ }
+public func assertStartsWith(haystack: &const string, prefix: &const string, msg: &const string = "") -> void { /* ... */ }
+public func assertEndsWith(haystack: &const string, suffix: &const string, msg: &const string = "") -> void { /* ... */ }
 
 template[T: type]
-public func assertSome(opt: &const optional[T], msg: &const string = "expected optional to have value") -> void { /* ... */ }
+public func assertSome(opt: &const optional[T], msg: &const string = "") -> void { /* ... */ }
 template[T: type]
-public func assertNone(opt: &const optional[T], msg: &const string = "expected optional to be empty") -> void { /* ... */ }
+public func assertNone(opt: &const optional[T], msg: &const string = "") -> void { /* ... */ }
 template[T: type, E: type]
-public func assertOk(res: &const Result[T, E], msg: &const string = "expected Result.ok") -> void { /* ... */ }
+public func assertOk(res: &const Result[T, E], msg: &const string = "") -> void { /* ... */ }
 template[T: type, E: type]
-public func assertErr(res: &const Result[T, E], msg: &const string = "expected Result.err") -> void { /* ... */ }
+public func assertErr(res: &const Result[T, E], msg: &const string = "") -> void { /* ... */ }
+
+template[T: type] where (isMovable(T) && !typeInfo(T).isComptimeOnly)
+public func blackBox(value: T) -> T { /* ... */ }
 ```

@@ -1182,6 +1182,13 @@ namespace ink::sema
             }
             if (const auto Kind = Session.wellKnownItems().identify(Callee.overloads().front()))
             {
+                if (*Kind == WellKnownItemKind::IsDebugBuildFunc)
+                {
+                    INK_RETURN_IF(Sub || !Expr.Args.empty(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "isDebugBuild", "expected 0 arguments"));
+                    const hir::TypeId BoolTy = Session.typeTable().builtinBool();
+                    const hir::ConstValId ValId = Session.constValPool().intern(ComptimeValue::makeBool(BoolTy, Session.options().CurrentBuildMode == core::BuildMode::Debug));
+                    return buildConstantRvalue(ValId, Span);
+                }
                 if (*Kind == WellKnownItemKind::SliceFromRawParts || *Kind == WellKnownItemKind::MutSliceFromRawParts)
                 {
                     INK_RETURN_IF(Sub || Expr.Args.size() != 2U || !Callee.QualifiedReceiverType.valid(), errorExpr<core::DiagnosticKind::SemaNoMatchingOverload>(Span, "fromRawParts", "expected (ptr, len) arguments"));

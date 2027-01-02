@@ -555,11 +555,24 @@ namespace ink::codegen
     {
         // A literal FFI import may be named memcpy without promising the C library semantics.
         // Preserve its identity through libcall simplification and instruction selection without penalizing exported definitions.
+        // Emit unwind tables (.pdata/.xdata on Win64/ARM64, .eh_frame on ELF/Mach-O) on defined functions even with nounwind
+        // so stack backtraces, debuggers, and platform ABI stack unwinding work reliably.
+        if (Mod.getUwtable() == llvm::UWTableKind::None)
+        {
+            Mod.setUwtable(llvm::UWTableKind::Default);
+        }
         for (auto& Fn : Mod)
         {
-            if (Fn.isDeclaration() && isAotLlvmLiteralName(Fn.getName()))
+            if (Fn.isDeclaration())
             {
-                Fn.addFnAttr(llvm::Attribute::NoBuiltin);
+                if (isAotLlvmLiteralName(Fn.getName()))
+                {
+                    Fn.addFnAttr(llvm::Attribute::NoBuiltin);
+                }
+            }
+            else if (!Fn.hasUWTable())
+            {
+                Fn.setUWTableKind(llvm::UWTableKind::Default);
             }
         }
         const auto Verify = [&]()

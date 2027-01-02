@@ -26,7 +26,7 @@ void* __ink_heap_alloc(size_t Size, size_t Align)
     {
         __ink_trap(INK_TRAP_ALIGNMENT_VIOLATION);
     }
-    if (Align <= INK_MALLOC_GUARANTEED_ALIGN)
+    if (Align <= INK_MALLOC_GUARANTEED_ALIGN && Size >= Align)
     {
         void* Ptr = malloc(Size);
         if (Ptr == NULL)
@@ -43,8 +43,9 @@ void* __ink_heap_alloc(size_t Size, size_t Align)
     }
     return Ptr;
 #else
+    const size_t EffectiveAlign = Align < sizeof(void*) ? sizeof(void*) : Align;
     void* Ptr = NULL;
-    if (posix_memalign(&Ptr, Align, Size) != 0 || Ptr == NULL)
+    if (posix_memalign(&Ptr, EffectiveAlign, Size) != 0 || Ptr == NULL)
     {
         __ink_trap(INK_TRAP_OUT_OF_MEMORY);
     }
@@ -54,13 +55,16 @@ void* __ink_heap_alloc(size_t Size, size_t Align)
 
 void __ink_heap_free(void* Ptr, size_t Size, size_t Align)
 {
-    (void)Size;
     if (Ptr == NULL)
     {
         return;
     }
+    if (!isPowerOfTwo(Align))
+    {
+        __ink_trap(INK_TRAP_ALIGNMENT_VIOLATION);
+    }
 #if defined(_WIN32)
-    if (Align <= INK_MALLOC_GUARANTEED_ALIGN)
+    if (Align <= INK_MALLOC_GUARANTEED_ALIGN && Size >= Align)
     {
         free(Ptr);
     }
@@ -69,7 +73,7 @@ void __ink_heap_free(void* Ptr, size_t Size, size_t Align)
         _aligned_free(Ptr);
     }
 #else
-    (void)Align;
+    (void)Size;
     free(Ptr);
 #endif
 }

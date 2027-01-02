@@ -214,14 +214,15 @@ void __ink_mutex_unlock(void* RawMutex)
     }
 
     // Slow path: waiters exist (State == INK_MUTEX_CONTENDED).
+    // Signal SlowCond BEFORE releasing SlowLock so a handoff thread that acquires the mutex
+    // and destroys it (which acquires SlowLock) cannot destroy SlowCond before signal completes.
     osLockAcquire(&M->SlowLock);
     inkAtomicStoreU32Release(&M->State, INK_MUTEX_UNLOCKED);
-    const bool HasWaiters = M->SlowWaiters > 0U;
-    osLockRelease(&M->SlowLock);
-    if (HasWaiters)
+    if (M->SlowWaiters > 0U)
     {
         osCondSignalOne(&M->SlowCond);
     }
+    osLockRelease(&M->SlowLock);
 }
 
 bool inkMutexCondWait(void* RawMutex, InkCondvarState* Cv, bool HasTimeout, uint64_t Nanos)

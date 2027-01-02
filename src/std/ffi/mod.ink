@@ -1,9 +1,12 @@
-// std.ffi — Portable C ABI aliases, canonical NUL-terminated CStr/CString, UTF-16 helpers (via std.unicode), and DynamicLibrary.
+// std.ffi — Portable C ABI aliases, canonical NUL-terminated CStr/CString, OsString, UTF-16 helpers (via std.unicode), and DynamicLibrary.
 
-from std.core import Error, Result, fromUtf8, fromUtf8Lossy;
+from std.core import Debug, Display, Error, Hashable, Hasher, Result, TextSink, compareBytes, fromUtf8, fromUtf8Lossy, trapContractAssertion;
 from std.collections import List;
 from std.unicode import decodeUtf16, encodeUtf16;
-from std.io import IoError, IoErrorKind;
+from std.io import IoError, IoErrorKind, ioErrorKindFromCode;
+
+#[abi("C"), linkImport("__ink_os_err_to_io_kind")]
+private func rtFfiOsErrToIoKind(osErr: i32) -> u32;
 
 #[abi("C"), linkImport("__ink_dylib_open")]
 private func rtDylibOpen(pathPtr: *const u8, pathLen: usize, outErr: *i32) -> *u8;
@@ -11,8 +14,26 @@ private func rtDylibOpen(pathPtr: *const u8, pathLen: usize, outErr: *i32) -> *u
 #[abi("C"), linkImport("__ink_dylib_symbol")]
 private func rtDylibSymbol(lib: *u8, namePtr: *const u8, nameLen: usize) -> *u8;
 
+#[abi("C"), linkImport("__ink_dylib_symbol_checked")]
+private func rtDylibSymbolChecked(lib: *u8, namePtr: *const u8, nameLen: usize, outSym: **u8, outErr: *i32) -> i32;
+
+#[abi("C"), linkImport("__ink_dylib_last_error")]
+private func rtDylibLastError(outBuf: *u8, outCap: usize) -> usize;
+
 #[abi("C"), linkImport("__ink_dylib_close")]
 private func rtDylibClose(lib: *u8) -> void;
+
+private func dylibErrorFromOs(osErr: i32) -> IoError {
+    var buf: array[u8, 512] = [0; 512];
+    const out: mut_slice[u8] = buf;
+    const len = rtDylibLastError(out.asMutPtr(), 512);
+    if (len > 0) {
+        const view: slice[u8] = buf;
+        const kind = if (osErr != 0) ioErrorKindFromCode(rtFfiOsErrToIoKind(osErr)) else IoErrorKind.Other;
+        return IoError(kind, fromUtf8Lossy(view[0..len]), osErr);
+    }
+    return IoError.fromOsError(osErr);
+}
 
 // ============================================================================
 // Target-accurate C ABI type aliases
@@ -47,17 +68,22 @@ public using CWChar = i32;
 
 public using CLongLong = i64;
 public using CULongLong = u64;
+public using CFloat = f32;
+public using CDouble = f64;
+public using CBool = bool;
 public using CSize = usize;
 public using CSSize = isize;
+public using CIntPtr = isize;
+public using CUIntPtr = usize;
 public using CPtrDiff = isize;
 public using CVoidPtr = *u8;
 public using CConstVoidPtr = *const u8;
 
 // ============================================================================
-// NulError, CStr, and canonical CString
+// NulError, CStr, CString, and OsString
 // ============================================================================
 
-public struct NulError : Error {
+public struct NulError : Error, Display, Debug {
     public const nulPosition: usize;
 
     public func __construct__(&self, nulPosition: usize) -> void {
@@ -70,12 +96,22 @@ public struct NulError : Error {
 
     public func code(&const self) -> i32 { return 1; }
 
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.message());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("NulError(nulPosition=");
+        out.writeStr(self.nulPosition.toString());
+        out.writeStr(")");
+    }
+
     public func __eq__(&const self, other: &const Self) -> bool {
         return self.nulPosition == other.nulPosition;
     }
 }
 
-public struct CStr {
+public struct CStr : Display, Debug, Hashable {
     private var ptr: *const u8;
     private var byteLen: usize;
 
@@ -84,15 +120,27 @@ public struct CStr {
         self.byteLen = byteLen;
     }
 
+    // Traps if ptr is null; use CStr.fromPtrChecked(ptr) for nullable C pointers.
     public static func fromPtr(ptr: *const u8) -> Self {
         if (ptr == nullptr) {
-            return Self(nullptr, 0);
+            trapContractAssertion();
         }
         var n: usize = 0;
         while (*ptr.add(cast[isize](n)) != 0) {
             n += 1;
         }
         return Self(ptr, n);
+    }
+
+    public static func fromPtrChecked(ptr: *const u8) -> optional[Self] {
+        if (ptr == nullptr) {
+            return optional[Self]();
+        }
+        var n: usize = 0;
+        while (*ptr.add(cast[isize](n)) != 0) {
+            n += 1;
+        }
+        return optional[Self](Self(ptr, n));
     }
 
     public func asPtr(&const self) -> *const u8 { return self.ptr; }
@@ -128,10 +176,34 @@ public struct CStr {
     public func toStringLossy(&const self) -> string {
         return fromUtf8Lossy(self.toBytes());
     }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.toStringLossy());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("CStr(\"");
+        out.writeStr(self.toStringLossy());
+        out.writeStr("\")");
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.write(self.toBytes());
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        if (self.byteLen != other.byteLen) {
+            return false;
+        }
+        if (self.byteLen == 0) {
+            return true;
+        }
+        return compareBytes(self.ptr, other.ptr, self.byteLen) == 0;
+    }
 }
 
 #[noncopyable]
-public struct CString {
+public struct CString : Display, Debug, Hashable {
     private var buf: List[u8];
 
     private func __construct__(&self, buf: List[u8]) -> void {
@@ -195,6 +267,96 @@ public struct CString {
     public func toStringLossy(&const self) -> string {
         return fromUtf8Lossy(self.toBytes());
     }
+
+    public func clone(&const self) -> Self {
+        return Self(self.buf.clone());
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.toStringLossy());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("CString(\"");
+        out.writeStr(self.toStringLossy());
+        out.writeStr("\")");
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.write(self.toBytes());
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.asCStr() == other.asCStr();
+    }
+}
+
+// Owned platform-native OS string capable of preserving arbitrary non-UTF-8 byte sequences.
+#[noncopyable]
+public struct OsString : Display, Debug, Hashable {
+    private var bytes: List[u8];
+
+    public func __construct__(&self) -> void {
+        self.bytes = List[u8]();
+    }
+
+    public static func fromBytes(data: slice[u8]) -> Self {
+        var out = Self();
+        out.bytes.extendFromSlice(data);
+        return out;
+    }
+
+    public static func fromString(s: &const string) -> Self {
+        return Self.fromBytes(s.bytes());
+    }
+
+    public func len(&const self) -> usize { return self.bytes.len(); }
+    public func isEmpty(&const self) -> bool { return self.bytes.isEmpty(); }
+    public func asBytes(&const self) -> slice[u8] { return self.bytes.asSlice(); }
+
+    public func pushBytes(&self, data: slice[u8]) -> void {
+        self.bytes.extendFromSlice(data);
+    }
+
+    public func pushStr(&self, s: &const string) -> void {
+        self.bytes.extendFromSlice(s.bytes());
+    }
+
+    public func toString(&const self) -> Result[string, IoError] {
+        var r = fromUtf8(self.bytes.asSlice());
+        if (r.isErr()) {
+            return Result[string, IoError].err(IoError(IoErrorKind.InvalidData, r.error().message()));
+        }
+        return Result[string, IoError].ok(r.take());
+    }
+
+    public func toStringLossy(&const self) -> string {
+        return fromUtf8Lossy(self.bytes.asSlice());
+    }
+
+    public func clone(&const self) -> Self {
+        var out = Self();
+        out.bytes = self.bytes.clone();
+        return out;
+    }
+
+    public func formatTo(&const self, out: &TextSink) -> void {
+        out.writeStr(self.toStringLossy());
+    }
+
+    public func debugTo(&const self, out: &TextSink) -> void {
+        out.writeStr("OsString(\"");
+        out.writeStr(self.toStringLossy());
+        out.writeStr("\")");
+    }
+
+    public func hash(&const self, hasher: &Hasher) -> void {
+        hasher.write(self.bytes.asSlice());
+    }
+
+    public func __eq__(&const self, other: &const Self) -> bool {
+        return self.bytes == other.bytes;
+    }
 }
 
 // ============================================================================
@@ -252,7 +414,7 @@ public struct DynamicLibrary {
         var err: i32 = 0;
         const h = rtDylibOpen(pb.asPtr(), pb.len(), addrOf(err));
         if (h == nullptr) {
-            return Result[DynamicLibrary, IoError].err(IoError.fromOsError(err));
+            return Result[DynamicLibrary, IoError].err(dylibErrorFromOs(err));
         }
         return Result[DynamicLibrary, IoError].ok(DynamicLibrary(h));
     }
@@ -265,6 +427,31 @@ public struct DynamicLibrary {
         }
         const nb = name.bytes();
         return rtDylibSymbol(self.handle, nb.asPtr(), nb.len());
+    }
+
+    public func symbolChecked(&const self, name: &const string) -> Result[*u8, IoError] {
+        if (self.handle == nullptr) {
+            return Result[*u8, IoError].err(IoError(IoErrorKind.InvalidInput, "dynamic library is closed"));
+        }
+        const nb = name.bytes();
+        var sym: *u8 = nullptr;
+        var err: i32 = 0;
+        if (rtDylibSymbolChecked(self.handle, nb.asPtr(), nb.len(), addrOf(sym), addrOf(err)) != 0) {
+            return Result[*u8, IoError].err(dylibErrorFromOs(err));
+        }
+        return Result[*u8, IoError].ok(sym);
+    }
+
+    template[Fn: type]
+    public func symbol(&const self, name: &const string) -> Result[Fn, IoError] {
+        comptime if (typeInfo(Fn).kind != TypeKind.Func || !typeInfo(Fn).isFuncPtr) ${
+            compileError("DynamicLibrary.symbol[Fn] requires Fn to be a function pointer type");
+        }
+        var raw = self.symbolChecked(name);
+        if (raw.isErr()) {
+            return Result[Fn, IoError].err(raw.takeError());
+        }
+        return Result[Fn, IoError].ok(bitCast[Fn](raw.value()));
     }
 
     public func close(&self) -> void {

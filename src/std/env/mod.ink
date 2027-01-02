@@ -1,10 +1,11 @@
 // std.env — Environment variables, command-line arguments, working/system directories, and host platform queries.
 
-from std.core import Result, fromUtf8Lossy;
-from std.platform import Arch as PlatformArch, Platform as HostPlatform, arch as platformArch, archName as platformArchName, cpuCount as platformCpuCount, dllPrefix as platformDllPrefix, dllSuffix as platformDllSuffix, exeSuffix as platformExeSuffix, isWindowsHost as platformIsWindowsHost, osFamily as platformOsFamily, osName as platformOsName, osPlatform as platformOsPlatform;
+from std.core import Result, fromUtf8Lossy, fromUtf8Unchecked;
+from std.platform import Arch as PlatformArch, Platform as HostPlatform, arch as platformArch, archName as platformArchName, cpuCount as platformCpuCount, dllPrefix as platformDllPrefix, dllSuffix as platformDllSuffix, exeSuffix as platformExeSuffix, isLittleEndian as platformIsLittleEndian, isWindowsHost as platformIsWindowsHost, lineEnding as platformLineEnding, osFamily as platformOsFamily, osName as platformOsName, osPlatform as platformOsPlatform, pathSeparator as platformPathSeparator, pointerBits as platformPointerBits;
 from std.collections import List, Map;
+from std.fmt import StringBuilder;
 from std.io import IoError, checkOsUnit, queryPalOptionalString, queryPalString;
-from std.path import PathBuf;
+from std.path import Path, PathBuf;
 
 #[abi("C"), linkImport("__ink_env_get")]
 private func rtEnvGet(namePtr: *const u8, nameLen: usize, outBuf: *u8, outCap: usize, outLen: *usize) -> i32;
@@ -159,6 +160,14 @@ public func setCurrentDir(path: &const string) -> Result[tuple[], IoError] {
     return checkOsUnit(rtEnvSetCurrentDir(pb.asPtr(), pb.len(), addrOf(err)), err);
 }
 
+public func setCurrentDir(path: &const PathBuf) -> Result[tuple[], IoError] {
+    return setCurrentDir(path.asString());
+}
+
+public func setCurrentDir(path: &const Path) -> Result[tuple[], IoError] {
+    return setCurrentDir(path.asString());
+}
+
 public func currentExe() -> Result[PathBuf, IoError] {
     var r = queryPalString(lambda(buf: *u8, cap: usize, outLen: *usize, outErr: *i32) -> i32 {
         return rtEnvCurrentExe(buf, cap, outLen, outErr);
@@ -185,12 +194,90 @@ public func homeDir() -> optional[PathBuf] {
     if (up.hasValue() && !up.value().isEmpty()) {
         return optional[PathBuf](PathBuf(up.take()));
     }
+    var drive = getVar("HOMEDRIVE");
+    var path = getVar("HOMEPATH");
+    if (drive.hasValue() && path.hasValue() && !drive.value().isEmpty() && !path.value().isEmpty()) {
+        return optional[PathBuf](PathBuf(drive.take() + path.take()));
+    }
     #endif
     var home = getVar("HOME");
     if (home.hasValue() && !home.value().isEmpty()) {
         return optional[PathBuf](PathBuf(home.take()));
     }
     return optional[PathBuf]();
+}
+
+// ============================================================================
+// PATH list splitting and joining (Windows ';' / POSIX ':')
+// ============================================================================
+
+public func pathSeparator() -> char { return platformPathSeparator(); }
+
+public func splitPaths(val: &const string) -> List[PathBuf] {
+    var out = List[PathBuf]();
+    const bytes = val.bytes();
+    const n = bytes.len();
+    if (n == 0) {
+        return out;
+    }
+    const sep: u8 = cast[u8](platformPathSeparator());
+    const win = platformIsWindowsHost();
+    var i: usize = 0;
+    var start: usize = 0;
+    var inQuotes = false;
+    while (i < n) {
+        const b = bytes.getUnchecked(i);
+        if (win && b == 34) { // '"'
+            inQuotes = !inQuotes;
+        } elif (b == sep && !inQuotes) {
+            if (i > start) {
+                var seg = fromUtf8Unchecked(bytes[start..i]);
+                if (win && seg.len() >= 2 && bytes.getUnchecked(start) == 34 && bytes.getUnchecked(i - 1) == 34) {
+                    seg = fromUtf8Unchecked(bytes[(start + 1)..(i - 1)]);
+                }
+                if (!seg.isEmpty()) {
+                    out.push(PathBuf(move(seg)));
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (n > start) {
+        var seg = fromUtf8Unchecked(bytes[start..n]);
+        if (win && seg.len() >= 2 && bytes.getUnchecked(start) == 34 && bytes.getUnchecked(n - 1) == 34) {
+            seg = fromUtf8Unchecked(bytes[(start + 1)..(n - 1)]);
+        }
+        if (!seg.isEmpty()) {
+            out.push(PathBuf(move(seg)));
+        }
+    }
+    return out;
+}
+
+public func joinPaths(paths: slice[PathBuf]) -> string {
+    const n = paths.len();
+    if (n == 0) {
+        return "";
+    }
+    const sep = platformPathSeparator();
+    const sepByte = cast[u8](sep);
+    const win = platformIsWindowsHost();
+    var sb = StringBuilder.withCapacity(n * 32);
+    for (var i: usize = 0; i < n; i += 1) {
+        if (i > 0) {
+            sb.pushByte(sepByte);
+        }
+        const s = paths.getUnchecked(i).asString();
+        if (win && s.findChar(';').hasValue()) {
+            sb.pushByte(34);
+            sb.writeStr(s);
+            sb.pushByte(34);
+        } else {
+            sb.writeStr(s);
+        }
+    }
+    return sb.toString();
 }
 
 // ============================================================================
@@ -202,6 +289,9 @@ public using Arch = PlatformArch;
 
 public func osPlatform() -> Platform { return platformOsPlatform(); }
 public func isWindowsHost() -> bool { return platformIsWindowsHost(); }
+public func isLittleEndian() -> bool { return platformIsLittleEndian(); }
+public func pointerBits() -> usize { return platformPointerBits(); }
+public func lineEnding() -> string { return platformLineEnding(); }
 public func osName() -> string { return platformOsName(); }
 public func osFamily() -> string { return platformOsFamily(); }
 public func arch() -> Arch { return platformArch(); }

@@ -1,9 +1,45 @@
-// std.fmt — StringBuilder, Formatter, variadic format/formatTo, string splitting/joining/replacing, and strconv.
+// std.fmt — StringBuilder, Formatter, variadic format/formatTo, string splitting/joining/replacing, and strconv re-exports.
 
-from std.core import Debug, Display, Result, TextSink, compareBytes, copyNonOverlapping, fromUtf8Lossy, fromUtf8Unchecked, trapCapacityOverflow, writeBytes as coreWriteBytes;
-from std.core.util import decodeUtf8Scalar, encodeUtf8Scalar, formatSignedDecimalBytes, formatSignedRadixBytes, formatUnsignedDecimalBytes, formatUnsignedRadixBytes, hexDigit;
+from std.core import Debug, Display, Error, Result, TextSink, compareBytes, copyNonOverlapping, fromUtf8Lossy, fromUtf8Unchecked, trapCapacityOverflow, writeBytes as coreWriteBytes;
+from std.core.util import StringMaxLen, decodeUtf8Scalar, encodeUtf8Scalar, formatSignedDecimalBytes, formatSignedRadixBytes, formatUnsignedDecimalBytes, formatUnsignedRadixBytes, hexDigit;
 from std.collections import List;
 from std.unicode import isWhitespace as isUnicodeWhitespace;
+from .strconv import ParseBoolError as _ParseBoolError, ParseFloatError as _ParseFloatError, ParseFloatErrorKind as _ParseFloatErrorKind, ParseIntError as _ParseIntError, ParseIntErrorKind as _ParseIntErrorKind, formatBinary as _formatBinary, formatHex as _formatHex, formatHexUpper as _formatHexUpper, formatIntRadix as _formatIntRadix, formatOctal as _formatOctal, formatUIntRadix as _formatUIntRadix, parseBool as _parseBool, parseF32 as _parseF32, parseF32Bytes as _parseF32Bytes, parseF64 as _parseF64, parseF64Bytes as _parseF64Bytes, parseI16 as _parseI16, parseI32 as _parseI32, parseI64 as _parseI64, parseI64Bytes as _parseI64Bytes, parseI8 as _parseI8, parseInt as _parseInt, parseIsize as _parseIsize, parseU16 as _parseU16, parseU32 as _parseU32, parseU64 as _parseU64, parseU64Bytes as _parseU64Bytes, parseU8 as _parseU8, parseUsize as _parseUsize;
+
+// Re-export std.fmt.strconv public surface directly from std.fmt.
+public using ParseIntErrorKind = _ParseIntErrorKind;
+public using ParseIntError = _ParseIntError;
+public using ParseFloatErrorKind = _ParseFloatErrorKind;
+public using ParseFloatError = _ParseFloatError;
+public using ParseBoolError = _ParseBoolError;
+
+public func parseU64Bytes(bytes: slice[u8], radix: u32 = 10) -> Result[u64, ParseIntError] { return _parseU64Bytes(bytes, radix); }
+public func parseU64(s: &const string, radix: u32 = 10) -> Result[u64, ParseIntError] { return _parseU64(s, radix); }
+public func parseI64Bytes(bytes: slice[u8], radix: u32 = 10) -> Result[i64, ParseIntError] { return _parseI64Bytes(bytes, radix); }
+public func parseI64(s: &const string, radix: u32 = 10) -> Result[i64, ParseIntError] { return _parseI64(s, radix); }
+
+template[T: type] where (typeInfo(T).kind == TypeKind.Int || typeInfo(T).kind == TypeKind.UInt)
+public func parseInt(s: &const string, radix: u32 = 10) -> Result[T, ParseIntError] { return _parseInt[T](s, radix); }
+
+public func parseI8(s: &const string, radix: u32 = 10) -> Result[i8, ParseIntError] { return _parseI8(s, radix); }
+public func parseI16(s: &const string, radix: u32 = 10) -> Result[i16, ParseIntError] { return _parseI16(s, radix); }
+public func parseI32(s: &const string, radix: u32 = 10) -> Result[i32, ParseIntError] { return _parseI32(s, radix); }
+public func parseIsize(s: &const string, radix: u32 = 10) -> Result[isize, ParseIntError] { return _parseIsize(s, radix); }
+public func parseU8(s: &const string, radix: u32 = 10) -> Result[u8, ParseIntError] { return _parseU8(s, radix); }
+public func parseU16(s: &const string, radix: u32 = 10) -> Result[u16, ParseIntError] { return _parseU16(s, radix); }
+public func parseU32(s: &const string, radix: u32 = 10) -> Result[u32, ParseIntError] { return _parseU32(s, radix); }
+public func parseUsize(s: &const string, radix: u32 = 10) -> Result[usize, ParseIntError] { return _parseUsize(s, radix); }
+public func parseF64Bytes(bytes: slice[u8]) -> Result[f64, ParseFloatError] { return _parseF64Bytes(bytes); }
+public func parseF64(s: &const string) -> Result[f64, ParseFloatError] { return _parseF64(s); }
+public func parseF32Bytes(bytes: slice[u8]) -> Result[f32, ParseFloatError] { return _parseF32Bytes(bytes); }
+public func parseF32(s: &const string) -> Result[f32, ParseFloatError] { return _parseF32(s); }
+public func parseBool(s: &const string) -> Result[bool, ParseBoolError] { return _parseBool(s); }
+public func formatUIntRadix(value: u64, radix: u32, uppercase: bool = false) -> string { return _formatUIntRadix(value, radix, uppercase); }
+public func formatIntRadix(value: i64, radix: u32, uppercase: bool = false) -> string { return _formatIntRadix(value, radix, uppercase); }
+public func formatHex(value: u64) -> string { return _formatHex(value); }
+public func formatHexUpper(value: u64) -> string { return _formatHexUpper(value); }
+public func formatBinary(value: u64) -> string { return _formatBinary(value); }
+public func formatOctal(value: u64) -> string { return _formatOctal(value); }
 
 #[abi("C"), linkImport("__ink_f64_to_fixed_buf")]
 private func rtF64ToFixedBuf(val: f64, precision: usize, outBuf: *u8, outCap: usize) -> usize;
@@ -47,7 +83,7 @@ public struct StringBuilder : TextSink {
     public static func withCapacity(capacity: usize) -> Self {
         var sb = Self();
         if (capacity > SbInlineCap) {
-            if (capacity > cast[usize](isize.MAX)) {
+            if (capacity > StringMaxLen) {
                 trapCapacityOverflow();
             }
             sb.buf = allocBuffer[u8](capacity);
@@ -95,7 +131,7 @@ public struct StringBuilder : TextSink {
 
     public func reserve(&self, additional: usize) -> void {
         const neededOpt = self.count.checkedAdd(additional);
-        if (!neededOpt.hasValue() || neededOpt.value() > cast[usize](isize.MAX)) {
+        if (!neededOpt.hasValue() || neededOpt.value() > StringMaxLen) {
             trapCapacityOverflow();
         }
         const needed = neededOpt.value();
@@ -103,7 +139,7 @@ public struct StringBuilder : TextSink {
         if (needed <= curCap) {
             return;
         }
-        const maxHalf = cast[usize](isize.MAX) >> 1;
+        const maxHalf = StringMaxLen >> 1;
         var newCap = curCap;
         while (newCap < needed) {
             if (newCap > maxHalf) {
@@ -127,6 +163,68 @@ public struct StringBuilder : TextSink {
         self.validUtf8 = true;
     }
 
+    public func truncate(&self, newLen: usize) -> void {
+        if (newLen >= self.count) {
+            return;
+        }
+        if (newLen == 0) {
+            self.count = 0;
+            self.validUtf8 = true;
+            return;
+        }
+        if (self.validUtf8) {
+            // If truncating at a UTF-8 continuation byte, the prefix is no longer valid UTF-8.
+            const nextByte = *self.dataPtr().add(cast[isize](newLen));
+            if ((nextByte & 0xC0) == 0x80) {
+                self.validUtf8 = false;
+            }
+        }
+        self.count = newLen;
+    }
+
+    public func shrinkToFit(&self) -> void {
+        if (self.buf.len() == 0) {
+            return;
+        }
+        if (self.count <= SbInlineCap) {
+            if (self.count > 0) {
+                const dst: mut_slice[u8] = self.inlineBuf;
+                copyNonOverlapping[u8](dst.asMutPtr(), self.buf.asPtr(), self.count);
+            }
+            freeBuffer[u8](self.buf);
+            self.buf = mut_slice[u8].fromRawParts(nullptr, 0);
+            return;
+        }
+        if (self.count < self.buf.len()) {
+            const next = allocBuffer[u8](self.count);
+            copyNonOverlapping[u8](next.asMutPtr(), self.buf.asPtr(), self.count);
+            freeBuffer[u8](self.buf);
+            self.buf = next;
+        }
+    }
+
+    public func pop(&self) -> optional[char] {
+        if (self.count == 0) {
+            return optional[char]();
+        }
+        const bytes = self.asBytes();
+        var start = self.count - 1;
+        while (start > 0 && (bytes.getUnchecked(start) & 0xC0) == 0x80 && (self.count - start) < 4) {
+            start -= 1;
+        }
+        const dec = decodeUtf8Scalar(bytes, start);
+        if (dec.hasValue()) {
+            const (cp, step) = dec.value();
+            if (start + step == self.count) {
+                self.count = start;
+                return char.fromU32(cp);
+            }
+        }
+        self.count -= 1;
+        self.validUtf8 = false;
+        return char.fromU32(0xFFFD);
+    }
+
     public func pushByte(&self, b: u8) -> void {
         if (b >= 0x80) {
             self.validUtf8 = false;
@@ -141,7 +239,14 @@ public struct StringBuilder : TextSink {
         if (n == 0) {
             return;
         }
-        self.validUtf8 = false;
+        if (self.validUtf8) {
+            for (var i: usize = 0; i < n; i += 1) {
+                if (bytes.getUnchecked(i) >= 0x80) {
+                    self.validUtf8 = false;
+                    break;
+                }
+            }
+        }
         self.reserve(n);
         copyNonOverlapping[u8](self.dataMutPtr().add(cast[isize](self.count)), bytes.asPtr(), n);
         self.count += n;
@@ -294,17 +399,19 @@ public struct FormatSpec {
     public var fill: char;
     public var align: FormatAlign;
     public var signPlus: bool;
+    public var signSpace: bool;
     public var alternate: bool;
     public var zeroPad: bool;
     public var width: usize;
     public var hasPrecision: bool;
     public var precision: usize;
-    public var kind: u8; // 0=default, '?'=debug, 'x', 'X', 'b', 'o', 'f'
+    public var kind: u8; // 0=default, '?'=debug, 'x', 'X', 'b', 'o', 'f', 'e', 'E', 'p'
 
     public func __construct__(&self) -> void {
         self.fill = ' ';
         self.align = FormatAlign.Default;
         self.signPlus = false;
+        self.signSpace = false;
         self.alternate = false;
         self.zeroPad = false;
         self.width = 0;
@@ -362,6 +469,11 @@ public func parseFormatSpec(specBytes: slice[u8]) -> FormatSpec {
     if (pos < n && specBytes[pos] == 43) { // '+'
         spec.signPlus = true;
         pos += 1;
+    } elif (pos < n && specBytes[pos] == 45) { // '-' (explicit default negative-only sign)
+        pos += 1;
+    } elif (pos < n && specBytes[pos] == 32) { // ' ' (leading space for non-negative numbers)
+        spec.signSpace = true;
+        pos += 1;
     }
     if (pos < n && specBytes[pos] == 35) { // '#'
         spec.alternate = true;
@@ -408,9 +520,9 @@ private func writeRepeatedChar(sink: &TextSink, ch: char, count: usize) -> void 
     const fillMut: mut_slice[u8] = fillBuf;
     const fillLen = encodeUtf8Scalar(ch, fillMut);
     const fillView: slice[u8] = fillBuf;
-    const fillSlice = fillView[0..fillLen];
+    const fillStr = fromUtf8Unchecked(fillView[0..fillLen]);
     for (var i: usize = 0; i < count; i += 1) {
-        sink.writeBytes(fillSlice);
+        sink.writeStr(fillStr);
     }
 }
 
@@ -472,7 +584,7 @@ private func writePaddedAsciiBytes(sink: &TextSink, bytes: slice[u8], spec: &con
 private func writeSignAwareZeroPadded(sink: &TextSink, rendered: &const string, width: usize) -> void {
     const rb = rendered.bytes();
     const pad = width - rb.len();
-    if (rb.len() > 0 && (rb.getUnchecked(0) == 45 || rb.getUnchecked(0) == 43)) {
+    if (rb.len() > 0 && (rb.getUnchecked(0) == 45 || rb.getUnchecked(0) == 43 || rb.getUnchecked(0) == 32)) {
         sink.writeBytes(rb[0..1]);
         writeRepeatedAscii(sink, 48, pad);
         sink.writeBytes(rb[1..rb.len()]);
@@ -504,11 +616,13 @@ private func formatUnsignedWithSpec(sink: &TextSink, value: u64, spec: &const Fo
     const out: mut_slice[u8] = tmp;
     const start = formatUnsignedRadixBytes(value, radix, upper, out[3..68]) + 3;
     const digitsLen = 68 - start;
-    const signLen: usize = if (spec.signPlus) 1 else 0;
+    const hasSign = spec.signPlus || spec.signSpace;
+    const signLen: usize = if (hasSign) 1 else 0;
     const prefLen = prefix.len();
     const bodyLen = signLen + prefLen + digitsLen;
     if (spec.zeroPad && spec.align == FormatAlign.Default && spec.width > bodyLen) {
         if (spec.signPlus) { sink.writeStr("+"); }
+        elif (spec.signSpace) { sink.writeStr(" "); }
         if (prefLen > 0) { sink.writeStr(prefix); }
         writeRepeatedAscii(sink, 48, spec.width - bodyLen);
         const view: slice[u8] = tmp;
@@ -526,6 +640,9 @@ private func formatUnsignedWithSpec(sink: &TextSink, value: u64, spec: &const Fo
     if (spec.signPlus) {
         begin -= 1;
         out.getUnchecked(begin) = 43; // '+'
+    } elif (spec.signSpace) {
+        begin -= 1;
+        out.getUnchecked(begin) = 32; // ' '
     }
     const view: slice[u8] = tmp;
     writePaddedAsciiBytes(sink, view[begin..68], spec, true);
@@ -533,22 +650,31 @@ private func formatUnsignedWithSpec(sink: &TextSink, value: u64, spec: &const Fo
 
 private func formatSignedWithSpec(sink: &TextSink, value: i64, bitWidth: u32, spec: &const FormatSpec) -> void {
     if (spec.kind == 120 || spec.kind == 88 || spec.kind == 98 || spec.kind == 111) {
+        // Two's-complement radix formatting never emits '+' or ' ' signs (e.g. {:+x} on -1_i8 -> "ff").
+        var radixSpec = spec;
+        radixSpec.signPlus = false;
+        radixSpec.signSpace = false;
         const mask: u64 = (~cast[u64](0)) >> (64 - bitWidth);
-        formatUnsignedWithSpec(sink, cast[u64](value) & mask, spec);
+        formatUnsignedWithSpec(sink, cast[u64](value) & mask, radixSpec);
         return;
     }
     var tmp: array[u8, 67] = [0; 67];
     const out: mut_slice[u8] = tmp;
     var start = formatSignedRadixBytes(value, 10, false, out[1..67]) + 1;
-    if (value >= 0 && spec.signPlus) {
-        start -= 1;
-        out.getUnchecked(start) = 43; // '+'
+    if (value >= 0) {
+        if (spec.signPlus) {
+            start -= 1;
+            out.getUnchecked(start) = 43; // '+'
+        } elif (spec.signSpace) {
+            start -= 1;
+            out.getUnchecked(start) = 32; // ' '
+        }
     }
     const view: slice[u8] = tmp;
     const rendered = view[start..67];
     if (spec.zeroPad && spec.align == FormatAlign.Default && spec.width > rendered.len()) {
         const pad = spec.width - rendered.len();
-        if (rendered.len() > 0 && (rendered.getUnchecked(0) == 45 || rendered.getUnchecked(0) == 43)) {
+        if (rendered.len() > 0 && (rendered.getUnchecked(0) == 45 || rendered.getUnchecked(0) == 43 || rendered.getUnchecked(0) == 32)) {
             sink.writeBytes(rendered[0..1]);
             writeRepeatedAscii(sink, 48, pad);
             sink.writeBytes(rendered[1..rendered.len()]);
@@ -559,6 +685,92 @@ private func formatSignedWithSpec(sink: &TextSink, value: i64, bitWidth: u32, sp
         return;
     }
     writePaddedAsciiBytes(sink, rendered, spec, true);
+}
+
+private func formatF64Scientific(val: f64, precision: usize, upper: bool) -> string {
+    if (val.isNan()) {
+        return "NaN";
+    }
+    const neg = val.isSignNegative();
+    if (!val.isFinite()) {
+        return if (neg) "-inf" else "inf";
+    }
+    const expChar: u8 = if (upper) 69 else 101; // 'E' or 'e'
+    if (val == 0.0) {
+        var sb = StringBuilder.withCapacity(precision + 8);
+        if (neg) { sb.pushByte(45); }
+        sb.pushByte(48);
+        if (precision > 0) {
+            sb.pushByte(46);
+            sb.pushRepeat(48, precision);
+        }
+        sb.pushByte(expChar);
+        sb.pushByte(48);
+        return sb.toString();
+    }
+    var m: f64 = if (neg) -val else val;
+    var exp: i32 = 0;
+    if (m >= 10.0) {
+        if (m >= 1e256) { m /= 1e256; exp += 256; }
+        if (m >= 1e128) { m /= 1e128; exp += 128; }
+        if (m >= 1e64) { m /= 1e64; exp += 64; }
+        if (m >= 1e32) { m /= 1e32; exp += 32; }
+        if (m >= 1e16) { m /= 1e16; exp += 16; }
+        if (m >= 1e8) { m /= 1e8; exp += 8; }
+        if (m >= 1e4) { m /= 1e4; exp += 4; }
+        if (m >= 1e2) { m /= 1e2; exp += 2; }
+        if (m >= 1e1) { m /= 1e1; exp += 1; }
+    } elif (m < 1.0) {
+        if (m < 1e-255) { m *= 1e256; exp -= 256; }
+        if (m < 1e-127) { m *= 1e128; exp -= 128; }
+        if (m < 1e-63) { m *= 1e64; exp -= 64; }
+        if (m < 1e-31) { m *= 1e32; exp -= 32; }
+        if (m < 1e-15) { m *= 1e16; exp -= 16; }
+        if (m < 1e-7) { m *= 1e8; exp -= 8; }
+        if (m < 1e-3) { m *= 1e4; exp -= 4; }
+        if (m < 1e-1) { m *= 1e2; exp -= 2; }
+        if (m < 1.0) { m *= 1e1; exp -= 1; }
+    }
+    var mantissa = rtF64ToFixedString(m, precision);
+    const mb = mantissa.bytes();
+    // Handle rounding carry (e.g. 9.999... rounding up to 10.000...).
+    if (mb.len() >= 2 && mb.getUnchecked(0) == 49 && mb.getUnchecked(1) == 48) {
+        exp += 1;
+        var fix = StringBuilder.withCapacity(precision + 4);
+        fix.pushByte(49);
+        if (precision > 0) {
+            fix.pushByte(46);
+            fix.pushRepeat(48, precision);
+        }
+        mantissa = fix.toString();
+    }
+    var sb = StringBuilder.withCapacity(mantissa.len() + 8);
+    if (neg) { sb.pushByte(45); }
+    sb.writeStr(mantissa);
+    sb.pushByte(expChar);
+    sb.pushInt(cast[i64](exp));
+    return sb.toString();
+}
+
+private func truncateStringByChars(s: &const string, maxChars: usize) -> string {
+    const bytes = s.bytes();
+    const n = bytes.len();
+    var pos: usize = 0;
+    var count: usize = 0;
+    while (pos < n && count < maxChars) {
+        const dec = decodeUtf8Scalar(bytes, pos);
+        if (!dec.hasValue()) {
+            pos += 1;
+        } else {
+            const (_, step) = dec.value();
+            pos += step;
+        }
+        count += 1;
+    }
+    if (pos >= n) {
+        return s;
+    }
+    return fromUtf8Unchecked(bytes[0..pos]);
 }
 
 private func writeEscapedByte(sink: &TextSink, b: u8, escapeQuote: u8) -> void {
@@ -596,14 +808,14 @@ private func writeDebugString(sink: &TextSink, s: &const string) -> void {
         const b = bytes.getUnchecked(i);
         if (b == 34 || b == 92 || b < 0x20 || b == 0x7F) {
             if (i > spanStart) {
-                sink.writeBytes(bytes[spanStart..i]);
+                sink.writeStr(fromUtf8Unchecked(bytes[spanStart..i]));
             }
             writeEscapedByte(sink, b, 34); // '"'
             spanStart = i + 1;
         }
     }
     if (n > spanStart) {
-        sink.writeBytes(bytes[spanStart..n]);
+        sink.writeStr(fromUtf8Unchecked(bytes[spanStart..n]));
     }
     sink.writeStr("\"");
 }
@@ -618,7 +830,7 @@ private func writeDebugChar(sink: &TextSink, ch: char) -> void {
         const out: mut_slice[u8] = tmp;
         const n = encodeUtf8Scalar(ch, out);
         const view: slice[u8] = tmp;
-        sink.writeBytes(view[0..n]);
+        sink.writeStr(fromUtf8Unchecked(view[0..n]));
     }
     sink.writeStr("'");
 }
@@ -678,6 +890,89 @@ private comptime func isFmtResultType(T: type) -> bool {
     return hasOk && hasErr && isFmtStorableType(okT) && isFmtStorableType(errT) && T == Result[okT, errT];
 }
 
+private comptime func fmtRefIterElemType(T: type) -> optional[type] {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return optional[type]();
+    }
+    for (var i: usize = 0; i < info.methods.len(); i += 1) {
+        const m = info.methods[i];
+        if (m.name == "__iter_ref__" && m.isPublic && !m.isStatic && !m.isGeneric && m.params.len() == 0 && m.retType.hasValue()) {
+            const iterInfo = typeInfo(m.retType.value());
+            if (iterInfo.kind == TypeKind.Struct) {
+                for (var j: usize = 0; j < iterInfo.methods.len(); j += 1) {
+                    const nm = iterInfo.methods[j];
+                    if (nm.name == "__next__" && nm.isPublic && !nm.isStatic && nm.params.len() == 0 && nm.retType.hasValue()) {
+                        const retInfo = typeInfo(nm.retType.value());
+                        if (retInfo.kind == TypeKind.ConstPtr && retInfo.elemType.hasValue()) {
+                            return retInfo.elemType;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return optional[type]();
+}
+
+private comptime func isFmtMapEntryType(Elem: type) -> bool {
+    const info = typeInfo(Elem);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    var hasKeyField = false;
+    for (var i: usize = 0; i < info.fields.len(); i += 1) {
+        if (info.fields[i].name == "key" && info.fields[i].isPublic) {
+            hasKeyField = true;
+            break;
+        }
+    }
+    if (!hasKeyField) {
+        return false;
+    }
+    for (var i: usize = 0; i < info.methods.len(); i += 1) {
+        const m = info.methods[i];
+        if (m.name == "value" && m.isPublic && !m.isStatic && m.params.len() == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+private comptime func isFmtSetType(T: type) -> bool {
+    const info = typeInfo(T);
+    if (info.kind != TypeKind.Struct) {
+        return false;
+    }
+    for (var i: usize = 0; i < info.methods.len(); i += 1) {
+        if (info.methods[i].name == "isSubsetOf" && info.methods[i].isPublic) {
+            return true;
+        }
+    }
+    return false;
+}
+
+private comptime func isFmtRefIterable(T: type) -> bool {
+    return fmtRefIterElemType(T).hasValue();
+}
+
+private comptime func isFmtMapLike(T: type) -> bool {
+    const elem = fmtRefIterElemType(T);
+    return elem.hasValue() && isFmtMapEntryType(elem.value());
+}
+
+private func formatPrettyListPrefix(sink: &TextSink, pretty: bool, first: bool) -> void {
+    if (pretty) {
+        if (first) {
+            sink.writeStr("\n    ");
+        } else {
+            sink.writeStr(",\n    ");
+        }
+    } elif (!first) {
+        sink.writeStr(", ");
+    }
+}
+
 template[T: type]
 public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpec) -> void {
     comptime const info = typeInfo(T);
@@ -689,15 +984,22 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
     } elif (kind == TypeKind.Float) ${
         const fv: f64 = cast[f64](value);
         var rendered: string = "";
-        if (spec.hasPrecision) {
+        if (spec.kind == 101 || spec.kind == 69) { // 'e' or 'E'
+            const prec = if (spec.hasPrecision) spec.precision else cast[usize](6);
+            rendered = formatF64Scientific(fv, prec, spec.kind == 69);
+        } elif (spec.hasPrecision) {
             rendered = rtF64ToFixedString(fv, spec.precision);
         } elif (spec.kind == 102) { // 'f'
             rendered = rtF64ToFixedString(fv, 6);
         } else {
             rendered = value.toString();
         }
-        if (!fv.isSignNegative() && !fv.isNan() && spec.signPlus) {
-            rendered = "+" + rendered;
+        if (!fv.isSignNegative() && !fv.isNan()) {
+            if (spec.signPlus) {
+                rendered = "+" + rendered;
+            } elif (spec.signSpace) {
+                rendered = " " + rendered;
+            }
         }
         if (spec.zeroPad && spec.align == FormatAlign.Default && fv.isFinite() && spec.width > rendered.len()) {
             writeSignAwareZeroPadded(sink, rendered, spec.width);
@@ -721,26 +1023,40 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
             const out: mut_slice[u8] = tmp;
             const n = encodeUtf8Scalar(value, out);
             const view: slice[u8] = tmp;
-            sink.writeBytes(view[0..n]);
+            sink.writeStr(fromUtf8Unchecked(view[0..n]));
         } else {
             writePadded(sink, value.toString(), spec, false);
         }
     } elif (kind == TypeKind.String) ${
         if (spec.kind == 63) { // '?'
-            if (spec.width == 0) {
+            if (spec.hasPrecision) {
+                const truncated = truncateStringByChars(value, spec.precision);
+                if (spec.width == 0) {
+                    writeDebugString(sink, truncated);
+                } else {
+                    var sb = StringBuilder.withCapacity(truncated.len() + 2);
+                    writeDebugString(sb, truncated);
+                    writePadded(sink, sb.toString(), spec, false);
+                }
+            } elif (spec.width == 0) {
                 writeDebugString(sink, value);
             } else {
                 var sb = StringBuilder.withCapacity(value.len() + 2);
                 writeDebugString(sb, value);
                 writePadded(sink, sb.toString(), spec, false);
             }
+        } elif (spec.hasPrecision) {
+            const truncated = truncateStringByChars(value, spec.precision);
+            writePadded(sink, truncated, spec, false);
         } else {
             writePadded(sink, value, spec, false);
         }
     } elif (kind == TypeKind.Ptr || kind == TypeKind.ConstPtr) ${
         const addr = ptrAddr(value);
-        if (addr == 0) {
+        if (addr == 0 && spec.kind != 112) { // non-'p' default preserves "nullptr"
             writePadded(sink, "nullptr", spec, false);
+        } elif (addr == 0) {
+            writePadded(sink, "0x0", spec, false);
         } else {
             var tmp: array[u8, 20] = [0; 20];
             const out: mut_slice[u8] = tmp;
@@ -780,22 +1096,25 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
     } elif (kind == TypeKind.Array || kind == TypeKind.Slice || kind == TypeKind.MutSlice) ${
         var elemSpec = FormatSpec();
         elemSpec.kind = 63; // '?'
+        const pretty = spec.kind == 63 && spec.alternate;
         if (spec.width == 0) {
             sink.writeStr("[");
             const n = value.len();
             for (var i: usize = 0; i < n; i += 1) {
-                if (i > 0) { sink.writeStr(", "); }
+                formatPrettyListPrefix(sink, pretty, i == 0);
                 formatValue(sink, value.getUnchecked(i), elemSpec);
             }
+            if (pretty && n > 0) { sink.writeStr(",\n"); }
             sink.writeStr("]");
         } else {
             var sb = StringBuilder.withCapacity(32);
             sb.writeStr("[");
             const n = value.len();
             for (var i: usize = 0; i < n; i += 1) {
-                if (i > 0) { sb.writeStr(", "); }
+                formatPrettyListPrefix(sb, pretty, i == 0);
                 formatValue(sb, value.getUnchecked(i), elemSpec);
             }
+            if (pretty && n > 0) { sb.writeStr(",\n"); }
             sb.writeStr("]");
             writePadded(sink, sb.toString(), spec, false);
         }
@@ -915,6 +1234,81 @@ public func formatValue(sink: &TextSink, value: &const T, spec: &const FormatSpe
             }
             writePadded(sink, sb.toString(), spec, false);
         }
+    } elif (isFmtMapLike(T)) ${
+        var elemSpec = FormatSpec();
+        elemSpec.kind = 63;
+        const pretty = spec.kind == 63 && spec.alternate;
+        if (spec.width == 0) {
+            sink.writeStr("{");
+            var it = value.__iter_ref__();
+            var count: usize = 0;
+            while (true) {
+                const ep = it.__next__();
+                if (ep == nullptr) { break; }
+                formatPrettyListPrefix(sink, pretty, count == 0);
+                formatValue(sink, ep->key, elemSpec);
+                sink.writeStr(": ");
+                formatValue(sink, ep->value(), elemSpec);
+                count += 1;
+            }
+            if (pretty && count > 0) { sink.writeStr(",\n"); }
+            sink.writeStr("}");
+        } else {
+            var sb = StringBuilder.withCapacity(32);
+            sb.writeStr("{");
+            var it = value.__iter_ref__();
+            var count: usize = 0;
+            while (true) {
+                const ep = it.__next__();
+                if (ep == nullptr) { break; }
+                formatPrettyListPrefix(sb, pretty, count == 0);
+                formatValue(sb, ep->key, elemSpec);
+                sb.writeStr(": ");
+                formatValue(sb, ep->value(), elemSpec);
+                count += 1;
+            }
+            if (pretty && count > 0) { sb.writeStr(",\n"); }
+            sb.writeStr("}");
+            writePadded(sink, sb.toString(), spec, false);
+        }
+    } elif (isFmtRefIterable(T)) ${
+        var elemSpec = FormatSpec();
+        elemSpec.kind = 63;
+        const pretty = spec.kind == 63 && spec.alternate;
+        comptime const isSet = isFmtSetType(T);
+        comptime const openDelim: string = if (isSet) "{" else "[";
+        comptime const closeDelim: string = if (isSet) "}" else "]";
+        if (spec.width == 0) {
+            sink.writeStr(openDelim);
+            var it = value.__iter_ref__();
+            var count: usize = 0;
+            while (true) {
+                const ep = it.__next__();
+                if (ep == nullptr) { break; }
+                formatPrettyListPrefix(sink, pretty, count == 0);
+                formatValue(sink, *ep, elemSpec);
+                count += 1;
+            }
+            if (pretty && count > 0) { sink.writeStr(",\n"); }
+            sink.writeStr(closeDelim);
+        } else {
+            var sb = StringBuilder.withCapacity(32);
+            sb.writeStr(openDelim);
+            var it = value.__iter_ref__();
+            var count: usize = 0;
+            while (true) {
+                const ep = it.__next__();
+                if (ep == nullptr) { break; }
+                formatPrettyListPrefix(sb, pretty, count == 0);
+                formatValue(sb, *ep, elemSpec);
+                count += 1;
+            }
+            if (pretty && count > 0) { sb.writeStr(",\n"); }
+            sb.writeStr(closeDelim);
+            writePadded(sink, sb.toString(), spec, false);
+        }
+    } elif (T is Error) ${
+        writePadded(sink, value.message(), spec, false);
     } else ${
         writePadded(sink, "<value>", spec, false);
     }
@@ -964,12 +1358,12 @@ public func formatTo(sink: &TextSink, fmtStr: &const string, args: &const Ts...)
                 end += 1;
             }
             if (hitNestedOpen) {
-                sink.writeBytes(bytes[pos..end]);
+                sink.writeStr(fromUtf8Unchecked(bytes[pos..end]));
                 pos = end;
                 continue;
             }
             if (end >= n) {
-                sink.writeBytes(bytes[pos..n]);
+                sink.writeStr(fromUtf8Unchecked(bytes[pos..n]));
                 return;
             }
             const inner = bytes[(pos + 1)..end];
@@ -1010,7 +1404,7 @@ public func formatTo(sink: &TextSink, fmtStr: &const string, args: &const Ts...)
                 nextAuto += 1;
             }
             if (!validPlaceholder) {
-                sink.writeBytes(bytes[pos..(end + 1)]);
+                sink.writeStr(fromUtf8Unchecked(bytes[pos..(end + 1)]));
                 pos = end + 1;
                 continue;
             }
@@ -1039,7 +1433,7 @@ public func formatTo(sink: &TextSink, fmtStr: &const string, args: &const Ts...)
             while (runEnd < n && bytes.getUnchecked(runEnd) != 123 && bytes.getUnchecked(runEnd) != 125) {
                 runEnd += 1;
             }
-            sink.writeBytes(bytes[pos..runEnd]);
+            sink.writeStr(fromUtf8Unchecked(bytes[pos..runEnd]));
             pos = runEnd;
         }
     }
